@@ -7346,3 +7346,93 @@ fn ageing_probe() {
         100.0 * (before.saturating_sub(report.bytes_after)) as f64 / before.max(1) as f64
     );
 }
+
+/// A scripted model that asks for `tool_turns` distinct tool calls before it
+/// answers, so a test can cross the framework's default model-turn cap.
+struct LongTurnLlm {
+    calls: AtomicUsize,
+    tool_turns: usize,
+}
+
+impl LongTurnLlm {
+    fn response(&self) -> LlmResponse {
+        let index = self.calls.fetch_add(1, Ordering::SeqCst);
+        if index < self.tool_turns {
+            make_tool_call_response("step", &format!("{{\"n\":{index}}}"))
+        } else {
+            make_text_response("finished".to_string())
+        }
+    }
+}
+
+#[async_trait]
+impl LlmClient<AgentSession, AgentReactContext> for LongTurnLlm {
+    async fn complete(
+        &self,
+        _persona: Option<String>,
+        _req: LlmRequest,
+        _session: &mut AgentSession,
+        _context: &mut AgentReactContext,
+    ) -> Result<LlmResponse, LlmError> {
+        Ok(self.response())
+    }
+
+    async fn stream_complete(
+        &self,
+        _persona: Option<String>,
+        _req: LlmRequest,
+        _session: &mut AgentSession,
+        _context: &mut AgentReactContext,
+    ) -> Result<Pin<Box<dyn Stream<Item = Result<StreamToken, LlmError>> + Send>>, LlmError> {
+        Ok(Box::pin(futures::stream::iter(vec![Ok(StreamToken::Done)])))
+    }
+
+    fn supports_tools(&self) -> bool {
+        true
+    }
+
+    fn provider_name(&self) -> &'static str {
+        "long-turn-mock"
+    }
+}
+
+/// A config with no step ceiling is not cut off by the framework's default
+/// finite model-turn budget, and a high explicit step guard does not lose to
+/// that budget either.
+#[tokio::test]
+async fn a_long_turn_is_not_cut_off_by_the_default_model_turn_budget() {
+    for max_steps in [0usize, 120] {
+        let mut provider = LlmProvider::new();
+        provider.register_vendor(
+            "mock".to_string(),
+            Box::new(LongTurnLlm {
+                calls: AtomicUsize::new(0),
+                tool_turns: 70,
+            }),
+        );
+        let config = AgentConfig {
+            max_steps,
+            rate_limit: Some(react::RateLimiterConfig {
+                capacity: 1_000,
+                ..Default::default()
+            }),
+            ..AgentConfig::default()
+        };
+        let mut agent = Agent::new(config, Arc::new(provider));
+        agent.add_tool(Arc::new(FunctionTool::new(
+            "step",
+            "record one step",
+            serde_json::json!({"type": "object"}),
+            |args| {
+                Ok(serde_json::json!({
+                    "seen": args.get("n").cloned().unwrap_or_default()
+                }))
+            },
+        )));
+        let answer = agent
+            .react("finish the long task".to_string())
+            .await
+            .expect("the long turn is not cut off by a hidden budget");
+        assert_eq!(answer, "finished", "max_steps={max_steps}");
+    }
+}

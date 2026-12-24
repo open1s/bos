@@ -5644,11 +5644,13 @@ pub(crate) struct Attachment {
 }
 
 /// The reference's own intake ceilings (the dsh-attachment-local defaults):
-/// maxImagesPerMessage 20 and maxImageBytes 20 MiB.
-pub(crate) const MAX_ATTACHMENTS: usize = 20;
+/// maxImagesPerMessage 20 and maxImageBytes 20 MiB, aligned with the Runtime
+/// contract's per-image bounds. The desktop shell runs turns in-process; the
+/// IPC path additionally bounds one message's encoded image total.
+pub(crate) const MAX_ATTACHMENTS: usize = crate::runtime::contract::MAX_MESSAGE_IMAGES;
 
-/// The encoded-byte ceiling for one image; see MAX_ATTACHMENTS.
-pub(crate) const MAX_ATTACHMENT_BYTES: usize = 20 * 1024 * 1024;
+/// The raw-byte ceiling for one image; see MAX_ATTACHMENTS.
+pub(crate) const MAX_ATTACHMENT_BYTES: usize = crate::runtime::contract::MAX_IMAGE_BYTES;
 
 /// The reference draws a 64px tile, so a 2x preview keeps it sharp on a
 /// retina display without carrying the original into every frame.

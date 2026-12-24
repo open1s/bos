@@ -17,11 +17,18 @@ pub const MAX_MESSAGE_IMAGES: usize = 20;
 /// The largest payload one attached image may carry, in decoded bytes.
 pub const MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024;
 
-/// The most encoded image bytes one command frame may carry.
+/// The most encoded image bytes one message may carry.
 pub const MAX_MESSAGE_IMAGE_BYTES: usize = 30 * 1024 * 1024;
 
+/// Room one `SendMessage` command frame needs beyond its image payloads: the
+/// turn text, envelope ids and JSON framing.
+pub const MESSAGE_FRAME_OVERHEAD_BYTES: usize = 1024 * 1024;
+
 /// Maximum size of one encoded frame accepted by an adapter.
-pub const DEFAULT_MAX_FRAME_BYTES: usize = 1024 * 1024;
+///
+/// Sized so one `SendMessage` at the image limits fits in a single frame. The
+/// same bound applies to every request frame on the connection.
+pub const DEFAULT_MAX_FRAME_BYTES: usize = MAX_MESSAGE_IMAGE_BYTES + MESSAGE_FRAME_OVERHEAD_BYTES;
 
 /// Which interface a client identifies itself as.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -100,11 +107,35 @@ pub struct Welcome {
     /// The largest frame this Host accepts on this connection, in bytes.
     #[serde(default = "default_max_frame_bytes")]
     pub max_frame_bytes: usize,
+    /// The largest payload one attached image may carry, in decoded bytes.
+    #[serde(default = "default_max_image_bytes")]
+    pub max_image_bytes: usize,
+    /// The most encoded image bytes one message may carry.
+    #[serde(default = "default_max_message_image_bytes")]
+    pub max_message_image_bytes: usize,
+    /// The most images one message may carry.
+    #[serde(default = "default_max_message_images")]
+    pub max_message_images: usize,
 }
 
 /// The frame bound a Host that names none is assumed to enforce.
 fn default_max_frame_bytes() -> usize {
     DEFAULT_MAX_FRAME_BYTES
+}
+
+/// The per-image bound a Host that names none is assumed to enforce.
+fn default_max_image_bytes() -> usize {
+    MAX_IMAGE_BYTES
+}
+
+/// The per-message encoded image bound a Host that names none is assumed to enforce.
+fn default_max_message_image_bytes() -> usize {
+    MAX_MESSAGE_IMAGE_BYTES
+}
+
+/// The per-message image count a Host that names none is assumed to enforce.
+fn default_max_message_images() -> usize {
+    MAX_MESSAGE_IMAGES
 }
 
 /// The resource scope a command or query names.
@@ -186,6 +217,85 @@ impl ImageAttachment {
     pub fn data_url(&self) -> String {
         format!("data:{};base64,{}", self.mime, self.base64)
     }
+}
+
+/// Why one message's pictures cannot be carried.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ImageLimitError {
+    /// The message attached more pictures than one turn may carry.
+    #[error("a message carries at most {max} images; {count} were attached")]
+    TooMany {
+        /// Attached picture count.
+        count: usize,
+        /// The contract ceiling.
+        max: usize,
+    },
+    /// One decoded picture is past the per-image ceiling.
+    #[error("`{name}` is {bytes} bytes; one image carries at most {max}")]
+    ImageTooLarge {
+        /// Attachment name as the client sent it.
+        name: String,
+        /// Decoded bytes of the picture.
+        bytes: usize,
+        /// The contract ceiling.
+        max: usize,
+    },
+    /// The pictures together are past the per-message encoded ceiling.
+    #[error("the images total {bytes} encoded bytes; one message carries at most {max}")]
+    MessageTooLarge {
+        /// Total encoded base64 bytes.
+        bytes: usize,
+        /// The contract ceiling.
+        max: usize,
+    },
+    /// A payload is not a base64 picture of a supported MIME type.
+    #[error(
+        "`{name}` is not an image bsh sends: a file name and a png, jpeg, webp or gif payload are required"
+    )]
+    Malformed {
+        /// Attachment name as the client sent it.
+        name: String,
+    },
+}
+
+/// Check one message's pictures against the contract limits, rejecting the
+/// byte-count bounds before any base64 payload is scanned.
+pub fn check_message_images(images: &[ImageAttachment]) -> Result<(), ImageLimitError> {
+    if images.len() > MAX_MESSAGE_IMAGES {
+        return Err(ImageLimitError::TooMany {
+            count: images.len(),
+            max: MAX_MESSAGE_IMAGES,
+        });
+    }
+    let encoded: usize = images
+        .iter()
+        .map(|image| image.base64.len())
+        .fold(0usize, usize::saturating_add);
+    for image in images {
+        if image.decoded_len() > MAX_IMAGE_BYTES {
+            return Err(ImageLimitError::ImageTooLarge {
+                name: image.name.clone(),
+                bytes: image.decoded_len(),
+                max: MAX_IMAGE_BYTES,
+            });
+        }
+    }
+    if encoded > MAX_MESSAGE_IMAGE_BYTES {
+        return Err(ImageLimitError::MessageTooLarge {
+            bytes: encoded,
+            max: MAX_MESSAGE_IMAGE_BYTES,
+        });
+    }
+    for image in images {
+        // A name is what the attachment row draws, and the payload has to be
+        // base64 of a MIME type both providers decode.
+        if !image.is_well_formed() {
+            return Err(ImageLimitError::Malformed {
+                name: image.name.clone(),
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Whether one MIME type is a picture bsh sends to a provider.
@@ -3025,5 +3135,139 @@ mod tests {
             serde_json::from_value(value).expect("an older frame decodes");
         assert!(decoded.state.is_empty());
         assert!(decoded.allowed);
+    }
+
+    /// Standard padded base64 whose decoded length is `decoded` bytes.
+    fn base64_of_len(decoded: usize) -> String {
+        let len = decoded.div_ceil(3) * 4;
+        let pad = match decoded % 3 {
+            0 => 0,
+            1 => 2,
+            _ => 1,
+        };
+        let mut body = "A".repeat(len - pad);
+        body.push_str(&"=".repeat(pad));
+        body
+    }
+
+    fn image_named(size: usize) -> ImageAttachment {
+        ImageAttachment {
+            name: "shot.png".to_string(),
+            mime: "image/png".to_string(),
+            base64: base64_of_len(size),
+        }
+    }
+
+    #[test]
+    fn the_default_frame_fits_a_message_at_the_image_limits() {
+        assert_eq!(
+            DEFAULT_MAX_FRAME_BYTES,
+            MAX_MESSAGE_IMAGE_BYTES + MESSAGE_FRAME_OVERHEAD_BYTES
+        );
+        const {
+            assert!(DEFAULT_MAX_FRAME_BYTES > MAX_MESSAGE_IMAGE_BYTES);
+        }
+    }
+
+    #[test]
+    fn one_picture_boundary_is_checked_against_the_decoded_count() {
+        assert!(check_message_images(&[image_named(MAX_IMAGE_BYTES - 1)]).is_ok());
+        assert!(check_message_images(&[image_named(MAX_IMAGE_BYTES)]).is_ok());
+        let error = check_message_images(&[image_named(MAX_IMAGE_BYTES + 1)])
+            .expect_err("one byte past the picture ceiling");
+        assert!(
+            matches!(error, ImageLimitError::ImageTooLarge { bytes, max, .. }
+                if bytes == MAX_IMAGE_BYTES + 1 && max == MAX_IMAGE_BYTES),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn the_message_encoded_total_is_a_cumulative_limit() {
+        let first = ImageAttachment {
+            name: "first.png".to_string(),
+            mime: "image/png".to_string(),
+            base64: "A".repeat(16 * 1024 * 1024),
+        };
+        let second = ImageAttachment {
+            name: "second.png".to_string(),
+            mime: "image/png".to_string(),
+            base64: "A".repeat(14 * 1024 * 1024 - 4),
+        };
+        assert!(
+            check_message_images(&[first.clone(), second.clone()]).is_ok(),
+            "just under the message ceiling is accepted"
+        );
+        let mut exact = second.clone();
+        exact.base64.push_str("AAAA");
+        assert!(
+            check_message_images(&[first.clone(), exact.clone()]).is_ok(),
+            "the exact message ceiling is accepted"
+        );
+        exact.base64.push_str("AAAA");
+        let error = check_message_images(&[first.clone(), exact])
+            .expect_err("the cumulative encoded total crossed the ceiling");
+        assert!(
+            matches!(error, ImageLimitError::MessageTooLarge { bytes, max }
+                if bytes == MAX_MESSAGE_IMAGE_BYTES + 4 && max == MAX_MESSAGE_IMAGE_BYTES),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn the_image_count_boundary_is_checked_before_payloads() {
+        let exact: Vec<ImageAttachment> = (0..MAX_MESSAGE_IMAGES).map(|_| image_named(3)).collect();
+        assert!(check_message_images(&exact).is_ok());
+        let mut over = exact;
+        over.push(image_named(3));
+        let error = check_message_images(&over).expect_err("one picture past the count ceiling");
+        assert!(
+            matches!(error, ImageLimitError::TooMany { count, max }
+                if count == MAX_MESSAGE_IMAGES + 1 && max == MAX_MESSAGE_IMAGES),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn malformed_base64_is_refused_after_the_size_bounds_are_met() {
+        let mut image = image_named(3);
+        image.base64 = "not base64".to_string();
+        let error = check_message_images(&[image]).expect_err("malformed base64");
+        assert!(
+            matches!(error, ImageLimitError::Malformed { .. }),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn a_welcome_without_image_limits_defaults_to_the_contract() {
+        let welcome = Welcome {
+            protocol_version: PROTOCOL_VERSION,
+            instance_id: HostInstanceId::new(),
+            client_instance_id: ClientInstanceId::new(),
+            principal: PrincipalView {
+                id: "local:1".to_string(),
+                kind: PrincipalKind::LocalUser,
+                display: "reader".to_string(),
+            },
+            workspace_id: WorkspaceId::new(),
+            capabilities: Vec::new(),
+            max_frame_bytes: DEFAULT_MAX_FRAME_BYTES,
+            max_image_bytes: MAX_IMAGE_BYTES,
+            max_message_image_bytes: MAX_MESSAGE_IMAGE_BYTES,
+            max_message_images: MAX_MESSAGE_IMAGES,
+        };
+        let mut value = serde_json::to_value(&welcome).expect("the welcome serializes");
+        let object = value.as_object_mut().expect("an object");
+        object.remove("max_frame_bytes");
+        object.remove("max_image_bytes");
+        object.remove("max_message_image_bytes");
+        object.remove("max_message_images");
+        let decoded: Welcome =
+            serde_json::from_value(value).expect("an older Host's welcome decodes");
+        assert_eq!(decoded.max_frame_bytes, DEFAULT_MAX_FRAME_BYTES);
+        assert_eq!(decoded.max_image_bytes, MAX_IMAGE_BYTES);
+        assert_eq!(decoded.max_message_image_bytes, MAX_MESSAGE_IMAGE_BYTES);
+        assert_eq!(decoded.max_message_images, MAX_MESSAGE_IMAGES);
     }
 }

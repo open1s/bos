@@ -14,7 +14,7 @@ pub const DEFAULT_REPLAY_WINDOW: u64 = 4096;
 pub const DEFAULT_SUBSCRIPTION_BUFFER: usize = 256;
 
 /// Default maximum size of one IPC frame.
-pub const DEFAULT_MAX_FRAME_BYTES: usize = 1024 * 1024;
+pub use crate::runtime::contract::DEFAULT_MAX_FRAME_BYTES;
 
 /// Default number of simultaneous client connections.
 pub const DEFAULT_MAX_CONNECTIONS: usize = 64;
@@ -117,8 +117,9 @@ max_steps = 0
 replay_window = 4096
 # Per-subscription live buffer, in events.
 subscription_buffer = 256
-# Largest accepted IPC frame, in bytes.
-max_frame_bytes = 1048576
+# Largest accepted IPC frame, in bytes. The default fits one message at the
+# image limits; a smaller value makes clients refuse larger images up front.
+max_frame_bytes = 32505856
 # Simultaneous client connections.
 max_connections = 64
 # Per-connection request budget, per second.

@@ -65,13 +65,21 @@ const SCAN_INTERVAL: Duration = Duration::from_millis(5);
 /// The local IPC listener.
 pub struct IpcServer {
     host: RuntimeHost,
+    /// How many finished connection tasks have been joined, so tests can
+    /// observe reaping while the Host serves.
+    #[cfg(test)]
+    reaped: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl IpcServer {
     /// Build a listener for a Host. The endpoint paths come from its config.
     #[must_use]
     pub fn new(host: RuntimeHost) -> Self {
-        Self { host }
+        Self {
+            host,
+            #[cfg(test)]
+            reaped: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        }
     }
 
     /// Create the connection directory, publish the discovery record and serve
@@ -85,7 +93,10 @@ impl IpcServer {
         let phase = self.host.watch_phase();
         let connections = Arc::new(Semaphore::new(config.max_connections));
         let mut attached: HashSet<PathBuf> = HashSet::new();
-        let mut tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+        #[cfg(test)]
+        let mut tasks = ConnectionTasks::new(Arc::clone(&self.reaped));
+        #[cfg(not(test))]
+        let mut tasks = ConnectionTasks::new();
 
         log::info!(
             "runtime host {} serving {} at {}",
@@ -95,18 +106,28 @@ impl IpcServer {
         );
 
         loop {
-            let permit = match connections.clone().acquire_owned().await {
-                Ok(permit) => permit,
-                Err(_) => break,
+            tasks.reap_finished();
+            // Waiting for a permit can block behind full connections, so reap
+            // finished tasks and notice a stopping Host while waiting.
+            let active = !tasks.is_empty();
+            let permit = tokio::select! {
+                permit = connections.clone().acquire_owned() => match permit {
+                    Ok(permit) => permit,
+                    Err(_) => break,
+                },
+                () = host_stopping(phase.clone()) => break,
+                _ = tasks.join_next(), if active => continue,
             };
+            let active = !tasks.is_empty();
             let path = tokio::select! {
                 path = directory.next(&mut attached) => path?,
                 () = host_stopping(phase.clone()) => break,
+                _ = tasks.join_next(), if active => continue,
             };
             let host = self.host.clone();
             let max_frame = config.max_frame_bytes;
             let phase = self.host.watch_phase();
-            tasks.push(tokio::spawn(async move {
+            tasks.spawn(async move {
                 let _permit = permit;
                 // Mapping the file opens and maps it, which is the short
                 // blocking work a socket's accept did inside the kernel.
@@ -138,25 +159,22 @@ impl IpcServer {
                 {
                     log::debug!("runtime ipc connection ended: {error}");
                 }
-            }));
+            });
         }
 
         // Draining: give every connection a bounded chance to flush its own
         // close frames, then abort the ones still reading.
+        tasks.reap_finished();
         let deadline = tokio::time::Instant::now() + DRAIN_FLUSH_GRACE;
-        loop {
-            if tasks.iter().all(|task| task.is_finished())
-                || tokio::time::Instant::now() >= deadline
-            {
-                break;
+        while !tasks.is_empty() && tokio::time::Instant::now() < deadline {
+            tokio::select! {
+                _ = tasks.join_next() => {}
+                () = tokio::time::sleep(Duration::from_millis(10)) => {}
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        for task in &tasks {
-            task.abort();
-        }
-        for task in tasks {
-            let _ = task.await;
+        tasks.abort_all();
+        while !tasks.is_empty() {
+            tasks.join_next().await;
         }
 
         remove_endpoint(self.host.instance_id(), &config);
@@ -175,6 +193,72 @@ impl IpcServer {
             ));
         }
         Ok(())
+    }
+}
+
+/// The connection tasks the server is serving, kept in a [`JoinSet`] so a
+/// finished connection's handle is reaped instead of accumulating.
+struct ConnectionTasks {
+    tasks: tokio::task::JoinSet<()>,
+    #[cfg(test)]
+    reaped: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl ConnectionTasks {
+    #[cfg(test)]
+    fn new(reaped: Arc<std::sync::atomic::AtomicUsize>) -> Self {
+        Self {
+            tasks: tokio::task::JoinSet::new(),
+            reaped,
+        }
+    }
+
+    #[cfg(not(test))]
+    fn new() -> Self {
+        Self {
+            tasks: tokio::task::JoinSet::new(),
+        }
+    }
+
+    fn spawn(&mut self, task: impl std::future::Future<Output = ()> + Send + 'static) {
+        self.tasks.spawn(task);
+    }
+
+    fn is_empty(&self) -> bool {
+        self.tasks.is_empty()
+    }
+
+    /// Join every task that has already finished, without waiting for others.
+    fn reap_finished(&mut self) {
+        while let Some(result) = self.tasks.try_join_next() {
+            self.observe(result);
+        }
+    }
+
+    /// Wait for one task to finish, returning whether one was joined.
+    async fn join_next(&mut self) -> bool {
+        match self.tasks.join_next().await {
+            Some(result) => {
+                self.observe(result);
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn observe(&mut self, result: Result<(), tokio::task::JoinError>) {
+        if let Err(error) = result
+            && !error.is_cancelled()
+        {
+            log::warn!("runtime ipc connection task failed: {error}");
+        }
+        #[cfg(test)]
+        self.reaped
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn abort_all(&mut self) {
+        self.tasks.abort_all();
     }
 }
 
@@ -413,6 +497,9 @@ async fn serve_connection(
         workspace_id: host.workspace_id(),
         capabilities: capabilities(),
         max_frame_bytes: max_frame,
+        max_image_bytes: crate::runtime::contract::MAX_IMAGE_BYTES,
+        max_message_image_bytes: crate::runtime::contract::MAX_MESSAGE_IMAGE_BYTES,
+        max_message_images: crate::runtime::contract::MAX_MESSAGE_IMAGES,
     };
     link.write_frame(&ServerFrame::Response(ResponseFrame {
         request_id,

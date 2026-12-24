@@ -1527,13 +1527,10 @@ fn an_oversized_prompt_is_refused_before_the_host_sees_it() {
     let fixture = Fixture::start();
     let (client, _frames) = host_client(&fixture);
     let frame_limit = super::prompt_frame_limit(&client);
-    assert!(
-        frame_limit > client.max_frame_bytes(),
-        "the bound is the Host's frame size plus the envelope the prompt adds"
-    );
-    assert!(
-        frame_limit >= crate::acp::transport::MAX_FRAME_BYTES,
-        "a prompt is never cut off below the frame this build reads"
+    assert_eq!(
+        frame_limit,
+        client.max_frame_bytes(),
+        "the bound is the frame the Host advertised at handshake"
     );
 
     let error = super::prompt_content(&[block(frame_limit)], frame_limit)

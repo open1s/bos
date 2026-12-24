@@ -78,6 +78,17 @@ Recovery classes: SafeRetry, IdempotentRetry, ReconcileRequired, ManualIntervent
 - Bound frame size, connection count, request rate and subscription buffers.
 - GUI/TUI/CLI are clients, not Host containers.
 - Endpoint discovery must validate Host identity and protocol version.
+- Image attachments ride inline as base64 in `SendMessage`. The contract bounds
+  one image at 20 MiB decoded and one message at 30 MiB of encoded image bytes,
+  and the default frame bound is 31 MiB (`MESSAGE_FRAME_OVERHEAD_BYTES` above the
+  encoded image ceiling) so one message at those limits fits a single bounded
+  frame. The same bound applies to text-only request frames; there is no
+  separate attachment transport yet. The Host advertises `max_frame_bytes` and
+  the image ceilings in `Welcome`, and clients refuse an oversized frame or
+  image with a typed protocol error or rejection before publishing it. The
+  desktop shell enforces the same per-image and count ceilings in its composer
+  but runs turns in-process, so it does not apply the encoded per-message total
+  or the IPC frame bound.
 
 **Acceptance:** unauthorized local process cannot invoke privileged operations; client exit does not terminate Host execution.
 

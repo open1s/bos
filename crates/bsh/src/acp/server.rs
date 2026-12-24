@@ -1664,12 +1664,11 @@ const UNNAMED_CLIENT: &str = "an unnamed client";
 /// bound must still fit.
 const PROMPT_ENVELOPE_BYTES: usize = 4096;
 
-/// The largest prompt frame this connection accepts, in bytes.
+/// The largest prompt frame this connection accepts, in bytes: the bound the
+/// Host advertised at handshake, so a prompt refused here is one the Host
+/// would also refuse.
 pub(crate) fn prompt_frame_limit(client: &RuntimeClient) -> usize {
-    client
-        .max_frame_bytes()
-        .saturating_add(PROMPT_ENVELOPE_BYTES)
-        .max(transport::MAX_FRAME_BYTES)
+    client.max_frame_bytes()
 }
 
 /// What one prompt means to the Host: the turn's words and its pictures.
@@ -1769,6 +1768,31 @@ fn prompt_content(
             "bytes": measured,
             "maxBytes": frame_limit,
         })));
+    }
+    if let Err(why) = crate::runtime::contract::check_message_images(&images) {
+        use crate::runtime::contract::ImageLimitError;
+        let data = match &why {
+            ImageLimitError::TooMany { count, max } => serde_json::json!({
+                "code": "message_too_large",
+                "images": count,
+                "maxImages": max,
+            }),
+            ImageLimitError::ImageTooLarge { bytes, max, .. } => serde_json::json!({
+                "code": "message_too_large",
+                "bytes": bytes,
+                "maxBytes": max,
+            }),
+            ImageLimitError::MessageTooLarge { bytes, max } => serde_json::json!({
+                "code": "message_too_large",
+                "bytes": bytes,
+                "maxBytes": max,
+            }),
+            ImageLimitError::Malformed { .. } => serde_json::json!({
+                "code": "invalid_prompt_block",
+                "kind": "image",
+            }),
+        };
+        return Err(RpcError::new(INVALID_PARAMS, why.to_string()).with_data(data));
     }
     Ok(PromptContent {
         text,

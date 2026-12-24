@@ -18,11 +18,11 @@ use crate::runtime::contract::{
     ApprovalDecision, ApprovalRequest, ApprovalStatus, ApprovalTarget, ApprovalView, CatalogueView,
     CommandEnvelope, CommandOutcome, CommandPayload, ControlEnvelope, ControlPayload, Cursor,
     CursorExpired, EventEnvelope, EventPayload, ExecutionActivity, ExecutionStatus, GoalState,
-    HostActivity, HostPhase, HostStatus, ImageAttachment, ImageRef, ImageView, MAX_IMAGE_BYTES,
-    MAX_MESSAGE_IMAGE_BYTES, MAX_MESSAGE_IMAGES, MessageRole, PlanItemStatus, PlanItemView,
-    PrincipalView, ProtocolError, ProtocolErrorCode, QueryEnvelope, QueryPayload, QueryResult,
-    Rejection, RejectionCode, Request, Response, SessionConfig, SessionGoalView, SessionProjection,
-    SessionSummary, ShutdownMode, Snapshot, Subscribe, Subscribed, TrajectoryRowView,
+    HostActivity, HostPhase, HostStatus, ImageAttachment, ImageRef, ImageView, MessageRole,
+    PlanItemStatus, PlanItemView, PrincipalView, ProtocolError, ProtocolErrorCode, QueryEnvelope,
+    QueryPayload, QueryResult, Rejection, RejectionCode, Request, Response, SessionConfig,
+    SessionGoalView, SessionProjection, SessionSummary, ShutdownMode, Snapshot, Subscribe,
+    Subscribed, TrajectoryRowView,
 };
 use crate::runtime::executor::{
     CompactContext, HistoryMessage, ProgressHandle, SteerHandle, SteerRefusal, TurnContext,
@@ -763,36 +763,7 @@ impl Core {
         if images.is_empty() {
             return Ok(images);
         }
-        if images.len() > MAX_MESSAGE_IMAGES {
-            return Err(format!(
-                "a message carries at most {MAX_MESSAGE_IMAGES} images; {} were attached",
-                images.len()
-            ));
-        }
-        let mut encoded = 0usize;
-        for image in &images {
-            // A name is what the attachment row draws, and the payload has to
-            // be base64 of a MIME type both providers decode.
-            if !image.is_well_formed() {
-                return Err(format!(
-                    "`{}` is not an image bsh sends: a file name and a png, jpeg, webp or gif payload are required",
-                    image.name
-                ));
-            }
-            if image.decoded_len() > MAX_IMAGE_BYTES {
-                return Err(format!(
-                    "`{}` is {} bytes; one image carries at most {MAX_IMAGE_BYTES}",
-                    image.name,
-                    image.decoded_len()
-                ));
-            }
-            encoded = encoded.saturating_add(image.base64.len());
-        }
-        if encoded > MAX_MESSAGE_IMAGE_BYTES {
-            return Err(format!(
-                "the images total {encoded} encoded bytes; one message carries at most {MAX_MESSAGE_IMAGE_BYTES}"
-            ));
-        }
+        crate::runtime::contract::check_message_images(&images).map_err(|why| why.to_string())?;
         let config = inner
             .projections
             .session(session_id)

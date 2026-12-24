@@ -11,8 +11,8 @@ use std::time::Duration;
 use crate::runtime::contract::{
     ClientFrame, ClientInfo, ClientKind, CommandEnvelope, CommandOutcome, CommandPayload,
     ControlEnvelope, ControlPayload, Cursor, FederationReport, HostStatus, ImageAttachment,
-    ImageView, PrincipalView, QueryEnvelope, QueryPayload, QueryResult, Request, Response,
-    ResponseFrame, ServerFrame, Subscribe, Target, Welcome,
+    ImageView, PrincipalView, ProtocolError, ProtocolErrorCode, QueryEnvelope, QueryPayload,
+    QueryResult, Request, Response, ResponseFrame, ServerFrame, Subscribe, Target, Welcome,
 };
 use crate::runtime::endpoint::{Endpoint, EndpointError};
 use crate::runtime::ids::{ClientInstanceId, CommandId, HostInstanceId, SessionId, WorkspaceId};
@@ -95,6 +95,12 @@ struct Inner {
     endpoint: Endpoint,
     /// The largest frame the Host reads, as the handshake reported it.
     max_frame_bytes: usize,
+    /// The largest decoded image the Host admits, as the handshake reported it.
+    max_image_bytes: usize,
+    /// The most encoded image bytes one message may carry, as advertised.
+    max_message_image_bytes: usize,
+    /// The most images one message may carry, as advertised.
+    max_message_images: usize,
 }
 
 /// A connected client of one Runtime Host.
@@ -124,7 +130,8 @@ impl RuntimeClient {
         // Both halves are the one queue: the reader thread takes a clone so a
         // response can be consumed while a request is being written.
         let (mut write_half, mut read_half) = (link.clone(), link);
-        write_request(&mut write_half, 1, &hello)?;
+        let hello_frame = encode_request(1, &hello, None)?;
+        write_bytes(&mut write_half, &hello_frame)?;
         let mut frames = FrameReader::default();
         let welcome = read_welcome(&mut frames, &mut read_half)?;
         if welcome.instance_id != endpoint.instance_id {
@@ -194,6 +201,9 @@ impl RuntimeClient {
             principal: welcome.principal,
             endpoint,
             max_frame_bytes: welcome.max_frame_bytes.max(1024),
+            max_image_bytes: welcome.max_image_bytes,
+            max_message_image_bytes: welcome.max_message_image_bytes,
+            max_message_images: welcome.max_message_images,
         });
         Ok((Self { inner }, frame_rx))
     }
@@ -222,6 +232,24 @@ impl RuntimeClient {
         self.inner.max_frame_bytes
     }
 
+    /// The largest payload one attached image may carry, in decoded bytes.
+    #[must_use]
+    pub fn max_image_bytes(&self) -> usize {
+        self.inner.max_image_bytes
+    }
+
+    /// The most encoded image bytes one message may carry.
+    #[must_use]
+    pub fn max_message_image_bytes(&self) -> usize {
+        self.inner.max_message_image_bytes
+    }
+
+    /// The most images one message may carry.
+    #[must_use]
+    pub fn max_message_images(&self) -> usize {
+        self.inner.max_message_images
+    }
+
     /// The discovery record this client validated.
     #[must_use]
     pub fn endpoint(&self) -> &Endpoint {
@@ -247,6 +275,9 @@ impl RuntimeClient {
         timeout: Duration,
     ) -> Result<Response, ClientError> {
         let request_id = self.inner.next_request.fetch_add(1, Ordering::SeqCst);
+        // Encode and bound the frame before registering a waiter or writing a
+        // byte, so a refused size leaves the command out of doubt.
+        let bytes = encode_request(request_id, &request, Some(self.inner.max_frame_bytes))?;
         let (tx, rx) = channel();
         self.inner
             .pending
@@ -265,7 +296,7 @@ impl RuntimeClient {
         }
         {
             let mut writer = self.inner.writer.lock().expect("client writer");
-            if let Err(error) = write_request(&mut writer, request_id, &request) {
+            if let Err(error) = write_bytes(&mut writer, &bytes) {
                 self.inner
                     .pending
                     .waiters
@@ -435,6 +466,12 @@ impl RuntimeClient {
         images: Vec<ImageAttachment>,
         command_id: CommandId,
     ) -> Result<CommandOutcome, ClientError> {
+        crate::runtime::contract::check_message_images(&images).map_err(|why| {
+            ClientError::Rejected(crate::runtime::contract::Rejection {
+                code: crate::runtime::contract::RejectionCode::InvalidRequest,
+                message: why.to_string(),
+            })
+        })?;
         self.command(
             Some(session_id),
             None,
@@ -1225,7 +1262,13 @@ pub(crate) fn accepted(outcome: &CommandOutcome) -> Result<(), ClientError> {
     }
 }
 
-fn write_request(writer: &mut Conn, request_id: u64, request: &Request) -> Result<(), ClientError> {
+/// Serialize one request as a newline-terminated frame, refusing a frame past
+/// the Host's advertised bound before any byte reaches the queue.
+fn encode_request(
+    request_id: u64,
+    request: &Request,
+    max_frame: Option<usize>,
+) -> Result<Vec<u8>, ClientError> {
     let frame = ClientFrame {
         request_id,
         request: request.clone(),
@@ -1235,7 +1278,22 @@ fn write_request(writer: &mut Conn, request_id: u64, request: &Request) -> Resul
     // One buffer, one write: the frame reaches the Host whole or the first
     // attempt publishes nothing, which is what lets a failure say which.
     bytes.push(b'\n');
-    writer.write_all(&bytes).map_err(link_error)?;
+    if let Some(limit) = max_frame
+        && bytes.len() > limit
+    {
+        return Err(ClientError::Protocol(ProtocolError {
+            code: ProtocolErrorCode::FrameTooLarge,
+            message: format!(
+                "request frame is {} bytes, past the {limit}-byte limit this Host reads; send fewer or smaller attachments",
+                bytes.len()
+            ),
+        }));
+    }
+    Ok(bytes)
+}
+
+fn write_bytes(writer: &mut Conn, bytes: &[u8]) -> Result<(), ClientError> {
+    writer.write_all(bytes).map_err(link_error)?;
     writer.flush()?;
     Ok(())
 }
@@ -1576,5 +1634,66 @@ mod tests {
             error.to_string().contains("already has a goal"),
             "the Host's reason survives: {error}"
         );
+    }
+
+    #[test]
+    fn a_request_frame_past_the_advertised_bound_is_refused_before_writing() {
+        let request = super::Request::Ping;
+        let encoded = super::encode_request(1, &request, None).expect("encodes");
+        let limit = encoded.len();
+        assert!(
+            super::encode_request(1, &request, Some(limit)).is_ok(),
+            "the exact bound is accepted"
+        );
+        let error = super::encode_request(1, &request, Some(limit - 1))
+            .expect_err("one byte past the bound");
+        assert!(
+            matches!(
+                &error,
+                crate::runtime::client::ClientError::Protocol(protocol)
+                    if protocol.code == crate::runtime::contract::ProtocolErrorCode::FrameTooLarge
+            ),
+            "{error:?}"
+        );
+        assert!(error.to_string().contains("frame_too_large"), "{error}");
+    }
+
+    #[test]
+    fn a_largest_decoded_image_fits_the_default_frame() {
+        use crate::runtime::contract::{
+            CommandEnvelope, CommandPayload, DEFAULT_MAX_FRAME_BYTES, ImageAttachment,
+            MAX_IMAGE_BYTES, Target,
+        };
+        use crate::runtime::ids::{ClientInstanceId, CommandId, SessionId, WorkspaceId};
+        let decoded = MAX_IMAGE_BYTES;
+        let len = decoded.div_ceil(3) * 4;
+        let pad = match decoded % 3 {
+            0 => 0,
+            1 => 2,
+            _ => 1,
+        };
+        let mut base64 = "A".repeat(len - pad);
+        base64.push_str(&"=".repeat(pad));
+        let request = super::Request::Command(CommandEnvelope {
+            command_id: CommandId::new(),
+            client_instance_id: ClientInstanceId::new(),
+            target: Target {
+                workspace_id: WorkspaceId::new(),
+                session_id: None,
+            },
+            expected_version: None,
+            payload: CommandPayload::SendMessage {
+                session_id: SessionId::new(),
+                text: "describe this".to_string(),
+                images: vec![ImageAttachment {
+                    name: "shot.png".to_string(),
+                    mime: "image/png".to_string(),
+                    base64,
+                }],
+            },
+        });
+        let bytes = super::encode_request(1, &request, Some(DEFAULT_MAX_FRAME_BYTES))
+            .expect("an image at the documented limit rides the default frame");
+        assert!(bytes.len() <= DEFAULT_MAX_FRAME_BYTES);
     }
 }

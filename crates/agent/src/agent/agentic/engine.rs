@@ -60,6 +60,23 @@ fn offers_web_search(enabled: bool, api_mode: &str) -> bool {
     enabled && api_mode == "responses"
 }
 
+/// The engine budget for one run, matching the config's step contract.
+///
+/// `max_steps == 0` means the caller imposed no step ceiling: the turn ends
+/// when the model stops asking for tools. A positive `max_steps` closes the
+/// loop with a graceful answer, so the engine's independent model-turn cap
+/// must not end the run with an error before that guard fires.
+fn execution_budget(config: &AgentConfig) -> react::safety::ExecutionBudget {
+    let budget = react::safety::ExecutionBudget::default().with_model_turns(0);
+    if config.max_steps == 0 {
+        budget
+            .with_tool_calls(0)
+            .with_wall_time(std::time::Duration::ZERO)
+    } else {
+        budget
+    }
+}
+
 /// The smallest foldable span, in estimated tokens, worth a summarizer call.
 const COMPACT_MIN_SPAN_TOKENS: usize = 512;
 
@@ -330,6 +347,7 @@ impl Agent {
         if let Some(sink) = &self.tool_result_sink {
             builder = builder.tool_result_sink(sink.clone());
         }
+        builder = builder.execution_budget(execution_budget(&self.config));
         if self.config.max_steps > 0 {
             builder = builder.max_steps(self.config.max_steps);
         }

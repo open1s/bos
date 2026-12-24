@@ -103,7 +103,7 @@ presence in `initialize`'s answer.
 | `session/set_config_option` | yes; the model selector - offered whenever the Host resolves at least one model, and absent rather than empty when it resolves none - and a model changed elsewhere arrives as `config_option_update` |
 | `session/prompt` | yes; one outstanding prompt per session, a second is refused as a conflict, never queued |
 | `session/cancel`, `$/cancel_request` | yes; the session form and the request-id form both end the turn with `cancelled` |
-| prompt content | text, `resource_link`, `resource` (embedded, `embeddedContext: true`) and `image`; a link becomes a markdown reference in the turn's words, embedded text becomes the turn's words inside a fence, a picture becomes one of the Host's own attachments |
+| prompt content | text, `resource_link`, `resource` (embedded, `embeddedContext: true`) and `image`; a link becomes a markdown reference in the turn's words, embedded text becomes the turn's words inside a fence, a picture becomes one of the Host's own attachments. A prompt is measured against the frame bound the Host advertised at handshake, and pictures against the contract image ceilings (20 images, 20 MiB decoded each, 30 MiB encoded per message); a prompt past either is refused with `message_too_large` before anything reaches the Host |
 | `session/update` | message chunks, thought chunks, tool calls, plan entries, `current_mode_update`, `config_option_update`, `session_info_update`; an `ask_user` call carries its questions under `_meta` (see [Questions](#questions)) |
 | `session/request_permission` | yes; a Host approval becomes one permission request the editor answers |
 

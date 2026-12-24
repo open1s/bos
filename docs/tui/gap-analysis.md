@@ -83,12 +83,12 @@ The terminal and the window now share every non-view layer the request named:
   around the read-merge-write, so the merge is atomic across the two processes.
 - **Session switching.** `/sessions` starts its picker on the next chat, so Enter
   switches; Up returns to the active row and committing it reports "already
-  open". The client accepts a larger response than the 1 MiB request bound, so a
+  open". The client accepts a larger response than the request frame bound, so a
   long `Session` projection can be read.
 - **Attach.** The terminal takes the Host's journal head from a status query and
   subscribes from it, then reads the session lists it paints. It no longer asks
   for one `Snapshot` frame containing every transcript, which could exceed the
-  1 MiB frame limit on a workspace with several long chats.
+  frame limit on a workspace with several long chats.
 - **Context.** `runtime::context_prepare` builds and injects one typed snapshot
   (runtime facts, plan, workspace instructions, time context, memory recall,
   extension prompts) and the Host executor calls it, as the runner does.

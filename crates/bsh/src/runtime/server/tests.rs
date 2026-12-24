@@ -215,6 +215,181 @@ fn a_terminal_client_creates_a_session_and_reads_a_turn_over_local_ipc() {
     }
 }
 
+/// A default Runtime Host carries a picture at the documented image limits over
+/// one IPC frame, and advertises those limits in its handshake.
+#[cfg(unix)]
+#[test]
+fn a_default_host_carries_an_image_at_the_documented_limit() {
+    use crate::runtime::contract::{
+        DEFAULT_MAX_FRAME_BYTES, ImageAttachment, ImageRef, MAX_IMAGE_BYTES,
+        MAX_MESSAGE_IMAGE_BYTES, MAX_MESSAGE_IMAGES, MessageRole, RejectionCode,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let mut config = RuntimeConfig::with_data_dir(dir.path().join("runtime"));
+    config.workspace_root = workspace;
+    config.echo = true;
+    config.shutdown_grace = Duration::ZERO;
+    assert_eq!(config.max_frame_bytes, DEFAULT_MAX_FRAME_BYTES);
+    let data_dir = config.data_dir.clone();
+
+    let server_config = config.clone();
+    let (ready_tx, ready_rx) = mpsc::channel::<()>();
+    let server = std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("server runtime");
+        runtime.block_on(async move {
+            let host = RuntimeHost::open(server_config)
+                .await
+                .expect("the Host opens");
+            let serving =
+                tokio::spawn(crate::runtime::server::IpcServer::new(host.clone()).serve());
+            ready_tx.send(()).expect("test thread is listening");
+            let stopped = tokio::time::timeout(Duration::from_secs(60), async {
+                while host.phase() == HostPhase::Ready {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await;
+            assert!(stopped.is_ok(), "the client never stopped the Host");
+            host.drain().await;
+            serving
+                .await
+                .expect("transport task")
+                .expect("transport served cleanly");
+        });
+    });
+    ready_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the Host thread started");
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let (client, _frames) = loop {
+        match RuntimeClient::connect(&data_dir, crate::runtime::client::tui_info()) {
+            Ok(pair) => break pair,
+            Err(error) => {
+                assert!(Instant::now() < deadline, "cannot connect: {error}");
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        }
+    };
+    assert_eq!(
+        client.max_frame_bytes(),
+        DEFAULT_MAX_FRAME_BYTES,
+        "the handshake names the default frame bound"
+    );
+    assert!(client.max_frame_bytes() > 1024 * 1024);
+    assert!(
+        client.max_message_image_bytes() == MAX_MESSAGE_IMAGE_BYTES
+            && client.max_image_bytes() == MAX_IMAGE_BYTES
+            && client.max_message_images() == MAX_MESSAGE_IMAGES,
+        "the handshake names the image ceilings the Host enforces"
+    );
+
+    let decoded = MAX_IMAGE_BYTES;
+    let len = decoded.div_ceil(3) * 4;
+    let pad = match decoded % 3 {
+        0 => 0,
+        1 => 2,
+        _ => 1,
+    };
+    let mut base64 = "A".repeat(len - pad);
+    base64.push_str(&"=".repeat(pad));
+    let image = ImageAttachment {
+        name: "limit.png".to_string(),
+        mime: "image/png".to_string(),
+        base64: base64.clone(),
+    };
+    let session = client
+        .create_session("image limit")
+        .expect("create session");
+    let outcome = client
+        .send_message(session, "look at this", vec![image])
+        .expect("an image at the documented limit reaches the Host");
+    let execution: ExecutionId = match outcome {
+        CommandOutcome::Accepted { operation_id, .. } => {
+            operation_id.as_str().parse().expect("execution id")
+        }
+        other => panic!("an image at the limit was refused: {other:?}"),
+    };
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let projection = client.session(session).expect("session query");
+        let projection = projection.expect("session exists");
+        if projection
+            .executions
+            .iter()
+            .any(|view| view.execution_id == execution && view.status == ExecutionStatus::Completed)
+        {
+            let prompt = projection
+                .messages
+                .iter()
+                .find(|message| message.role == MessageRole::User)
+                .expect("the prompt row");
+            assert_eq!(
+                prompt.images,
+                vec![ImageRef {
+                    name: "limit.png".to_string(),
+                    mime: "image/png".to_string(),
+                    bytes: decoded as u64,
+                }]
+            );
+            break;
+        }
+        assert!(Instant::now() < deadline, "the turn never completed");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // Past the picture ceiling is a typed rejection, and the connection stays up.
+    let mut over = base64;
+    over.push_str("AAAA");
+    let oversized = ImageAttachment {
+        name: "over.png".to_string(),
+        mime: "image/png".to_string(),
+        base64: over,
+    };
+    let error = client
+        .send_message(session, "too big", vec![oversized])
+        .expect_err("past the image ceiling is refused");
+    assert!(
+        matches!(error, ClientError::Rejected(ref rejection) if rejection.code == RejectionCode::InvalidRequest),
+        "{error:?}"
+    );
+    assert!(matches!(
+        client.ping().expect("still connected"),
+        Response::Pong
+    ));
+
+    // A text-only request past the frame bound is refused before writing, in
+    // the protocol's own frame_too_large class, and the connection stays up.
+    let huge = "x".repeat(DEFAULT_MAX_FRAME_BYTES);
+    let error = client
+        .send_message(session, huge, Vec::new())
+        .expect_err("past the frame bound is refused");
+    assert!(
+        matches!(
+            error,
+            ClientError::Protocol(ref protocol)
+                if protocol.code == crate::runtime::contract::ProtocolErrorCode::FrameTooLarge
+        ),
+        "{error:?}"
+    );
+    assert!(matches!(
+        client.ping().expect("still connected"),
+        Response::Pong
+    ));
+
+    match client.shutdown(ShutdownMode::Graceful).expect("shutdown") {
+        CommandOutcome::Accepted { .. } => {}
+        other => panic!("shutdown rejected: {other:?}"),
+    }
+    server.join().expect("server thread");
+}
+
 #[cfg(unix)]
 #[test]
 fn a_client_without_a_host_reports_that_the_host_is_not_running() {
@@ -252,4 +427,110 @@ fn the_connection_directory_is_cleared_of_what_a_killed_host_left() {
             .is_none(),
         "nothing of the transport is left behind"
     );
+}
+
+/// Finished connection tasks are joined while the Host keeps serving, so a
+/// Host long-lived across many client disconnects does not retain one handle
+/// per connection it ever accepted.
+#[cfg(unix)]
+#[test]
+fn finished_connections_are_reaped_while_the_host_serves() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::IpcServer;
+
+    const CONNECTIONS: usize = 12;
+
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let mut config = RuntimeConfig::with_data_dir(dir.path().join("runtime"));
+    config.workspace_root = workspace;
+    config.echo = true;
+    config.shutdown_grace = Duration::ZERO;
+    // A small ceiling makes a permit block the accept path while connections
+    // are active, the case where reaping must still happen.
+    config.max_connections = 2;
+    let data_dir = config.data_dir.clone();
+
+    let reaped = Arc::new(AtomicUsize::new(0));
+    let server_reaped = Arc::clone(&reaped);
+    let server_config = config.clone();
+    let (ready_tx, ready_rx) = mpsc::channel::<()>();
+    let server = std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("server runtime");
+        runtime.block_on(async move {
+            let host = RuntimeHost::open(server_config)
+                .await
+                .expect("the Host opens");
+            let mut server = IpcServer::new(host.clone());
+            server.reaped = server_reaped;
+            let serving = tokio::spawn(server.serve());
+            ready_tx.send(()).expect("test thread is listening");
+            let stopped = tokio::time::timeout(Duration::from_secs(30), async {
+                while host.phase() == HostPhase::Ready {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await;
+            assert!(stopped.is_ok(), "the client never stopped the Host");
+            host.drain().await;
+            serving
+                .await
+                .expect("transport task")
+                .expect("transport served cleanly");
+        });
+    });
+    ready_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the Host thread started");
+
+    let mut deadline = Instant::now() + Duration::from_secs(10);
+    for _ in 0..CONNECTIONS {
+        let (client, frames) = loop {
+            match RuntimeClient::connect(&data_dir, crate::runtime::client::tui_info()) {
+                Ok(pair) => break pair,
+                Err(error) => {
+                    assert!(Instant::now() < deadline, "cannot connect: {error}");
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+            }
+        };
+        assert!(matches!(client.ping().expect("liveness"), Response::Pong));
+        drop(frames);
+        drop(client);
+        deadline = Instant::now() + Duration::from_secs(10);
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while reaped.load(Ordering::SeqCst) < CONNECTIONS {
+        assert!(
+            Instant::now() < deadline,
+            "only {} of {CONNECTIONS} finished connection tasks were reaped while serving",
+            reaped.load(Ordering::SeqCst)
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // The Host still serves after all those disconnects and stops cleanly.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let (client, _frames) = loop {
+        match RuntimeClient::connect(&data_dir, crate::runtime::client::tui_info()) {
+            Ok(pair) => break pair,
+            Err(error) => {
+                assert!(Instant::now() < deadline, "cannot connect: {error}");
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        }
+    };
+    assert!(matches!(client.ping().expect("liveness"), Response::Pong));
+    match client.shutdown(ShutdownMode::Graceful).expect("shutdown") {
+        CommandOutcome::Accepted { .. } => {}
+        other => panic!("shutdown rejected: {other:?}"),
+    }
+    server.join().expect("server thread");
 }
