@@ -89,6 +89,17 @@ pub(crate) enum QueueError {
         #[source]
         source: io::Error,
     },
+    /// The queue file is not, or could not be made, owner-only.
+    #[error("{path}: {operation} failed: {source}")]
+    Permissions {
+        /// Path involved.
+        path: String,
+        /// Which permission step failed.
+        operation: &'static str,
+        /// OS error.
+        #[source]
+        source: io::Error,
+    },
     /// The file is not a queue this build understands.
     #[error("{path} is not a Runtime Host queue: {detail}")]
     Foreign {
@@ -138,6 +149,15 @@ pub(crate) struct Queue {
 impl Queue {
     /// Create the client end at `path` and publish it.
     pub(crate) fn create(path: &Path) -> Result<Self, QueueError> {
+        Self::create_with(path, restrict)
+    }
+
+    /// Create the client end at `path`, hardening it with `restrict` before it
+    /// is initialised or published.
+    fn create_with(
+        path: &Path,
+        restrict: fn(&Path) -> Result<(), QueueError>,
+    ) -> Result<Self, QueueError> {
         let temp = path.with_extension(TEMP_SUFFIX);
         let _ = std::fs::remove_file(&temp);
         // A create that fails must not leave the half-made file behind: an
@@ -153,7 +173,14 @@ impl Queue {
                 return Err(QueueError::mapped(&temp, error));
             }
         };
-        restrict(&temp);
+        // The queue is the connection's credential: a file whose owner-only
+        // policy could not be applied is removed, never published (#528).
+        if let Err(error) = restrict(&temp) {
+            // Released before the removal: Windows cannot delete a mapped file.
+            drop(map);
+            let _ = std::fs::remove_file(&temp);
+            return Err(error);
+        }
         let queue = Self {
             map: Some(map),
             path: temp.clone(),
@@ -176,15 +203,25 @@ impl Queue {
 
     /// Create the client end of a new connection in `dir`.
     pub(crate) fn create_in(dir: &Path) -> Result<Self, QueueError> {
+        Self::create_in_with(dir, restrict)
+    }
+
+    /// Create the client end in `dir`, hardening it with `restrict`.
+    fn create_in_with(
+        dir: &Path,
+        restrict: fn(&Path) -> Result<(), QueueError>,
+    ) -> Result<Self, QueueError> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let mut attempt = 0;
         loop {
             let sequence = NEXT.fetch_add(1, Ordering::Relaxed);
             let name = format!("client-{}-{sequence}{QUEUE_SUFFIX}", std::process::id());
-            match Self::create(&dir.join(name)) {
+            match Self::create_with(&dir.join(name), restrict) {
                 Ok(queue) => return Ok(queue),
                 // A file a crashed client left at this name: the next attempt
-                // takes a fresh sequence number rather than giving up.
+                // takes a fresh sequence number rather than giving up. A
+                // permission failure is not a name clash and is reported at
+                // once.
                 Err(QueueError::Io { .. }) if attempt < 8 => {
                     attempt += 1;
                 }
@@ -209,6 +246,17 @@ impl Queue {
                 format!("{length} bytes is not a {RING_BYTES}-byte-ring queue"),
             ));
         }
+        // The Host only maps a queue its owner alone can write: a file that
+        // reaches another local user is an endpoint they could inject into.
+        // Checked before the mapping so the policy cannot change underneath
+        // the header the mapping is used to read.
+        hostkit::fspriv::verify_private_permissions(path).map_err(|source| {
+            QueueError::Permissions {
+                path: path.display().to_string(),
+                operation: "owner-only permission check",
+                source,
+            }
+        })?;
         // SAFETY: the two ends of one queue share its bytes on purpose, and
         let map = unsafe { MemoryMappedFile::builder(path).allow_aliasing() }
             .mode(MmapMode::ReadWrite)
@@ -475,14 +523,14 @@ impl Drop for Queue {
 }
 
 /// Make a new queue file owner-only, the way the socket's 0600 was.
-fn restrict(path: &Path) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-    }
-    #[cfg(not(unix))]
-    let _ = path;
+fn restrict(path: &Path) -> Result<(), QueueError> {
+    hostkit::fspriv::private_permissions(path)
+        .and_then(|()| hostkit::fspriv::verify_private_permissions(path))
+        .map_err(|source| QueueError::Permissions {
+            path: path.display().to_string(),
+            operation: "owner-only permission setup",
+            source,
+        })
 }
 
 /// The owner of a queue file, or the current user when the platform does not
@@ -803,6 +851,82 @@ mod tests {
         let queue = Queue::create_in(dir.path()).expect("a queue");
         let found = published(dir.path()).expect("the directory is readable");
         assert_eq!(found, vec![queue.path().to_path_buf()]);
+    }
+
+    /// A queue whose owner-only policy cannot be applied is removed and never
+    /// published, and the failure is reported rather than retried as a name
+    /// clash (#528).
+    #[cfg(unix)]
+    #[test]
+    fn a_queue_whose_permissions_cannot_be_set_is_never_published() {
+        use std::sync::atomic::AtomicUsize;
+
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        fn deny(path: &Path) -> Result<(), QueueError> {
+            CALLS.fetch_add(1, Ordering::SeqCst);
+            Err(QueueError::Permissions {
+                path: path.display().to_string(),
+                operation: "owner-only permission setup",
+                source: io::Error::from(io::ErrorKind::PermissionDenied),
+            })
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let error = match Queue::create_in_with(dir.path(), deny) {
+            Ok(_) => panic!("a queue that could not be hardened was published"),
+            Err(error) => error,
+        };
+        assert!(matches!(error, QueueError::Permissions { .. }), "{error}");
+        let message = error.to_string();
+        assert!(message.contains("owner-only permission setup"), "{message}");
+        assert!(
+            message.contains(".tmp"),
+            "the error names the scratch path: {message}"
+        );
+        assert_eq!(
+            CALLS.load(Ordering::SeqCst),
+            1,
+            "a permission failure is reported, not retried"
+        );
+        assert!(
+            published(dir.path()).unwrap().is_empty(),
+            "no queue is published"
+        );
+        assert!(
+            leftovers(dir.path()).unwrap().is_empty(),
+            "the scratch file is removed"
+        );
+    }
+
+    /// The Host attaches only to an owner-only queue: a file another local
+    /// user could write to is an endpoint they could inject into (#528).
+    #[cfg(unix)]
+    #[test]
+    fn a_published_queue_is_owner_only_and_a_loose_one_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let client = Queue::create_in(dir.path()).expect("a queue");
+        let mode = std::fs::metadata(client.path())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "the queue is owner-only");
+        let host = Queue::attach(client.path()).expect("the Host attaches");
+
+        std::fs::set_permissions(client.path(), std::fs::Permissions::from_mode(0o666)).unwrap();
+        let error = match Queue::attach(client.path()) {
+            Ok(_) => panic!("a world-writable queue was attached"),
+            Err(error) => error,
+        };
+        assert!(matches!(error, QueueError::Permissions { .. }), "{error}");
+        assert!(
+            error.to_string().contains("owner-only permission check"),
+            "{error}"
+        );
+        drop(host);
+        drop(client);
     }
 
     #[test]

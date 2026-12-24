@@ -35,6 +35,7 @@ use crate::runtime::ids::{
 use crate::runtime::journal::{EventDraft, Journal, SubscriptionError};
 use crate::runtime::projection::Projections;
 use crate::runtime::session_repo::{SessionRepo, session_from_projection};
+use crate::store::ColdPage;
 
 /// How much live turn activity one subscription may fall behind before the
 /// transport resets it.
@@ -52,6 +53,48 @@ pub(crate) const MAX_FEEDBACK_NOTE: usize = 2000;
 
 /// Logs larger than this are indexed, not projected, until opened.
 const DEFERRED_LOG_BYTES: u64 = 4_000_000;
+
+/// How many cold session reads may decode at once. A burst of requests for
+/// cold chats waits here for a slot instead of occupying an unbounded number
+/// of blocking workers (#530).
+const COLD_READ_SLOTS: usize = 4;
+
+/// The slots cold session reads decode under.
+struct ColdSlots {
+    free: std::sync::Mutex<usize>,
+    ready: std::sync::Condvar,
+}
+
+impl ColdSlots {
+    fn new(slots: usize) -> Self {
+        Self {
+            free: std::sync::Mutex::new(slots),
+            ready: std::sync::Condvar::new(),
+        }
+    }
+
+    /// Block until a slot is free; the guard hands it back when dropped.
+    fn acquire(&self) -> ColdSlot<'_> {
+        let mut free = self.free.lock().expect("cold read slots");
+        while *free == 0 {
+            free = self.ready.wait(free).expect("cold read slots");
+        }
+        *free -= 1;
+        ColdSlot { slots: self }
+    }
+}
+
+/// One held cold read slot.
+struct ColdSlot<'a> {
+    slots: &'a ColdSlots,
+}
+
+impl Drop for ColdSlot<'_> {
+    fn drop(&mut self) {
+        *self.slots.free.lock().expect("cold read slots") += 1;
+        self.slots.ready.notify_one();
+    }
+}
 
 /// A goal state's name in the spelling a client prints: lower case, the way
 /// the contract serializes it.
@@ -297,6 +340,8 @@ struct Core {
     started_at: DateTime<Utc>,
     phase_tx: watch::Sender<HostPhase>,
     next_connection: AtomicU64,
+    /// Bounds the cold session reads decoding at once.
+    cold_slots: ColdSlots,
     inner: Mutex<Inner>,
     // Held for the lifetime of the Host: the OS releases it on crash, so a
     // stale process never blocks a restart.
@@ -412,6 +457,7 @@ impl RuntimeHost {
             started_at: Utc::now(),
             phase_tx: watch::Sender::new(HostPhase::Initializing),
             next_connection: AtomicU64::new(1),
+            cold_slots: ColdSlots::new(COLD_READ_SLOTS),
             inner: Mutex::new(Inner {
                 phase: HostPhase::Initializing,
                 projections: Projections::new(),
@@ -516,11 +562,33 @@ impl RuntimeHost {
         }
     }
 
+    /// Decode what a session row still keeps only on disk, with the Host
+    /// state lock released. `None` when the row is already hydrated, which is
+    /// the warm path (#530).
+    fn cold_page(&self, session_id: SessionId) -> Option<ColdPage> {
+        let read = {
+            let inner = self.core.lock();
+            inner.repo.cold_read(&session_id.to_string())?
+        };
+        // The plan is taken under the lock; the decode waits for a slot
+        // outside it, so queued reads never stack up without bound.
+        let _slot = self.core.cold_slots.acquire();
+        host_trace(format!("cold read session={session_id}"));
+        let started = std::time::Instant::now();
+        let page = read.read();
+        host_trace(format!("cold read {}ms", started.elapsed().as_millis()));
+        Some(page)
+    }
+
     /// Handle one application request. Transport adapters call exactly this.
     pub(crate) fn handle_request(&self, ctx: &ConnectionContext, request: Request) -> HostReply {
         // A request that names a session makes the indexed row real first: a
         // deferred chat's transcript is built here, not in the list query.
         if let Some(session_id) = request_session(&request) {
+            // The cold half of that row - its document and its transcript
+            // window - is read here with no Host state lock held, so a slow
+            // disk read cannot stall unrelated requests (#530).
+            let cold = self.cold_page(session_id);
             // A timeline request builds its own bounded view; projecting the
             // full call text first would copy megabytes the client never sees.
             let timeline_only = match &request {
@@ -531,6 +599,11 @@ impl RuntimeHost {
             };
             host_trace(format!("session request timeline_only={timeline_only}"));
             let mut inner = self.core.lock();
+            if let Some(page) = cold {
+                // Dropped when the row moved while the read was on its way:
+                // the hydration below then reads it again under the lock.
+                inner.repo.install_cold(page);
+            }
             if !timeline_only {
                 self.core.ensure_projected(&mut inner, session_id);
             }

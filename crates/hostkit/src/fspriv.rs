@@ -31,6 +31,73 @@ pub fn private_permissions(path: &Path) -> io::Result<()> {
     }
 }
 
+/// Apply the owner-only policy to an existing directory and verify it held.
+///
+/// Unix: mode 0700. Windows: the same protected owner-only DACL a private
+/// file gets. Any other platform has no owner-only directory policy, so the
+/// call fails rather than reporting a directory as restricted when it is not.
+pub fn private_dir_permissions(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+        verify_mode(path, 0o700)
+    }
+    #[cfg(windows)]
+    {
+        windows_private_dacl(path)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "this platform has no owner-only directory policy",
+        ))
+    }
+}
+
+/// Whether an existing file carries the owner-only policy.
+///
+/// Unix: no group or other permission bit may be set. Windows applies the
+/// DACL in [`private_permissions`]; checking which principals it grants is
+/// the Windows user-isolation work of #516, so it is not claimed here.
+pub fn verify_private_permissions(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(path)?.permissions().mode() & 0o777;
+        if mode & 0o077 != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("mode {mode:04o} reaches beyond its owner"),
+            ));
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Ok(())
+    }
+}
+
+/// Check that a path's Unix mode is exactly what the owner-only policy asked
+/// for: a filesystem that accepted the call but kept other bits is not
+/// hardened.
+#[cfg(unix)]
+fn verify_mode(path: &Path, expected: u32) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = fs::metadata(path)?.permissions().mode() & 0o777;
+    if mode != expected {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("mode is {mode:04o}, expected {expected:04o}"),
+        ));
+    }
+    Ok(())
+}
+
 /// Atomically write a secret file with the owner-only policy.
 pub fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
     crate::durable::commit(
@@ -152,6 +219,29 @@ mod tests {
             let mode = fs::metadata(&path).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o600);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_is_made_owner_only_and_a_loose_file_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let inner = dir.path().join("ipc");
+        fs::create_dir(&inner).unwrap();
+        fs::set_permissions(&inner, fs::Permissions::from_mode(0o755)).unwrap();
+        private_dir_permissions(&inner).unwrap();
+        let mode = fs::metadata(&inner).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700, "the directory is owner-only");
+
+        let file = inner.join("secret.json");
+        fs::write(&file, b"x").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+        let error = verify_private_permissions(&file).expect_err("a 0644 file is refused");
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert!(error.to_string().contains("0644"), "{error}");
+        private_permissions(&file).unwrap();
+        verify_private_permissions(&file).expect("a 0600 file passes");
     }
 
     #[test]

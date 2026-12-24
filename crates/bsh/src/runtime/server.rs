@@ -42,6 +42,17 @@ pub enum ServerError {
         #[source]
         source: std::io::Error,
     },
+    /// The connection directory could not be made, or is not, owner-only.
+    #[error("connection directory {path}: {operation} failed: {source}")]
+    Permissions {
+        /// Path involved.
+        path: String,
+        /// Which permission step failed.
+        operation: &'static str,
+        /// OS error.
+        #[source]
+        source: std::io::Error,
+    },
     /// The connection directory is outside the Host's private data directory.
     #[error("connection directory {0} is outside the Host data directory; refusing to serve it")]
     UnsafePath(String),
@@ -62,6 +73,10 @@ const DRAIN_FLUSH_GRACE: Duration = Duration::from_millis(200);
 /// How often the Host looks for a client's connection file.
 const SCAN_INTERVAL: Duration = Duration::from_millis(5);
 
+/// How the connection directory is made owner-only: the real helper, or a
+/// test's stand-in that fails.
+type Harden = fn(&Path) -> Result<(), ServerError>;
+
 /// The local IPC listener.
 pub struct IpcServer {
     host: RuntimeHost,
@@ -69,6 +84,10 @@ pub struct IpcServer {
     /// observe reaping while the Host serves.
     #[cfg(test)]
     reaped: Arc<std::sync::atomic::AtomicUsize>,
+    /// Test seam: when set, the connection directory's permission step is
+    /// this function instead, so a failure can be injected.
+    #[cfg(test)]
+    restrict: Option<Harden>,
 }
 
 impl IpcServer {
@@ -79,6 +98,8 @@ impl IpcServer {
             host,
             #[cfg(test)]
             reaped: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            #[cfg(test)]
+            restrict: None,
         }
     }
 
@@ -88,7 +109,11 @@ impl IpcServer {
         let config = self.host.config().clone();
         self.ensure_private_paths(&config)?;
 
-        let directory = ConnectionDirectory::create(&config.ipc_dir)?;
+        #[cfg(test)]
+        let harden = self.restrict.unwrap_or(restrict);
+        #[cfg(not(test))]
+        let harden = restrict;
+        let directory = ConnectionDirectory::create_with(&config.ipc_dir, harden)?;
         publish_endpoint(&self.host, &config)?;
         let phase = self.host.watch_phase();
         let connections = Arc::new(Semaphore::new(config.max_connections));
@@ -268,15 +293,25 @@ struct ConnectionDirectory {
 }
 
 impl ConnectionDirectory {
-    /// Create the directory and clear what a killed Host left in it.
-    fn create(path: &Path) -> Result<Self, ServerError> {
+    /// Create the directory, harden it with `harden` and clear what a killed
+    /// Host left in it.
+    fn create_with(path: &Path, harden: Harden) -> Result<Self, ServerError> {
+        // Remembered so a directory this call created is not left behind when
+        // hardening it fails: the Host must not serve it, and nothing else
+        // should find it either.
+        let existed = path.exists();
         std::fs::create_dir_all(path).map_err(|source| ServerError::Directory {
             path: path.display().to_string(),
             source,
         })?;
         // Owner-only, like the socket it replaces: the file that lands here is
         // the connection's credential.
-        restrict(path);
+        if let Err(error) = harden(path) {
+            if !existed {
+                let _ = std::fs::remove_dir(path);
+            }
+            return Err(error);
+        }
         // The Host instance lock is held, so no other Host serves this
         // directory: every queue in it belongs to a client that is gone.
         clear(path);
@@ -319,15 +354,14 @@ fn clear(dir: &Path) {
     }
 }
 
-/// Make the connection directory owner-only.
-fn restrict(path: &Path) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
-    }
-    #[cfg(not(unix))]
-    let _ = path;
+/// Make the connection directory owner-only; a directory the Host cannot
+/// restrict is a directory it refuses to serve (#528).
+fn restrict(path: &Path) -> Result<(), ServerError> {
+    hostkit::fspriv::private_dir_permissions(path).map_err(|source| ServerError::Permissions {
+        path: path.display().to_string(),
+        operation: "owner-only permission setup",
+        source,
+    })
 }
 
 /// The Host's end of one connection queue.
@@ -595,10 +629,26 @@ async fn serve_connection(
                 .await;
             continue;
         }
+        // A request can decode a cold session off disk and build its
+        // projection, so it runs on a blocking worker: one slow session never
+        // stalls this connection's peer connections or the Host's timers
+        // (#530). The reply carries the subscription's channels back, so it
+        // moves out of the worker unchanged.
+        let handled = {
+            let host = host.clone();
+            let ctx = ctx.clone();
+            tokio::task::spawn_blocking(move || host.handle_request(&ctx, request)).await
+        };
         let HostReply {
             response,
             subscription,
-        } = host.handle_request(&ctx, request);
+        } = match handled {
+            Ok(reply) => reply,
+            Err(error) => {
+                log::warn!("runtime server request handling failed: {error}");
+                break;
+            }
+        };
         log::debug!("runtime server handled request {request_id}");
         if outbound
             .send(ServerFrame::Response(ResponseFrame {

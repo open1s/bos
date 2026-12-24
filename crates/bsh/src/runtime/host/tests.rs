@@ -153,6 +153,53 @@ impl Fixture {
         }
     }
 
+    /// The store a second interface would open over the folder this Host
+    /// serves: another writer of the same chats (#530).
+    fn other_writer(&self) -> crate::store::Store {
+        let root = std::fs::canonicalize(self.workspace()).unwrap();
+        crate::store::Store::open_over(
+            &[(
+                self.host.workspace_id().to_string(),
+                root.display().to_string(),
+            )],
+            self._dir.path().join("quarantine"),
+        )
+    }
+
+    /// A chat another writer left in the store, discovered by the Host's next
+    /// list query: listed, but still metadata only until a request names it.
+    fn cold_chat(&self, title: &str) -> SessionId {
+        let mut session = crate::model::Session::new(&self.host.workspace_id().to_string(), title);
+        session
+            .messages
+            .push(ChatMessage::user(format!("a row from {title}")));
+        self.other_writer()
+            .save(&session)
+            .expect("the other writer saves the chat");
+        let id: SessionId = session.id.parse().expect("a session id");
+        let listed = match self.query(None, QueryPayload::ListSessions) {
+            QueryResult::Sessions { sessions } => sessions,
+            other => panic!("list answered with {other:?}"),
+        };
+        assert!(
+            listed.iter().any(|row| row.session_id == id),
+            "the other writer's chat is listed: {:?}",
+            listed.iter().map(|row| &row.title).collect::<Vec<_>>()
+        );
+        id
+    }
+
+    /// The Session query one connection sends, as a thread runs it.
+    fn session_request(&self, session_id: SessionId) -> Request {
+        Request::Query(QueryEnvelope {
+            target: Target {
+                workspace_id: self.host.workspace_id(),
+                session_id: Some(session_id),
+            },
+            payload: QueryPayload::Session { session_id },
+        })
+    }
+
     fn create_session(&self, title: &str) -> SessionId {
         let outcome = self.command(
             None,
@@ -5321,4 +5368,128 @@ async fn a_start_tidies_the_review_store_a_dead_process_left_dirty() {
     );
     host.request_shutdown(ShutdownMode::Graceful);
     host.drain().await;
+}
+
+/// A cold session's document and transcript are decoded with the Host state
+/// lock released: another client's request is served while one read is still
+/// on its way, and the read itself lands intact (#530).
+#[tokio::test]
+async fn a_cold_session_read_does_not_hold_the_host_lock() {
+    let fix = Fixture::open().await;
+    let cold = fix.cold_chat("cold chat");
+    {
+        let inner = fix.host.core.lock();
+        assert!(
+            inner.repo.cold_read(&cold.to_string()).is_some(),
+            "the chat is indexed but its document is still on disk"
+        );
+    }
+    let held = crate::store::cold_gate::hold(&cold.to_string());
+
+    let host = fix.host.clone();
+    let ctx = fix.ctx.clone();
+    let request = fix.session_request(cold);
+    let reader = std::thread::spawn(move || host.handle_request(&ctx, request).response);
+    held.wait_entered();
+
+    // The read is inside its disk work; an unrelated request is answered
+    // anyway, which it could not be if the lock were held across the read.
+    let (answered, reply) = std::sync::mpsc::channel();
+    let host = fix.host.clone();
+    let ctx = fix.ctx.clone();
+    let unrelated = std::thread::spawn(move || {
+        let response = host
+            .handle_request(
+                &ctx,
+                Request::Query(QueryEnvelope {
+                    target: Target {
+                        workspace_id: host.workspace_id(),
+                        session_id: None,
+                    },
+                    payload: QueryPayload::ListSessions,
+                }),
+            )
+            .response;
+        let _ = answered.send(matches!(
+            response,
+            Response::Query(QueryResult::Sessions { .. })
+        ));
+    });
+    let answered = reply
+        .recv_timeout(Duration::from_secs(10))
+        .expect("an unrelated request is served while a cold read is held");
+    assert!(answered, "the list query was answered");
+    unrelated.join().expect("the unrelated request finished");
+
+    held.release();
+    let response = reader.join().expect("the cold read finished");
+    let Response::Query(QueryResult::Session {
+        session: Some(session),
+    }) = response
+    else {
+        panic!("the session query was refused");
+    };
+    assert_eq!(session.title, "cold chat");
+    assert!(
+        session
+            .messages
+            .iter()
+            .any(|message| message.text == "a row from cold chat"),
+        "the cold window reached the projection: {:?}",
+        session.messages.iter().map(|m| &m.text).collect::<Vec<_>>()
+    );
+    drop(held);
+}
+
+/// A document another writer moved while a cold read was on its way is read
+/// again instead of installed over the newer state (#530).
+#[tokio::test]
+async fn a_document_that_moved_during_a_cold_read_is_not_installed() {
+    let fix = Fixture::open().await;
+    let cold = fix.cold_chat("cold chat");
+    let held = crate::store::cold_gate::hold(&cold.to_string());
+
+    let host = fix.host.clone();
+    let ctx = fix.ctx.clone();
+    let request = fix.session_request(cold);
+    let reader = std::thread::spawn(move || host.handle_request(&ctx, request).response);
+    held.wait_entered();
+
+    // The read has decoded the document it was planned from; another writer
+    // now moves that document.
+    {
+        let mut store = fix.other_writer();
+        let id = cold.to_string();
+        store.ensure_document(&id);
+        store.rehydrate(&id);
+        let mut session = store.session(&id).expect("the chat").clone();
+        session.title = "renamed mid-read".to_string();
+        session.messages.push(ChatMessage::user(
+            "a row written while the read was on its way",
+        ));
+        session.updated_at = crate::runtime::clock::now() + 10;
+        store.save(&session).expect("the other writer saves");
+    }
+
+    held.release();
+    let response = reader.join().expect("the cold read finished");
+    let Response::Query(QueryResult::Session {
+        session: Some(session),
+    }) = response
+    else {
+        panic!("the session query was refused");
+    };
+    assert_eq!(
+        session.title, "renamed mid-read",
+        "the newer document is what the client is handed"
+    );
+    assert!(
+        session
+            .messages
+            .iter()
+            .any(|message| message.text == "a row written while the read was on its way"),
+        "the newer transcript row is in the projection: {:?}",
+        session.messages.iter().map(|m| &m.text).collect::<Vec<_>>()
+    );
+    drop(held);
 }

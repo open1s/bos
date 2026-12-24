@@ -416,7 +416,8 @@ fn the_connection_directory_is_cleared_of_what_a_killed_host_left() {
     let scratch = ipc.join("client-1-0.tmp");
     std::fs::write(&scratch, b"a half-written header").unwrap();
 
-    let directory = ConnectionDirectory::create(&ipc).expect("the directory opens");
+    let directory =
+        ConnectionDirectory::create_with(&ipc, super::restrict).expect("the directory opens");
     assert!(!queued.exists(), "a queue a killed Host left is removed");
     assert!(!scratch.exists(), "a killed create's scratch is removed");
     directory.sweep();
@@ -427,6 +428,108 @@ fn the_connection_directory_is_cleared_of_what_a_killed_host_left() {
             .is_none(),
         "nothing of the transport is left behind"
     );
+}
+
+/// A connection directory whose owner-only policy cannot be applied stops the
+/// Host: no discovery record is published and a directory this serve created
+/// is removed again (#528).
+#[cfg(unix)]
+#[test]
+fn a_directory_that_cannot_be_made_owner_only_stops_the_host_serving() {
+    use super::{IpcServer, ServerError};
+
+    fn deny(path: &std::path::Path) -> Result<(), ServerError> {
+        Err(ServerError::Permissions {
+            path: path.display().to_string(),
+            operation: "owner-only permission setup",
+            source: std::io::Error::from(std::io::ErrorKind::PermissionDenied),
+        })
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let mut config = RuntimeConfig::with_data_dir(dir.path().join("runtime"));
+    config.workspace_root = workspace;
+    config.echo = true;
+    config.shutdown_grace = Duration::ZERO;
+    let ipc_dir = config.ipc_dir.clone();
+    let endpoint = config.endpoint_path();
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("server runtime");
+    runtime.block_on(async move {
+        let host = RuntimeHost::open(config).await.expect("the Host opens");
+        let mut server = IpcServer::new(host);
+        server.restrict = Some(deny);
+        let error = server
+            .serve()
+            .await
+            .expect_err("a directory that cannot be restricted is not served");
+        assert!(matches!(error, ServerError::Permissions { .. }), "{error}");
+        let message = error.to_string();
+        assert!(
+            message.contains(&ipc_dir.display().to_string()),
+            "the error names the directory: {message}"
+        );
+        assert!(
+            message.contains("owner-only permission setup"),
+            "the error names the operation: {message}"
+        );
+        assert!(
+            !endpoint.exists(),
+            "no discovery record is published when the directory is not hardened"
+        );
+        assert!(
+            !ipc_dir.exists(),
+            "the directory this serve created is removed again"
+        );
+    });
+}
+
+/// A directory that existed before the Host served is hardened in place and
+/// left in place when hardening fails.
+#[cfg(unix)]
+#[test]
+fn a_directory_that_cannot_be_made_owner_only_is_not_removed() {
+    use super::{ConnectionDirectory, ServerError};
+
+    fn deny(path: &std::path::Path) -> Result<(), ServerError> {
+        Err(ServerError::Permissions {
+            path: path.display().to_string(),
+            operation: "owner-only permission setup",
+            source: std::io::Error::from(std::io::ErrorKind::PermissionDenied),
+        })
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let ipc = dir.path().join("ipc");
+    std::fs::create_dir_all(&ipc).unwrap();
+    let error = match ConnectionDirectory::create_with(&ipc, deny) {
+        Ok(_) => panic!("a directory that cannot be restricted is not served"),
+        Err(error) => error,
+    };
+    assert!(matches!(error, ServerError::Permissions { .. }), "{error}");
+    assert!(ipc.exists(), "a directory the Host did not create stays");
+}
+
+/// The connection directory the Host serves from is owner-only on Unix.
+#[cfg(unix)]
+#[test]
+fn the_connection_directory_is_owner_only() {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::ConnectionDirectory;
+
+    let dir = tempfile::tempdir().unwrap();
+    let ipc = dir.path().join("ipc");
+    let directory =
+        ConnectionDirectory::create_with(&ipc, super::restrict).expect("the directory opens");
+    let mode = std::fs::metadata(&ipc).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o700, "the connection directory is owner-only");
+    directory.sweep();
 }
 
 /// Finished connection tasks are joined while the Host keeps serving, so a
@@ -528,6 +631,137 @@ fn finished_connections_are_reaped_while_the_host_serves() {
         }
     };
     assert!(matches!(client.ping().expect("liveness"), Response::Pong));
+    match client.shutdown(ShutdownMode::Graceful).expect("shutdown") {
+        CommandOutcome::Accepted { .. } => {}
+        other => panic!("shutdown rejected: {other:?}"),
+    }
+    server.join().expect("server thread");
+}
+
+/// A cold session request is handled on a blocking worker: while one
+/// connection waits on a session's disk read, another connection's request is
+/// still answered, even on a Host whose runtime has a single worker (#530).
+#[cfg(unix)]
+#[test]
+fn a_slow_cold_session_request_does_not_stall_the_other_connections() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let root = std::fs::canonicalize(&workspace).unwrap();
+    let mut config = RuntimeConfig::with_data_dir(dir.path().join("runtime"));
+    config.workspace_root = workspace;
+    config.echo = true;
+    config.shutdown_grace = Duration::ZERO;
+    let data_dir = config.data_dir.clone();
+
+    let server_config = config.clone();
+    let (ready_tx, ready_rx) = mpsc::channel::<()>();
+    let server = std::thread::spawn(move || {
+        // One worker, so a request handled on it would stall every other
+        // connection rather than merely occupying one of several.
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("server runtime");
+        runtime.block_on(async move {
+            let host = RuntimeHost::open(server_config)
+                .await
+                .expect("the Host opens");
+            let serving =
+                tokio::spawn(crate::runtime::server::IpcServer::new(host.clone()).serve());
+            ready_tx.send(()).expect("test thread is listening");
+            let stopped = tokio::time::timeout(Duration::from_secs(20), async {
+                while host.phase() == HostPhase::Ready {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await;
+            assert!(stopped.is_ok(), "the client never stopped the Host");
+            host.drain().await;
+            serving
+                .await
+                .expect("transport task")
+                .expect("transport served cleanly");
+        });
+    });
+    ready_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the Host thread started");
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let connect = |data_dir: &std::path::Path| loop {
+        match RuntimeClient::connect(data_dir, crate::runtime::client::tui_info()) {
+            Ok(pair) => break pair,
+            Err(error) => {
+                assert!(Instant::now() < deadline, "cannot connect: {error}");
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        }
+    };
+    let (client, _frames) = connect(&data_dir);
+    let (other, _other_frames) = connect(&data_dir);
+
+    // A chat another interface wrote: listed from the store's index, with its
+    // document still on disk.
+    let workspace_key = client.workspace_id().to_string();
+    let cold: crate::runtime::ids::SessionId = {
+        let store = crate::store::Store::open_over(
+            &[(workspace_key.clone(), root.display().to_string())],
+            dir.path().join("quarantine"),
+        );
+        let mut session = crate::model::Session::new(&workspace_key, "cold chat");
+        session
+            .messages
+            .push(crate::model::ChatMessage::user("a row from cold chat"));
+        store
+            .save(&session)
+            .expect("the other writer saves the chat");
+        session.id.parse().expect("a session id")
+    };
+    let listed = client.sessions().expect("list sessions");
+    assert!(
+        listed.iter().any(|row| row.session_id == cold),
+        "the other writer's chat is listed"
+    );
+
+    let held = crate::store::cold_gate::hold(&cold.to_string());
+    let reader = {
+        let client = client.clone();
+        std::thread::spawn(move || client.session(cold))
+    };
+    held.wait_entered();
+
+    // The read is held inside its disk work; the other connection is served.
+    let ping = other.request_within(
+        crate::runtime::contract::Request::Ping,
+        Duration::from_secs(10),
+    );
+    assert!(
+        matches!(ping, Ok(Response::Pong)),
+        "another connection is answered while a cold read is held: {ping:?}"
+    );
+    assert!(
+        other.sessions().expect("list sessions").len() == 1,
+        "the other connection lists the Host's chats"
+    );
+
+    held.release();
+    let session = reader
+        .join()
+        .expect("the reader finished")
+        .expect("the session query was answered")
+        .expect("the chat exists");
+    assert_eq!(session.title, "cold chat");
+    assert!(
+        session
+            .messages
+            .iter()
+            .any(|message| message.text == "a row from cold chat"),
+        "the cold transcript reached the client"
+    );
+    drop(held);
+
     match client.shutdown(ShutdownMode::Graceful).expect("shutdown") {
         CommandOutcome::Accepted { .. } => {}
         other => panic!("shutdown rejected: {other:?}"),

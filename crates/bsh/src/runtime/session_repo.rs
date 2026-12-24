@@ -39,7 +39,7 @@ use crate::runtime::contract::{
     SessionProjection, SessionSummary, ToolCallStatus, ToolCallView, TurnUsage,
 };
 use crate::runtime::ids::{MessageId, SessionId};
-use crate::store::Store;
+use crate::store::{ColdPage, ColdRead, Store};
 
 /// Why a session could not be written.
 #[derive(Debug, thiserror::Error)]
@@ -248,6 +248,16 @@ impl SessionRepo {
         self.store.ensure_document(id);
         self.store.rehydrate(id);
         self.store.session(id)
+    }
+
+    /// Plan a cold read for one session: what of it is still only on disk.
+    pub(crate) fn cold_read(&self, id: &str) -> Option<ColdRead> {
+        self.store.cold_read(id)
+    }
+
+    /// Install a cold read that arrived over a row nothing moved.
+    pub(crate) fn install_cold(&mut self, page: ColdPage) -> bool {
+        self.store.install_cold(page)
     }
 
     /// Read a session's fields without keeping a borrow, for a command that

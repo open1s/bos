@@ -227,6 +227,174 @@ impl OlderPage {
     }
 }
 
+/// A session row that is still metadata only: where its document and its
+/// transcript window come from. Planned under the Host state lock, decoded
+/// with the lock released, installed under it (#530).
+pub(crate) struct ColdRead {
+    session: String,
+    document: PathBuf,
+    /// The document's stamp when the read was planned: a document that moved
+    /// underneath the read is not installed.
+    stamp: Option<(u64, u64)>,
+    wants_document: bool,
+    history: Option<PathBuf>,
+}
+
+/// What one [`ColdRead`] decoded, ready to be installed under the lock.
+pub(crate) struct ColdPage {
+    session: String,
+    stamp: Option<(u64, u64)>,
+    document: Option<Session>,
+    window: Option<(usize, Vec<ChatMessage>)>,
+}
+
+impl ColdRead {
+    /// Decode the document and the transcript window. Blocking: the caller
+    /// holds no Host state lock.
+    pub(crate) fn read(self) -> ColdPage {
+        let document = if self.wants_document {
+            read_document_at(&self.document)
+        } else {
+            None
+        };
+        // A document that still carries its transcript inline is the whole
+        // window; the log holds nothing to page in.
+        let inline = document
+            .as_ref()
+            .is_some_and(|document| !document.messages.is_empty());
+        let window = match &self.history {
+            Some(dir) if !inline => read_window(&self.session, dir),
+            _ => None,
+        };
+        #[cfg(test)]
+        cold_gate::hold_while_reading(&self.session);
+        ColdPage {
+            session: self.session,
+            stamp: self.stamp,
+            document,
+            window,
+        }
+    }
+}
+
+/// The tail window of a session's log, read through a handle of its own: the
+/// store's cached index belongs to the Host state lock (#530).
+fn read_window(session: &str, dir: &Path) -> Option<(usize, Vec<ChatMessage>)> {
+    let history = History::open(dir.to_path_buf());
+    let rows = history.len();
+    if rows == 0 {
+        return None;
+    }
+    let from = rows.saturating_sub(WINDOW);
+    match history.window(from, rows - from) {
+        Ok(window) => Some((from, window)),
+        Err(error) => {
+            log::warn!(
+                "session {session}: the transcript window from row {from} of {rows} could not be read: {error}"
+            );
+            None
+        }
+    }
+}
+
+/// Test seam: a cold read a test can hold inside its disk work, so it can
+/// prove an unrelated request is served, and a document that moved while a
+/// read was on its way is not installed (#530). Keyed by session, so a read
+/// of any other chat is untouched.
+#[cfg(test)]
+pub(crate) mod cold_gate {
+    use std::sync::{Arc, Condvar, Mutex, OnceLock};
+
+    /// A held read: it says when it is inside its disk work, and waits to be
+    /// let go.
+    pub(crate) struct Held {
+        entered: Mutex<bool>,
+        entered_cv: Condvar,
+        release: Mutex<bool>,
+        release_cv: Condvar,
+    }
+
+    impl Held {
+        /// Wait until the read is inside its disk work.
+        pub(crate) fn wait_entered(&self) {
+            let mut entered = self.entered.lock().expect("cold gate");
+            while !*entered {
+                entered = self.entered_cv.wait(entered).expect("cold gate");
+            }
+        }
+
+        /// Let the read finish.
+        pub(crate) fn release(&self) {
+            *self.release.lock().expect("cold gate") = true;
+            self.release_cv.notify_all();
+        }
+    }
+
+    fn gates() -> &'static Mutex<std::collections::HashMap<String, Arc<Held>>> {
+        static GATES: OnceLock<Mutex<std::collections::HashMap<String, Arc<Held>>>> =
+            OnceLock::new();
+        GATES.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+    }
+
+    /// Hold the next cold read of `session`. The guard lets it go and forgets
+    /// the hold when dropped, even when the test panics.
+    pub(crate) fn hold(session: &str) -> Hold {
+        let held = Arc::new(Held {
+            entered: Mutex::new(false),
+            entered_cv: Condvar::new(),
+            release: Mutex::new(false),
+            release_cv: Condvar::new(),
+        });
+        gates()
+            .lock()
+            .expect("cold gate")
+            .insert(session.to_string(), Arc::clone(&held));
+        Hold {
+            session: session.to_string(),
+            held,
+        }
+    }
+
+    /// The handle a test holds; dropping it lets the read finish.
+    pub(crate) struct Hold {
+        session: String,
+        held: Arc<Held>,
+    }
+
+    impl Hold {
+        /// Wait until the read is inside its disk work.
+        pub(crate) fn wait_entered(&self) {
+            self.held.wait_entered();
+        }
+
+        /// Let the read finish.
+        pub(crate) fn release(&self) {
+            self.held.release();
+        }
+    }
+
+    impl Drop for Hold {
+        fn drop(&mut self) {
+            self.held.release();
+            gates().lock().expect("cold gate").remove(&self.session);
+        }
+    }
+
+    /// Called by a cold read: wait while a test holds its session.
+    pub(crate) fn hold_while_reading(session: &str) {
+        let held = gates().lock().expect("cold gate").get(session).cloned();
+        let Some(held) = held else {
+            return;
+        };
+        *held.entered.lock().expect("cold gate") = true;
+        held.entered_cv.notify_all();
+        let mut release = held.release.lock().expect("cold gate");
+        while !*release {
+            release = held.release_cv.wait(release).expect("cold gate");
+        }
+    }
+}
+
 /// A page read that failed, carried by the page result.
 #[derive(Debug, Clone)]
 pub(crate) struct PageFailure {
@@ -535,6 +703,34 @@ fn partial_metadata(bytes: &[u8]) -> (u32, usize) {
 fn read_document_at(path: &Path) -> Option<Session> {
     let file = fs::File::open(path).ok()?;
     serde_json::from_reader(BufReader::new(file)).ok()
+}
+
+/// Fill a metadata-only row from its document.
+fn adopt_document(session: &mut Session, document: Session) {
+    session.title = document.title;
+    session.created_at = document.created_at;
+    session.updated_at = document.updated_at;
+    session.workspace = document.workspace;
+    session.provider = document.provider;
+    session.model = document.model;
+    session.agent_preset = document.agent_preset;
+    session.subagent = document.subagent;
+    session.pinned = document.pinned;
+    session.archived_at = document.archived_at;
+    session.plan = document.plan;
+    session.goal = document.goal;
+    session.plan_mode = document.plan_mode;
+    session.compacted = document.compacted;
+    session.feedback = document.feedback;
+    session.archived = document.archived;
+    session.compactions = document.compactions;
+    session.compact_command = document.compact_command;
+    // A document written before the Parquet log still carries its
+    // transcript inline; keep it so the first save migrates it into the log.
+    if session.messages.is_empty() && !document.messages.is_empty() {
+        session.messages = document.messages;
+    }
+    session.loaded = true;
 }
 
 /// The metadata a session row needs, without its full document.
@@ -1120,36 +1316,80 @@ impl Store {
         let Some(document) = read_document_at(&path) else {
             return;
         };
-        let session = &mut self.sessions[at];
-        session.title = document.title;
-        session.created_at = document.created_at;
-        session.updated_at = document.updated_at;
-        session.workspace = document.workspace;
-        session.provider = document.provider;
-        session.model = document.model;
-        session.agent_preset = document.agent_preset;
-        session.subagent = document.subagent;
-        session.pinned = document.pinned;
-        session.archived_at = document.archived_at;
-        session.plan = document.plan;
-        session.goal = document.goal;
-        session.plan_mode = document.plan_mode;
-        session.compacted = document.compacted;
-        session.feedback = document.feedback;
-        session.archived = document.archived;
-        session.compactions = document.compactions;
-        session.compact_command = document.compact_command;
-        // A document written before the Parquet log still carries its
-        // transcript inline; keep it so the first save migrates it into the log.
-        if session.messages.is_empty() && !document.messages.is_empty() {
-            session.messages = document.messages;
-        }
-        session.loaded = true;
-        let base = MetaBase::of(session);
+        adopt_document(&mut self.sessions[at], document);
+        let base = MetaBase::of(&self.sessions[at]);
         self.meta_base.borrow_mut().insert(id.to_string(), base);
         self.doc_stamps
             .borrow_mut()
             .insert(id.to_string(), document_stamp(&path));
+    }
+
+    /// Plan the read of a row that is still metadata only: what of it lives
+    /// on disk is named here, decoded by the caller with the Host state lock
+    /// released, and installed by [`Store::install_cold`] if nothing moved in
+    /// between (#530). A row already hydrated plans nothing, so the warm path
+    /// does no I/O at all.
+    pub(crate) fn cold_read(&self, id: &str) -> Option<ColdRead> {
+        let session = self.sessions.iter().find(|session| session.id == id)?;
+        let wants_document = !session.loaded;
+        // `rehydrate` reads a window only for a row that carries none.
+        let wants_window = session.paged_from.is_none() && session.messages.is_empty();
+        if !wants_document && !wants_window {
+            return None;
+        }
+        let document = self.document_path(session);
+        Some(ColdRead {
+            session: id.to_string(),
+            stamp: document_stamp(&document),
+            history: wants_window.then(|| History::dir_for(self.dir_for(session), id)),
+            document,
+            wants_document,
+        })
+    }
+
+    /// Install a decoded cold read when the row is still the one it was
+    /// planned from. A document that moved while the read was on its way is
+    /// dropped rather than written over the newer state: the row is read
+    /// again here, under the lock, with the cached history dropped so the
+    /// read sees the newer log (#530).
+    pub(crate) fn install_cold(&mut self, page: ColdPage) -> bool {
+        let Some(at) = self.sessions.iter().position(|row| row.id == page.session) else {
+            return false;
+        };
+        let path = self.document_path(&self.sessions[at]);
+        if document_stamp(&path) != page.stamp {
+            self.reload_session(&page.session);
+            return false;
+        }
+        let mut installed = false;
+        if let Some(document) = page.document
+            && !self.sessions[at].loaded
+        {
+            adopt_document(&mut self.sessions[at], document);
+            let base = MetaBase::of(&self.sessions[at]);
+            self.meta_base
+                .borrow_mut()
+                .insert(page.session.clone(), base);
+            self.doc_stamps
+                .borrow_mut()
+                .insert(page.session.clone(), page.stamp);
+            installed = true;
+        }
+        // The window is installed only onto the row the plan saw carry none:
+        // a row that gained one in between keeps what it has.
+        if let Some((from, window)) = page.window {
+            let session = &mut self.sessions[at];
+            if session.paged_from.is_none() && session.messages.is_empty() {
+                // `compacted` is a GLOBAL index, so a window that starts at a
+                // different global row needs no adjustment here; request_start
+                // maps it (the same rule as `rehydrate`).
+                session.loaded_from = from;
+                session.paged_from = Some(from);
+                session.messages = window;
+                installed = true;
+            }
+        }
+        installed
     }
 
     /// Look up a session by id for mutation.
