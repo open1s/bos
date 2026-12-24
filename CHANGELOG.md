@@ -1,5 +1,30 @@
 # Changelog
 
+## v4.1.51 (2026-12-24)
+
+A model's context limit is measured instead of assumed, and a model can carry
+its own auto-compact threshold.
+
+- **Model context limits come from the provider (#531).** A new capability
+  subsystem discovers per-model limits as typed evidence (`context.total_max`,
+  `context.input_max`, `generation.max_output`, …) from each provider family —
+  OpenAI-compatible endpoints, NVIDIA NIM, Anthropic, Ollama, HuggingFace and
+  local GGUF metadata — with a cache, stale-last-known-good fallback and a
+  resolver that never invents a default: an undetected limit stays unknown.
+- **The model picker and editor show the detected window.** Fetching a
+  provider's model list now runs through the capability service, so the picker
+  lists each model's context length and a model row repaints its resolved window
+  as the id or window is typed.
+- **Per-model auto-compact threshold.** A model entry carries an explicit
+  `context_window` and `auto_compact_threshold`, edited in the row's advanced
+  options with numeric-only input. Effective context resolves explicit window →
+  detected limit → workspace `context_budget`, and a zero `context_budget` still
+  disables compaction.
+- **One pressure ceiling for both folds.** `runtime::compaction::trigger_ceiling`
+  derives the pre-turn trigger and clamps a declared threshold to what the
+  window can prompt; the engine's mid-turn budget uses the same ceiling, so a
+  model's threshold also fires during a turn, not only before it.
+
 ## v4.1.50 (2026-12-23)
 
 A rebuild replaces the graph it removes, and a queued merge can no longer put
