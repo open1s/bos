@@ -4,7 +4,7 @@
 - **Date:** 2026-12-24
 - **Scope:** Ferris Core, Ferris Runtime adapters, Ferris SDK, BSH extension host, Capability System, Federation
 - **Baseline:** `main` at `a30111078bfbcd7bf3fdad61b249c8b198ce0926`
-- **Related:** [Ferris Contribution Catalog and Atomic Publication](ferris-contribution-catalog.md), [Ferris Generation Lifecycle Contract](../ferris-generation-lifecycle-contract.md), [Model Capability Discovery](../model-capabilities.md), [Model Capabilities](../model-capabilities.md)
+- **Related:** [Ferris Contribution Catalog and Atomic Publication](ferris-contribution-catalog.md), [Ferris Generation Lifecycle Contract](../ferris-generation-lifecycle-contract.md), [Model Capability Discovery](../model-capabilities.md)
 
 ## 1. Summary
 
