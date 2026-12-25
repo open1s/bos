@@ -1,5 +1,30 @@
 # Changelog
 
+## v4.1.52 (2026-12-25)
+
+The context meter reports the model's own context size, auto-compaction folds
+on that measured pressure, and the stat row shows a live token rate only while
+output is arriving.
+
+- **The context meter reads the last model call, not the turn's sum.**
+  `MessageUsage`/`TurnUsage` now carry `context_tokens` from the final model
+  call of a turn, so a multi-step tool loop no longer adds every call's prompt
+  to the meter (a ~198K request with nine calls read as ~1.8M / 1M = 100%
+  instead of ~19%). Rows written before the field price the next request
+  instead of trusting that summed figure.
+- **Auto-compaction honours the provider-measured context.** The pre-turn
+  trigger also compares the transcript's newest `context_tokens` against the
+  same four-fifths ceiling, so a tokenizer denser than the character heuristic
+  still folds at the configured pressure; the window and Host paths share it.
+- **The stat row's token rate is live and honest.** It is computed from
+  streamed text and reasoning deltas over a sliding window with a one-second
+  floor, appears with the first delta, hides after 1.5s with no output (tool
+  waits, thinking pauses, turn end), and only reports the active streaming
+  session instead of mixing in an older turn's usage.
+- **A pre-push hook gates formatting and lints.** `.githooks/pre-push` runs
+  `cargo fmt --all -- --check` and `cargo clippy --all-targets -- -D warnings`;
+  enable it with `git config core.hooksPath .githooks`.
+
 ## v4.1.51 (2026-12-24)
 
 A model's context limit is measured instead of assumed, and a model can carry
