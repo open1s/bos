@@ -1,5 +1,36 @@
 # Changelog
 
+## v4.1.54 (2026-12-25)
+
+Model-facing tool names are unified to verb-first, self-describing names across
+jobs, tasks, federation, schedules, agents and mail; metadata, guidance, policy,
+UI, bindings and docs follow.
+
+- **Job tools** — `job_list` / `job_output` / `job_kill` are now `list_jobs` /
+  `poll_job` / `kill_job`. There is no `spawn_job`: background jobs start with
+  `bash`'s `run_in_background` flag.
+- **Task tools** — `task_create` / `task_join` / `task_status` / `task_list` /
+  `task_retry` / `task_graph` / `task_cancel` are now `spawn_task` / `poll_task` /
+  `poll_task_status` / `list_tasks` / `spawn_task_retry` / `spawn_task_graph` /
+  `kill_task`.
+- **Federation tools** — `federation_status` / `federation_peers` /
+  `federation_capabilities` / `federation_delegate` / `federation_await` /
+  `federation_cancel` / `federation_query` / `federation_cleanup` are now
+  `poll_federation_status` / `list_federation_peers` /
+  `list_federation_capabilities` / `spawn_federation_delegation` /
+  `poll_federation_delegation` / `kill_federation_delegation` /
+  `poll_federation_peer_knowledge` / `kill_federation_peer_artifacts`.
+- **Schedule tools** — `schedule_list` / `schedule_create` / `schedule_edit` /
+  `schedule_delete` are now `list_schedules` / `spawn_schedule` /
+  `edit_schedule` / `kill_schedule`.
+- **Agent tools** — `subagent` / `interrupt_agent` / `talk_to` / `listen` are now
+  `spawn_agent` / `kill_agent` / `send_agent_message` / `poll_inbox`.
+- **Policy, UI and guidance follow the new names.** The baseline gated
+  capability list, `CORE_TOOLS`, tool views and metadata, settings/template
+  vocabulary, TUI labels, binding docs/tests and the policy/task/federation/
+  scheduling docs are updated. Federation wire `task_*` operations and
+  conceptual `subagent` identifiers stay unchanged.
+
 ## v4.1.53 (2026-12-25)
 
 The model-facing prompts are tighter, and the initial tool scope comes from one
