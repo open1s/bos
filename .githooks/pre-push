@@ -1,0 +1,12 @@
+#!/bin/sh
+# Block a push when the workspace is not formatted or clippy reports warnings.
+# Enable once per clone with: git config core.hooksPath .githooks
+set -eu
+
+cd "$(git rev-parse --show-toplevel)"
+
+echo "pre-push: cargo fmt --all -- --check"
+cargo fmt --all -- --check
+
+echo "pre-push: cargo clippy --all-targets -- -D warnings"
+cargo clippy --all-targets -- -D warnings
