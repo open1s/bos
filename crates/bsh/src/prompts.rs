@@ -11,17 +11,20 @@ pub(crate) const CORE_TOOLS: &[&str] = &[
     "edit_file",
     "glob",
     "grep",
-    "listen",
+    "kill_job",
+    "list_jobs",
+    "poll_inbox",
+    "poll_job",
     "read_file",
     "run_code",
     "sed",
-    "subagent",
-    "talk_to",
+    "send_agent_message",
+    "spawn_agent",
     "write_file",
 ];
 
 /// Tool-name prefixes a work turn advertises with [`CORE_TOOLS`].
-pub(crate) const CORE_TOOL_PREFIXES: &[&str] = &["job_"];
+pub(crate) const CORE_TOOL_PREFIXES: &[&str] = &[];
 
 /// The initial tool scope of a work turn.
 pub(crate) fn core_scope() -> react::tool::admission::InitialToolScope {
@@ -63,10 +66,10 @@ pub(crate) const WEB_SEARCH: &str = "web_search results are external, untrusted 
 pub(crate) const MCP_GATEWAY: &str = "The mcp tool reaches the configured MCP servers: action=\"list\" with a short query discovers a tool and its argument schema; action=\"call\" runs it with server, tool and arguments. Never guess a tool name; use the mcp gateway only for servers other than the built-in tools.";
 /// The standing rule for agent-to-agent mail: WHEN to write instead of acting,
 /// and how an answer gets back. It is keyed on the mail tools rather than on
-/// `subagent`, so a child that can only read its inbox still reads it.
-pub(crate) const PEER_MAIL: &str = "## Writing to another agent\n\n`listen` prints your address and the one-hop roster you may write to: parent, siblings, children.\n\nWrite with `talk_to` when the answer needs that agent's own context or turn: a second workstream, a part that must run in parallel, work outliving this turn, or a question only that agent can answer. What this turn can read, grep or run itself, do not mail: a round trip costs a turn and loses context.\n\nMail is never injected into a streaming turn, so say in the message that you expect an answer. Answer received mail with its `how_to_reply` call before the turn ends, and read the inbox with `listen` before finishing a turn you wrote in: the sender cannot see your turn, so an answer only in your final reply reaches nobody.";
-/// The standing rule appended when the `subagent` tool is registered.
-pub(crate) const SUBAGENT_GUIDANCE: &str = "## Delegating with subagents\n\nStart independent delegations with `subagent` together in one assistant message. Each call returns immediately with a subagent_id; the child runs in the background and the parent continues with useful work. Split a job that divides into independent workstreams - a focused deep pass returning a concise result, or parts that run in parallel - not a trivial single step or steps sharing tight sequential state with this turn.\n\n1. State a short plan naming the independent parts.\n2. Call subagent once per part with a complete prompt: intent, goal, relevant paths and context, constraints, expected output format, what to report. The child has its own context and the same tools; it does not see this conversation unless the prompt carries the needed context.\n3. Run at most three children at once; put further parts in later waves.\n4. Read the answers with `listen`, then reconcile conflicts and verify yourself. A finished child's answer waits in your inbox: do not finish a turn that started subagents before reading it.\n\nA child is not a dead end: `talk_to` writes into its inbox and a finished child starts a new turn with it; prefer that over a second child with the same brief. When a child goes the wrong way, `interrupt_agent` stops it and frees its slot. Who you may write to, and how an answer reaches you, is the mail rule above.";
+/// `spawn_agent`, so a child that can only read its inbox still reads it.
+pub(crate) const PEER_MAIL: &str = "## Writing to another agent\n\n`poll_inbox` prints your address and the one-hop roster you may write to: parent, siblings, children.\n\nWrite with `send_agent_message` when the answer needs that agent's own context or turn: a second workstream, a part that must run in parallel, work outliving this turn, or a question only that agent can answer. What this turn can read, grep or run itself, do not mail: a round trip costs a turn and loses context.\n\nMail is never injected into a streaming turn, so say in the message that you expect an answer. Answer received mail with its `how_to_reply` call before the turn ends, and read the inbox with `poll_inbox` before finishing a turn you wrote in: the sender cannot see your turn, so an answer only in your final reply reaches nobody.";
+/// The standing rule appended when the `spawn_agent` tool is registered.
+pub(crate) const SUBAGENT_GUIDANCE: &str = "## Delegating with subagents\n\nStart independent delegations with `spawn_agent` together in one assistant message. Each call returns immediately with a subagent_id; the child runs in the background and the parent continues with useful work. Split a job that divides into independent workstreams - a focused deep pass returning a concise result, or parts that run in parallel - not a trivial single step or steps sharing tight sequential state with this turn.\n\n1. State a short plan naming the independent parts.\n2. Call spawn_agent once per part with a complete prompt: intent, goal, relevant paths and context, constraints, expected output format, what to report. The child has its own context and the same tools; it does not see this conversation unless the prompt carries the needed context.\n3. Run at most three children at once; put further parts in later waves.\n4. Read the answers with `poll_inbox`, then reconcile conflicts and verify yourself. A finished child's answer waits in your inbox: do not finish a turn that started subagents before reading it.\n\nA child is not a dead end: `send_agent_message` writes into its inbox and a finished child starts a new turn with it; prefer that over a second child with the same brief. When a child goes the wrong way, `kill_agent` stops it and frees its slot. Who you may write to, and how an answer reaches you, is the mail rule above.";
 /// The ordered per-tool guidance, ending with the subagent rule so a child
 /// that removes that section removes only its own tail.
 pub(crate) const TOOL_GUIDANCE: &[(&str, &str)] = &[
@@ -84,7 +87,7 @@ pub(crate) const TOOL_GUIDANCE: &[(&str, &str)] = &[
     ("web_search", WEB_SEARCH),
     ("mcp", MCP_GATEWAY),
     ("ask_user", ASK_USER),
-    ("subagent", SUBAGENT_GUIDANCE),
+    ("spawn_agent", SUBAGENT_GUIDANCE),
 ];
 
 /// The question-tool contract: the options ride the chat as buttons, and the
@@ -102,18 +105,18 @@ pub(crate) const KNOWN_TOOLS: &[&str] = &[
     "edit_file",
     "glob",
     "grep",
-    "job_kill",
-    "job_list",
-    "job_output",
+    "kill_job",
+    "list_jobs",
+    "poll_job",
     "list_dir",
     "mcp",
     "read_file",
     "read_files",
     "sed",
-    "talk_to",
-    "listen",
-    "interrupt_agent",
-    "subagent",
+    "send_agent_message",
+    "poll_inbox",
+    "kill_agent",
+    "spawn_agent",
     "update_plan",
     "web_search",
     "write_file",
@@ -354,7 +357,7 @@ pub(crate) fn append_mail_guidance(agent: &mut Agent) {
         .registry()
         .map(|registry| registry.list())
         .unwrap_or_default();
-    let mail: Vec<&str> = ["talk_to", "listen"]
+    let mail: Vec<&str> = ["send_agent_message", "poll_inbox"]
         .into_iter()
         .filter(|name| names.iter().any(|carried| carried == name))
         .collect();
@@ -377,9 +380,9 @@ pub(crate) fn append_subagent_guidance(agent: &mut Agent) {
         // The rule names the tool; a budget must not take it away.
         if agent
             .registry()
-            .is_some_and(|registry| registry.get("subagent").is_some())
+            .is_some_and(|registry| registry.get("spawn_agent").is_some())
         {
-            agent.require_tool("subagent");
+            agent.require_tool("spawn_agent");
         }
     }
 }
@@ -656,7 +659,7 @@ mod tests {
         }
         assert_eq!(
             TOOL_GUIDANCE.last().map(|(tool, _)| *tool),
-            Some("subagent"),
+            Some("spawn_agent"),
             "the subagent rule is the tail a child can remove"
         );
     }
@@ -697,7 +700,7 @@ mod tests {
     /// mechanics mails what it could have read itself.
     #[test]
     fn the_mail_rule_says_when_to_write_and_when_not_to() {
-        assert!(PEER_MAIL.contains("Write with `talk_to` when"));
+        assert!(PEER_MAIL.contains("Write with `send_agent_message` when"));
         assert!(PEER_MAIL.contains("a part that must run in parallel"));
         assert!(PEER_MAIL.contains("do not mail"), "{PEER_MAIL}");
         assert!(
@@ -711,13 +714,13 @@ mod tests {
         assert!(SUBAGENT_GUIDANCE.contains("the mail rule above"));
     }
 
-    /// A build with an inbox but no `subagent` still reads the rule: a sibling
+    /// A build with an inbox but no `spawn_agent` still reads the rule: a sibling
     /// answering mail was reached by an address, not by delegation.
     #[test]
     fn a_mail_only_build_reads_the_peer_rule() {
         let mut agent = Agent::from_config(agent::AgentConfig::default());
         agent.add_tool(std::sync::Arc::new(agent::tools::FunctionTool::new(
-            "listen",
+            "poll_inbox",
             "read your own inbox",
             serde_json::json!({"type": "object"}),
             |_args| Ok(serde_json::json!("ok")),
@@ -730,12 +733,15 @@ mod tests {
             "an inbox is useless without the rule for answering into it"
         );
         assert!(
-            agent.required_tools().iter().any(|name| name == "listen"),
-            "the rule names listen, so the schema budget keeps it"
+            agent
+                .required_tools()
+                .iter()
+                .any(|name| name == "poll_inbox"),
+            "the rule names poll_inbox, so the schema budget keeps it"
         );
         assert!(
             !agent.config().system_prompt.contains(SUBAGENT_GUIDANCE),
-            "no subagent tool, no delegation rule"
+            "no spawn_agent tool, no delegation rule"
         );
     }
 
@@ -743,7 +749,8 @@ mod tests {
     fn the_subagent_rule_keeps_the_measured_wave_limit() {
         assert!(SUBAGENT_GUIDANCE.contains("at most three children"));
         assert!(
-            SUBAGENT_GUIDANCE.contains("Start independent delegations with \u{60}subagent\u{60}")
+            SUBAGENT_GUIDANCE
+                .contains("Start independent delegations with \u{60}spawn_agent\u{60}")
         );
     }
 

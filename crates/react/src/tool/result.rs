@@ -648,12 +648,12 @@ mod tests {
         }
     }
 
-    /// A job's state is not the call's outcome: `job_output` succeeded even
+    /// A job's state is not the call's outcome: `poll_job` succeeded even
     /// when it reports that the job failed.
     #[test]
     fn a_domain_status_is_not_mistaken_for_the_call_outcome() {
         let job = ToolResult::from_value(
-            "job_output",
+            "poll_job",
             json!({"id": "job-1", "status": "failed", "exit_code": 2, "output": ""}),
         );
         assert_eq!(job.status, ToolStatus::Success, "the call returned the job");
@@ -661,7 +661,7 @@ mod tests {
         assert_eq!(job.data["status"], "failed", "the job's state is preserved");
 
         let running = ToolResult::from_value(
-            "job_output",
+            "poll_job",
             json!({"id": "job-1", "status": "running", "output": "partial"}),
         );
         assert_eq!(

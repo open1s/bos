@@ -6671,7 +6671,7 @@ fn the_tasks_graph_draws_the_run_tree(cx: &mut TestAppContext) {
     );
     assert!(
         cx.debug_bounds("task-graph-node-task-graph-1").is_some(),
-        "a task_create record is a graph node"
+        "a spawn_task record is a graph node"
     );
 
     let list = cx
@@ -22216,9 +22216,7 @@ fn a_call_inside_another_becomes_a_subtool(cx: &mut TestAppContext) {
             session.messages[1]
                 .tools
                 .push(tool("run_code", 1_000, 5_000));
-            session.messages[1]
-                .tools
-                .push(tool("job_output", 2_000, 100));
+            session.messages[1].tools.push(tool("poll_job", 2_000, 100));
             session.messages[1].tools.push(tool("bash", 7_000, 100));
         }
         let shell = cx.new(|cx| Shell::build_for_test(window, None, state, cx));

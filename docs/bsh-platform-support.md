@@ -26,7 +26,7 @@ test modules enforce it on each host.
 |---|---|---|---|---|
 | BashTool (`bash`) | yes | yes | yes (Git Bash / WSL) | POSIX dialect; Windows resolves an installed Bash runtime or refuses with an actionable error; never reinterpreted as CMD/PowerShell. WSL is refused under confinement (no AppContainer on the Linux side). |
 | File tools (read/write/edit/glob/grep) | yes | yes | yes | workspace validator hardened for Windows path forms (#308) |
-| Background jobs (`job_*`) | yes | yes | yes | tree termination confirmed before "killed" (#312) |
+| Background jobs (`list_jobs`, `poll_job`, `kill_job`) | yes | yes | yes | tree termination confirmed before "killed" (#312) |
 | External hooks | yes | yes | yes | run through the process runtime with a bounded timeout and tree kill (#319) |
 | MCP tools | yes | yes | yes | per-server/per-tool governance before invocation (#330); bounded call deadline + retirement (#331); tree cleanup (#315); native env (#318) |
 | Sandbox (heel) | yes (SBPL) | yes (Landlock) | yes (AppContainer) | one implementation; a backend that cannot confine refuses rather than running unconfined |

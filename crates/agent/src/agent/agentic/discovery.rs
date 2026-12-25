@@ -1295,7 +1295,7 @@ mod tests {
                 "Record and update a task list to plan multi-step work and show progress.",
             ),
             (
-                "job_output",
+                "poll_job",
                 "Read a background job's captured output and status.",
             ),
             ("web_search", "Search the web and return ranked sources."),
@@ -1326,7 +1326,7 @@ mod tests {
             ("replace text in a file", "edit_file"),
             ("find files by name", "glob"),
             ("search the code for a pattern", "grep"),
-            ("check on a background job", "job_output"),
+            ("check on a background job", "poll_job"),
             ("browse a web page", "browser_open"),
             ("plan the steps", "update_plan"),
         ];

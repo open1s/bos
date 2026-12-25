@@ -15112,7 +15112,7 @@ fn subagents_body(pane: &SubagentsPane, width: usize, now: DateTime<Utc>) -> Vec
     if report.runs.is_empty() {
         return wrap(
             "  ",
-            "no child run yet; a turn that delegates with the subagent tool lists its children here, with the task each was given and the answer it produced",
+            "no child run yet; a turn that delegates with the spawn_agent tool lists its children here, with the task each was given and the answer it produced",
             width,
         );
     }
@@ -17133,7 +17133,7 @@ fn tool_kind(tool: &str) -> String {
         "load_skill" => "Skill",
         "update_plan" => "Plan",
         "ask_user" => "Ask",
-        "spawn_subagent" | "subagent" => "Delegate",
+        "spawn_subagent" | "spawn_agent" => "Delegate",
         _ => return tool.to_string(),
     };
     kind.to_string()
@@ -17155,7 +17155,7 @@ fn tool_glyph(tool: &str) -> &'static str {
         "load_skill" => "✦",
         "update_plan" => "☑",
         "ask_user" => "?",
-        "spawn_subagent" | "subagent" => "⇉",
+        "spawn_subagent" | "spawn_agent" => "⇉",
         _ => "⚙",
     }
 }
@@ -28418,7 +28418,7 @@ fn an_opened_record_keeps_the_card_under_the_pointer() {
         execution_id: None,
         message_id: Some(prompt),
         step: 83,
-        tool: "job_output".to_string(),
+        tool: "poll_job".to_string(),
         summary: "7a3c1e0d-a9b1-4d15-b844-5b8509316fc1".to_string(),
         args: serde_json::json!({"id": "7a3c1e0d", "wait_ms": 30000}).to_string(),
         status: ToolCallStatus::Completed,
@@ -28445,7 +28445,7 @@ fn an_opened_record_keeps_the_card_under_the_pointer() {
     let before = frame_text(&app);
     let header = before
         .iter()
-        .position(|line| line.contains("job_output"))
+        .position(|line| line.contains("poll_job"))
         .expect("the card header is drawn");
     let held = app.document.borrow().len();
 
@@ -28460,7 +28460,7 @@ fn an_opened_record_keeps_the_card_under_the_pointer() {
     let drew = after.join("\n");
     let header_after = after
         .iter()
-        .position(|line| line.contains("job_output"))
+        .position(|line| line.contains("poll_job"))
         .expect("the card is still drawn");
     assert!(
         header_after < header,

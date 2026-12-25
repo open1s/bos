@@ -25,7 +25,7 @@ JavaScript and the app. This release tracks BSH 4.1.1; the binding API is unchan
 - **Live Tool and Skill Updates** — Add tools/skills to a running turn without rebuilding the agent
 - **Compaction** — Every request is compacted before it is sent, so a long session stops paying twice for the same content: a repeated tool result folds into its newest copy, and an unused discovered schema or idle skill body ages out of the request. Mechanical history compaction and model-written checkpoints remain available via `compact_now`
 - **Plans and Goals** — A shared working plan, durable goals, and the `update_plan`/`get_goal` tools
-- **Background Jobs** — A `JobRegistry` plus `job_output`/`job_kill` for detached processes
+- **Background Jobs** — A `JobRegistry` plus `poll_job`/`kill_job` for detached processes
 - **Steering** — Queue a message into the running turn's next step
 - **Prompt Templates** — `render_template`, `with_memory` and `estimate_tokens` from the Rust core
 - **Ferris Extensions** — Implement the Ferris SDK Extension interface in Python with `FerrisHarness`, or install and run packages with `FerrisHost`

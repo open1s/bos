@@ -3879,9 +3879,13 @@ impl Shell {
         }
         let eff = self.state.effective_in(&run.session);
         let policy = crate::caps::policy_for_effective(&self.state.settings, &eff);
-        if let Err(refusal) =
-            crate::caps::check_spawn(&policy, "subagent", &run.session, &eff.preset_id, &eff.root)
-        {
+        if let Err(refusal) = crate::caps::check_spawn(
+            &policy,
+            "spawn_agent",
+            &run.session,
+            &eff.preset_id,
+            &eff.root,
+        ) {
             self.state.notice(refusal);
             return;
         }
@@ -4032,7 +4036,7 @@ impl Shell {
             let policy = crate::caps::policy_for_effective(&self.state.settings, &eff);
             if let Err(refusal) = crate::caps::check_spawn(
                 &policy,
-                "subagent",
+                "spawn_agent",
                 &run.session,
                 &eff.preset_id,
                 &eff.root,

@@ -64,7 +64,7 @@ impl AuditCategory {
             "write_file" | "edit_file" | "sed" | "write" | "edit" | "patch" | "create_file"
             | "delete_file" | "move_file" | "rename_file" => AuditCategory::FileWrite,
             "bash" | "shell" | "run_command" | "exec" => AuditCategory::Shell,
-            "subagent" => AuditCategory::Subagent,
+            "spawn_agent" => AuditCategory::Subagent,
             // The browser's tools are named "browser_*", and they own the pane
             // rather than merely reaching the network.
             _ if name.starts_with("browser_") => AuditCategory::Browser,
@@ -1325,7 +1325,10 @@ mod tests {
             AuditCategory::classify("web_search"),
             AuditCategory::Network
         );
-        assert_eq!(AuditCategory::classify("subagent"), AuditCategory::Subagent);
+        assert_eq!(
+            AuditCategory::classify("spawn_agent"),
+            AuditCategory::Subagent
+        );
         assert_eq!(AuditCategory::classify("update_plan"), AuditCategory::Other);
         // The browser's own tools own the right pane, so they are their own
         // family rather than plain Network.
@@ -1439,7 +1442,7 @@ mod tests {
             11_200,
         ));
         session.messages[3].tools.push(tool(
-            "subagent",
+            "spawn_agent",
             r#"{"prompt":"go"}"#,
             Some("done"),
             40,

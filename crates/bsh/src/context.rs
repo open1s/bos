@@ -85,17 +85,17 @@ pub(crate) fn render_agents(headers: &[crate::subagent::SubagentHeader]) -> Opti
         let (state, hint) = match header.status {
             crate::subagent::SubagentStatus::Running => (
                 "running",
-                "still working; listen with wait_seconds wakes on its answer, talk_to \
+                "still working; poll_inbox with wait_seconds wakes on its answer, send_agent_message \
                  adds to it, and stopping the session ends it",
             ),
             crate::subagent::SubagentStatus::Done => (
                 "done",
-                "settled; listen reads its answer. Has nothing arrived? talk_to to its \
+                "settled; poll_inbox reads its answer. Has nothing arrived? send_agent_message to its \
                  id asks it for the result again - waiting returns nothing",
             ),
             crate::subagent::SubagentStatus::Failed => (
                 "failed",
-                "settled on an error; listen reads it, and talk_to asks for what it has \
+                "settled on an error; poll_inbox reads it, and send_agent_message asks for what it has \
                  or starts it again - waiting returns nothing",
             ),
         };
@@ -120,13 +120,13 @@ pub(crate) fn render_agents(headers: &[crate::subagent::SubagentHeader]) -> Opti
     }
     if headers.len() > shown.len() {
         out.push_str(&format!(
-            "- ... {} older run(s); listen lists them too\n",
+            "- ... {} older run(s); poll_inbox lists them too\n",
             headers.len() - shown.len()
         ));
     }
     out.push_str(
         "Never poll a settled child, and never assume its mail reached you: ask it with \
-         talk_to, which starts a new turn on its own transcript.\n",
+         send_agent_message, which starts a new turn on its own transcript.\n",
     );
     Some(out)
 }
@@ -1138,7 +1138,7 @@ mod tests {
             .find(|row| row.starts_with("- sub-1 \"Census\" done, 1m12s"))
             .unwrap_or_else(|| panic!("{block}"));
         assert!(
-            done_row.contains("talk_to") && done_row.contains("again"),
+            done_row.contains("send_agent_message") && done_row.contains("again"),
             "a done child says how to ask again without waiting: {done_row}"
         );
         let failed_row = block
@@ -1146,7 +1146,7 @@ mod tests {
             .find(|row| row.starts_with("- sub-2 \"Lint\" failed, 8s"))
             .unwrap_or_else(|| panic!("{block}"));
         assert!(
-            failed_row.contains("listen") && failed_row.contains("waiting returns nothing"),
+            failed_row.contains("poll_inbox") && failed_row.contains("waiting returns nothing"),
             "a failed child says what to read and that waiting is pointless: {failed_row}"
         );
         assert!(
@@ -1248,7 +1248,7 @@ mod tests {
         assert_eq!(count(&agent), 1);
         let second = AssemblySnapshot::build(
             vec![roster_block(&format!(
-                "{AGENTS_CONTEXT_PREAMBLE}\n- sub-1 \"Census\" done, 9s - settled, listen reads its answer"
+                "{AGENTS_CONTEXT_PREAMBLE}\n- sub-1 \"Census\" done, 9s - settled, poll_inbox reads its answer"
             ))],
             SourceVersions::default(),
             None,

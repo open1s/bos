@@ -8,7 +8,7 @@ use crate::tools::bash::BashPolicy;
 use react::tool::{Tool, ToolError};
 use serde_json::Value;
 
-/// How long job_output may wait for a job to settle.
+/// How long poll_job may wait for a job to settle.
 pub const MAX_WAIT_MS: u64 = 30_000;
 
 /// Characters of one command line the roster keeps.
@@ -204,7 +204,7 @@ impl Tool for JobTool {
                 .to_string(),
             Kind::List => "List this session's background jobs, newest first: id, status, \
                  duration, command and the size of the captured output. Use it when you \
-                 need a job id you no longer hold; read one with job_output."
+                 need a job id you no longer hold; read one with poll_job."
                 .to_string(),
         }
     }
@@ -307,8 +307,7 @@ mod tests {
 
     #[test]
     fn an_unknown_id_is_refused() {
-        let tool =
-            JobTool::reader("job_output").with_jobs(Arc::new(JobRegistry::new()), "session-a");
+        let tool = JobTool::reader("poll_job").with_jobs(Arc::new(JobRegistry::new()), "session-a");
         match tool.run(&serde_json::json!({ "id": "nope" })) {
             Err(ToolError::Failed(message)) => assert!(message.contains("no such")),
             other => panic!("expected a refusal, got {other:?}"),
@@ -319,12 +318,12 @@ mod tests {
     fn another_session_cannot_read_or_kill_a_job() {
         let registry = Arc::new(JobRegistry::new());
         let id = registry.begin("session-a", "bash", "sleep 5");
-        let read = JobTool::reader("job_output").with_jobs(registry.clone(), "session-b");
+        let read = JobTool::reader("poll_job").with_jobs(registry.clone(), "session-b");
         assert!(
             read.run(&serde_json::json!({ "id": id })).is_err(),
             "a different session must not read it"
         );
-        let kill = JobTool::stopper("job_kill").with_jobs(registry.clone(), "session-b");
+        let kill = JobTool::stopper("kill_job").with_jobs(registry.clone(), "session-b");
         assert!(kill.run(&serde_json::json!({ "id": id })).is_err());
         assert_eq!(
             registry.job(&id).expect("job").status,
@@ -347,7 +346,7 @@ mod tests {
 # rule: no-job-kill
 verdict := {"allow": false, "rule": "no-job-kill", "reason": "jobs may not be stopped here"} if {
     input.action == "spawn"
-    input.tool == "job_kill"
+    input.tool == "kill_job"
 } else := {"allow": true, "rule": "workspace-allow"}
 "#,
         );
@@ -355,7 +354,7 @@ verdict := {"allow": false, "rule": "no-job-kill", "reason": "jobs may not be st
             [crate::policy::baseline_source(), deny_kill],
             PolicyData::new(root.path()),
         ));
-        let kill = JobTool::stopper("job_kill")
+        let kill = JobTool::stopper("kill_job")
             .with_policy(policy, "session-a", "preset")
             .with_jobs(registry.clone(), "session-a");
         match kill.run(&serde_json::json!({ "id": id })) {
@@ -377,7 +376,7 @@ verdict := {"allow": false, "rule": "no-job-kill", "reason": "jobs may not be st
         let id = registry.begin("session-a", "bash", "echo hi");
         registry.append_output(&id, b"hi\n");
         registry.finish(&id, JobStatus::Succeeded { code: 0 });
-        let tool = JobTool::reader("job_output").with_jobs(registry, "session-a");
+        let tool = JobTool::reader("poll_job").with_jobs(registry, "session-a");
         let value = tool
             .run(&serde_json::json!({ "id": id, "wait_ms": 10 }))
             .expect("the output runs");
@@ -394,7 +393,7 @@ verdict := {"allow": false, "rule": "no-job-kill", "reason": "jobs may not be st
         let registry = Arc::new(JobRegistry::new());
         let id = registry.begin("session-a", "bash", "true");
         registry.finish(&id, JobStatus::Succeeded { code: 0 });
-        let kill = JobTool::stopper("job_kill").with_jobs(registry, "session-a");
+        let kill = JobTool::stopper("kill_job").with_jobs(registry, "session-a");
         let out = kill
             .run(&serde_json::json!({ "id": id }))
             .expect("a settled job still answers");
@@ -419,7 +418,7 @@ verdict := {"allow": false, "rule": "no-job-kill", "reason": "jobs may not be st
             }))
             .expect("the spawn is accepted");
         let id = value["job_id"].as_str().expect("a job id").to_string();
-        let reader = JobTool::reader("job_output").with_jobs(registry, "session-a");
+        let reader = JobTool::reader("poll_job").with_jobs(registry, "session-a");
         let read = reader
             .run(&serde_json::json!({ "id": id, "wait_ms": 5000 }))
             .expect("the output runs");
@@ -428,11 +427,11 @@ verdict := {"allow": false, "rule": "no-job-kill", "reason": "jobs may not be st
         let output = read["output"].as_str().expect("captured output");
         assert!(
             output.contains("first") && output.contains("last") && output.contains("err"),
-            "job_output reported a finished job with a partial capture: {output:?}"
+            "poll_job reported a finished job with a partial capture: {output:?}"
         );
     }
 
-    /// `job_output` asks the policy for a Read before it touches the roster;
+    /// `poll_job` asks the policy for a Read before it touches the roster;
     /// a denial names the rule and never returns the captured bytes.
     #[test]
     fn a_read_denial_refuses_before_the_output_is_returned() {
@@ -448,7 +447,7 @@ verdict := {"allow": false, "rule": "no-job-kill", "reason": "jobs may not be st
 # rule: no-job-output
 verdict := {"allow": false, "rule": "no-job-output", "reason": "job output is not readable here"} if {
     input.action == "read"
-    input.tool == "job_output"
+    input.tool == "poll_job"
 } else := {"allow": true, "rule": "workspace-allow"}
 "#,
         );
@@ -456,7 +455,7 @@ verdict := {"allow": false, "rule": "no-job-output", "reason": "job output is no
             [crate::policy::baseline_source(), deny_read],
             PolicyData::new(root.path()),
         ));
-        let tool = JobTool::reader("job_output")
+        let tool = JobTool::reader("poll_job")
             .with_policy(policy, "session-a", "preset")
             .with_jobs(registry, "session-a");
         match tool.run(&serde_json::json!({ "id": id })) {
@@ -485,7 +484,7 @@ verdict := {"allow": false, "rule": "no-job-output", "reason": "job output is no
 ",
         );
 
-        let tool = JobTool::lister("job_list").with_jobs(registry, "session-a");
+        let tool = JobTool::lister("list_jobs").with_jobs(registry, "session-a");
         let listed = tool.run(&serde_json::json!({})).expect("the roster");
 
         assert_eq!(listed["count"], serde_json::json!(2), "{listed}");
@@ -510,7 +509,7 @@ verdict := {"allow": false, "rule": "no-job-output", "reason": "job output is no
     #[test]
     fn an_empty_roster_is_an_empty_list() {
         let registry = Arc::new(JobRegistry::new());
-        let tool = JobTool::lister("job_list").with_jobs(registry, "session-a");
+        let tool = JobTool::lister("list_jobs").with_jobs(registry, "session-a");
         let listed = tool.run(&serde_json::json!({})).expect("the roster");
         assert_eq!(listed["count"], serde_json::json!(0));
         assert_eq!(listed["jobs"], serde_json::json!([]));
@@ -520,7 +519,7 @@ verdict := {"allow": false, "rule": "no-job-output", "reason": "job output is no
     /// silently ignored, it simply does not exist.
     #[test]
     fn the_roster_schema_has_no_parameters() {
-        let tool = JobTool::lister("job_list");
+        let tool = JobTool::lister("list_jobs");
         let schema = tool.json_schema();
         assert_eq!(schema["type"], serde_json::json!("object"));
         assert_eq!(schema["properties"], serde_json::json!({}));

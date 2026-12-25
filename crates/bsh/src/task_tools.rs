@@ -23,7 +23,7 @@ pub(crate) struct TaskToolsContext {
     pub(crate) workspace: PathBuf,
     /// The turn's subagent machinery, when the capability is enabled. A
     /// subagent-tier task spawns through it, so the child gets the same
-    /// policy, slots and runner as one started by the subagent tool.
+    /// policy, slots and runner as one started by the `spawn_agent` tool.
     pub(crate) subagents: Option<Arc<crate::caps::SubagentContext>>,
     /// The turn's shell tool, for a job-tier task's command. It carries the
     /// sandbox and policy a plain shell call gets.
@@ -46,8 +46,8 @@ pub(crate) fn attach(agent: &mut Agent, context: TaskToolsContext) {
 /// The create tool.
 fn attach_create(agent: &mut Agent, context: TaskToolsContext) {
     let tool = AsyncFunctionTool::from_fn(
-        "task_create",
-        "Create a durable task. Without a trigger it runs now as a turn in this session, and you collect it with task_join. With trigger.every_seconds or trigger.at_ms it is scheduled: the Tasks board fires it when due, and it survives this turn. tier subagent delegates to a child agent; tier delegation sends the objective to a peer node for one exposed capability. Use it for work worth tracking, not for a single obvious step.",
+        "spawn_task",
+        "Create a durable task. Without a trigger it runs now as a turn in this session, and you collect it with poll_task. With trigger.every_seconds or trigger.at_ms it is scheduled: the Tasks board fires it when due, and it survives this turn. tier subagent delegates to a child agent; tier delegation sends the objective to a peer node for one exposed capability. Use it for work worth tracking, not for a single obvious step.",
         json!({
             "type": "object",
             "properties": {
@@ -66,7 +66,7 @@ fn attach_create(agent: &mut Agent, context: TaskToolsContext) {
                 },
                 "target": {
                     "type": "string",
-                    "description": "For a delegation: the peer node id, as federation_peers reports it."
+                    "description": "For a delegation: the peer node id, as list_federation_peers reports it."
                 },
                 "capability": {
                     "type": "string",
@@ -124,19 +124,19 @@ fn attach_create(agent: &mut Agent, context: TaskToolsContext) {
             }
         },
     );
-    let metadata = crate::tool_metadata::builtin_metadata("task_create")
-        .expect("task_create metadata is declared");
+    let metadata = crate::tool_metadata::builtin_metadata("spawn_task")
+        .expect("spawn_task metadata is declared");
     if let Err(error) = agent.try_add_async_tool(crate::tool_view::wrap_async(Arc::new(
         DeclaredAsyncTool::new(Arc::new(tool), metadata),
     ))) {
-        log::warn!("task_create tool was not registered: {error}");
+        log::warn!("spawn_task tool was not registered: {error}");
     }
 }
 
 /// The join tool.
 fn attach_join(agent: &mut Agent, context: TaskToolsContext) {
     let tool = AsyncFunctionTool::from_fn(
-        "task_join",
+        "poll_task",
         "Wait for tasks you created and return their results. Waits up to timeout_ms (default 30000, max 300000); a task still running past that is reported as not settled, so you can do other work and join again.",
         json!({
             "type": "object",
@@ -144,7 +144,7 @@ fn attach_join(agent: &mut Agent, context: TaskToolsContext) {
                 "tasks": {
                     "type": "array",
                     "items": { "type": "string" },
-                    "description": "Task ids returned by task_create."
+                    "description": "Task ids returned by spawn_task."
                 },
                 "timeout_ms": {
                     "type": "integer",
@@ -163,12 +163,12 @@ fn attach_join(agent: &mut Agent, context: TaskToolsContext) {
             }
         },
     );
-    let metadata = crate::tool_metadata::builtin_metadata("task_join")
-        .expect("task_join metadata is declared");
+    let metadata = crate::tool_metadata::builtin_metadata("poll_task")
+        .expect("poll_task metadata is declared");
     if let Err(error) = agent.try_add_async_tool(crate::tool_view::wrap_async(Arc::new(
         DeclaredAsyncTool::new(Arc::new(tool), metadata),
     ))) {
-        log::warn!("task_join tool was not registered: {error}");
+        log::warn!("poll_task tool was not registered: {error}");
     }
 }
 
@@ -257,14 +257,14 @@ pub(crate) async fn cancel_with(
 /// The retry tool.
 fn attach_retry(agent: &mut Agent, context: TaskToolsContext) {
     let tool = AsyncFunctionTool::from_fn(
-        "task_retry",
+        "spawn_task_retry",
         "Run a task again as a new attempt, reusing its intent and tier. Refused while an attempt is live, once the task has used all its attempts, and for delegations (their input is not stored; create a new task instead).",
         json!({
             "type": "object",
             "properties": {
                 "task": {
                     "type": "string",
-                    "description": "The task id returned by task_create."
+                    "description": "The task id returned by spawn_task."
                 }
             },
             "required": ["task"]
@@ -277,12 +277,12 @@ fn attach_retry(agent: &mut Agent, context: TaskToolsContext) {
             }
         },
     );
-    let metadata = crate::tool_metadata::builtin_metadata("task_retry")
-        .expect("task_retry metadata is declared");
+    let metadata = crate::tool_metadata::builtin_metadata("spawn_task_retry")
+        .expect("spawn_task_retry metadata is declared");
     if let Err(error) = agent.try_add_async_tool(crate::tool_view::wrap_async(Arc::new(
         DeclaredAsyncTool::new(Arc::new(tool), metadata),
     ))) {
-        log::warn!("task_retry tool was not registered: {error}");
+        log::warn!("spawn_task_retry tool was not registered: {error}");
     }
 }
 
@@ -470,14 +470,14 @@ pub(crate) fn approve_with(context: &TaskToolsContext, args: &Value) -> Result<V
 /// The status tool.
 fn attach_status(agent: &mut Agent, context: TaskToolsContext) {
     let tool = AsyncFunctionTool::from_fn(
-        "task_status",
+        "poll_task_status",
         "Read one task's record: its state, trigger, budget and every attempt's outcome. Use it to inspect a task created earlier without waiting on it.",
         json!({
             "type": "object",
             "properties": {
                 "task": {
                     "type": "string",
-                    "description": "The task id returned by task_create."
+                    "description": "The task id returned by spawn_task."
                 }
             },
             "required": ["task"]
@@ -487,20 +487,20 @@ fn attach_status(agent: &mut Agent, context: TaskToolsContext) {
             async move { status_with(&context, &args) }
         },
     );
-    let metadata = crate::tool_metadata::builtin_metadata("task_status")
-        .expect("task_status metadata is declared");
+    let metadata = crate::tool_metadata::builtin_metadata("poll_task_status")
+        .expect("poll_task_status metadata is declared");
     if let Err(error) = agent.try_add_async_tool(crate::tool_view::wrap_async(Arc::new(
         DeclaredAsyncTool::new(Arc::new(tool), metadata),
     ))) {
-        log::warn!("task_status tool was not registered: {error}");
+        log::warn!("poll_task_status tool was not registered: {error}");
     }
 }
 
 /// The list tool.
 fn attach_list(agent: &mut Agent, context: TaskToolsContext) {
     let tool = AsyncFunctionTool::from_fn(
-        "task_list",
-        "List the tasks recorded for this workspace, newest first. Filter by session, or cap the count. A row names the id task_status and task_cancel take.",
+        "list_tasks",
+        "List the tasks recorded for this workspace, newest first. Filter by session, or cap the count. A row names the id poll_task_status and kill_task take.",
         json!({
             "type": "object",
             "properties": {
@@ -521,12 +521,12 @@ fn attach_list(agent: &mut Agent, context: TaskToolsContext) {
             async move { list_with(&context, &args) }
         },
     );
-    let metadata = crate::tool_metadata::builtin_metadata("task_list")
-        .expect("task_list metadata is declared");
+    let metadata = crate::tool_metadata::builtin_metadata("list_tasks")
+        .expect("list_tasks metadata is declared");
     if let Err(error) = agent.try_add_async_tool(crate::tool_view::wrap_async(Arc::new(
         DeclaredAsyncTool::new(Arc::new(tool), metadata),
     ))) {
-        log::warn!("task_list tool was not registered: {error}");
+        log::warn!("list_tasks tool was not registered: {error}");
     }
 }
 
@@ -1236,7 +1236,7 @@ impl federation::TaskExecutor for SubagentGraphExecutor {
 /// The graph tool.
 fn attach_graph(agent: &mut Agent, context: TaskToolsContext) {
     let tool = AsyncFunctionTool::from_fn(
-        "task_graph",
+        "spawn_task_graph",
         "Run a DAG of agent tasks inside this turn: each task runs as a subagent child, dependencies run first, and the result reports every task's state and output. Bounded to 32 tasks and 4 concurrent children.",
         json!({
             "type": "object",
@@ -1277,12 +1277,12 @@ fn attach_graph(agent: &mut Agent, context: TaskToolsContext) {
             async move { graph_with(&context, &args).await }
         },
     );
-    let metadata = crate::tool_metadata::builtin_metadata("task_graph")
-        .expect("task_graph metadata is declared");
+    let metadata = crate::tool_metadata::builtin_metadata("spawn_task_graph")
+        .expect("spawn_task_graph metadata is declared");
     if let Err(error) = agent.try_add_async_tool(crate::tool_view::wrap_async(Arc::new(
         DeclaredAsyncTool::new(Arc::new(tool), metadata),
     ))) {
-        log::warn!("task_graph tool was not registered: {error}");
+        log::warn!("spawn_task_graph tool was not registered: {error}");
     }
 }
 
@@ -1403,14 +1403,14 @@ fn derived_title(intent: &str) -> String {
 /// The cancel tool.
 fn attach_cancel(agent: &mut Agent, context: TaskToolsContext) {
     let tool = AsyncFunctionTool::from_fn(
-        "task_cancel",
+        "kill_task",
         "Stop a task you created. A turn or child run is stopped in place, a delegation is cancelled on its peer, and a scheduled task is cancelled so it stops firing. The record is marked cancelled.",
         json!({
             "type": "object",
             "properties": {
                 "task": {
                     "type": "string",
-                    "description": "The task id returned by task_create."
+                    "description": "The task id returned by spawn_task."
                 }
             },
             "required": ["task"]
@@ -1423,12 +1423,12 @@ fn attach_cancel(agent: &mut Agent, context: TaskToolsContext) {
             }
         },
     );
-    let metadata = crate::tool_metadata::builtin_metadata("task_cancel")
-        .expect("task_cancel metadata is declared");
+    let metadata = crate::tool_metadata::builtin_metadata("kill_task")
+        .expect("kill_task metadata is declared");
     if let Err(error) = agent.try_add_async_tool(crate::tool_view::wrap_async(Arc::new(
         DeclaredAsyncTool::new(Arc::new(tool), metadata),
     ))) {
-        log::warn!("task_cancel tool was not registered: {error}");
+        log::warn!("kill_task tool was not registered: {error}");
     }
 }
 
@@ -1890,7 +1890,7 @@ pub(crate) async fn create_with(
                 "subagents are not available in this turn".to_string(),
             ));
         };
-        // Policy, slots and the runner are the subagent tool's own path.
+        // Policy, slots and the runner are the `spawn_agent` tool's own path.
         let (run, _) = subagents.spawn_child(&title, intent)?;
         let mut attempt = Attempt::queued(format!("{id}-1"), Tier::Subagent);
         attempt.run = Some(run.clone());
@@ -2711,9 +2711,9 @@ mod tests {
         let mut agent = Agent::from_config(agent::AgentConfig::default());
         attach(&mut agent, context("attach"));
         let registry = agent.registry().expect("a registry");
-        assert!(registry.get_async("task_create").is_some());
-        assert!(registry.get_async("task_join").is_some());
-        assert!(registry.get_async("task_cancel").is_some());
+        assert!(registry.get_async("spawn_task").is_some());
+        assert!(registry.get_async("poll_task").is_some());
+        assert!(registry.get_async("kill_task").is_some());
         assert!(
             registry.get_async("task_approve").is_none(),
             "approval submission is host-only, not a model tool"
@@ -2745,7 +2745,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&context.workspace);
     }
 
-    /// task_create exposes and persists every supported verification
+    /// spawn_task exposes and persists every supported verification
     /// contract, and marks the first attempt pending with its own id (#416).
     #[tokio::test]
     async fn create_accepts_each_supported_verification_contract() {

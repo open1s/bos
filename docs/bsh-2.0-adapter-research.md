@@ -722,7 +722,7 @@ for the built-ins it composes through `agent::tools::DeclaredTool` / `DeclaredAs
 tools. The catalogue validates declarations (an unknown risk class or side effect is an error, not
 a silent default), and a guard test builds a real agent and asserts the declarations reach the
 registry (`crates/bsh/src/caps.rs`, `the_builtin_tools_declare_their_capability_metadata`).
-The web-search and subagent tools declare theirs too (network, spend, and a run read), and MCP tools
+The web_search and spawn_agent tools declare theirs too (network, spend, and a run read), and MCP tools
 now declare network egress, medium risk, and `net.egress` — with **no version**, because MCP carries
 none, so the catalogue records `VersionSource::Unknown` instead of inventing one. The MCP gateway
 declares the same. Extension (Ferris-runtime) tools declare medium risk, an `extension` side

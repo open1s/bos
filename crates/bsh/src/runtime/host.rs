@@ -2766,7 +2766,7 @@ impl Core {
                         .unwrap_or_else(|| String::from("the Host's whole roster"));
                     self.audit.try_record(&AuditRecord::new(
                         ctx.principal.view.id.clone(),
-                        "job_kill",
+                        "kill_job",
                         self.workspace_id,
                         "allowed",
                         format!(

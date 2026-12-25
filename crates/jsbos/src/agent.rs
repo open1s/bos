@@ -1040,7 +1040,7 @@ impl Agent {
   }
 
   #[napi]
-  /// Register the `job_output` and `job_kill` tools against `jobs`.
+  /// Register the `poll_job` and `kill_job` tools against `jobs`.
   pub fn add_job_tools(&self, jobs: &crate::jobs::JobRegistry, session: String) -> Result<u32> {
     let mut guard = self
       .inner
@@ -1049,10 +1049,10 @@ impl Agent {
     let mut registered = 0u32;
     for tool in [
       std::sync::Arc::new(
-        agent::tools::JobTool::reader("job_output").with_jobs(jobs.inner.clone(), session.clone()),
+        agent::tools::JobTool::reader("poll_job").with_jobs(jobs.inner.clone(), session.clone()),
       ) as std::sync::Arc<dyn agent::tools::Tool>,
       std::sync::Arc::new(
-        agent::tools::JobTool::stopper("job_kill").with_jobs(jobs.inner.clone(), session.clone()),
+        agent::tools::JobTool::stopper("kill_job").with_jobs(jobs.inner.clone(), session.clone()),
       ),
     ] {
       match guard.try_add_tool(tool) {

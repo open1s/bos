@@ -11,12 +11,12 @@
 | **Search & Text Processing** | `grep`, `sed`, `edit_file` | **Medium** | **Medium** | Pattern matching nuances, optional filters |
 | **System Commands** | `bash` | **Low** | **Medium** | Exit codes, stdout/stderr mix, timing |
 | **Version Control** | `vcs__commit`, `vcs__file`, `vcs__change_history` | **Medium** | **Medium** | Git concepts, commit message formatting |
-| **Task Management** | `task_create`, `task_join`, `task_status`, `task_list` | **High** | **High** | Complex state machines, dependencies, triggers |
-| **Scheduling** | `schedule_create`, `schedule_delete`, `schedule_edit`, `schedule_list` | **High** | **Medium** | Temporal triggers, cron-like syntax |
+| **Task Management** | `spawn_task`, `poll_task`, `poll_task_status`, `list_tasks` | **High** | **High** | Complex state machines, dependencies, triggers |
+| **Scheduling** | `spawn_schedule`, `kill_schedule`, `edit_schedule`, `list_schedules` | **High** | **Medium** | Temporal triggers, cron-like syntax |
 | **Browser Automation** | `browser_open`, `browser_click`, `browser_type`, `browser_press` | **Medium** | **High** | Element selection, timing, page state management |
 | **Memory Management** | `memory-tools__memory_recall`, `memory-tools__memory_remember`, `memory-tools__memory_forget` | **Medium** | **Medium** | Query formulation, relevance scoring |
 | **Research Tools** | `trinno__search_literature`, `trinno__init_project` | **Medium** | **Medium** | Academic database queries, citation handling |
-| **Federation/Collaboration** | `federation_delegate`, `federation_peers`, `talk_to` | **Very High** | **Very High** | Multi-agent coordination, capability mapping |
+| **Federation/Collaboration** | `spawn_federation_delegation`, `list_federation_peers`, `send_agent_message` | **Very High** | **Very High** | Multi-agent coordination, capability mapping |
 | **Diagnostics** | `diagnostics__graph`, `diagnostics__why` | **Medium** | **Medium** | Domain-specific diagnostic outputs |
 
 ## Input Pattern Analysis
@@ -24,11 +24,11 @@
 | Input Type | Description | Tools Affected |
 |------------|-------------|----------------|
 | **Simple Parameters** | Direct value inputs (strings, numbers) | `read_file`, `bash`, `glob` |
-| **Structured Objects** | JSON objects with required fields | `task_create` |
+| **Structured Objects** | JSON objects with required fields | `spawn_task` |
 | **Structured Text** | One document with line markers | `patch` |
 | **Union Types** | Multiple valid input formats | `browser_open` (URL validation) |
 | **Optional Parameters** | Not all parameters required | Most tools with `additionalProperties` |
-| **Conditional Logic** | Input requirements based on other values | `task_create` (tier-dependent fields) |
+| **Conditional Logic** | Input requirements based on other values | `spawn_task` (tier-dependent fields) |
 
 ## Output Pattern Analysis
 

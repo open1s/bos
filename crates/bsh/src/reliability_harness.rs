@@ -222,10 +222,10 @@ async fn create_and_settle(
 ) -> Result<String, HarnessFailure> {
     let value = task_tools::create_with(runs, context, &args)
         .await
-        .map_err(|error| functional(format!("task_create failed: {error:?}")))?;
+        .map_err(|error| functional(format!("spawn_task failed: {error:?}")))?;
     let id = value["task"]
         .as_str()
-        .ok_or_else(|| inconsistent("task_create returned no id"))?
+        .ok_or_else(|| inconsistent("spawn_task returned no id"))?
         .to_string();
     let task = FileTasksStore
         .load(&context.workspace, &id)
@@ -239,7 +239,7 @@ async fn create_and_settle(
     fake.succeed(&run, "ok");
     task_tools::join_with(runs, context, &json!({"tasks": [id.clone()]}))
         .await
-        .map_err(|error| functional(format!("task_join failed: {error:?}")))?;
+        .map_err(|error| functional(format!("poll_task failed: {error:?}")))?;
     Ok(id)
 }
 

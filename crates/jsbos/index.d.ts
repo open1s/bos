@@ -80,7 +80,7 @@ export declare class Agent {
    */
   addGoalTools(store: GoalStore): number
   /**
-   * Register the `job_output` and `job_kill` tools against `jobs`.
+   * Register the `poll_job` and `kill_job` tools against `jobs`.
    *
    * Returns how many tools were registered: 0 when both already exist.
    */

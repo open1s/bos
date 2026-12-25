@@ -210,7 +210,7 @@ High-level agent wrapper with fluent API. Created via `BrainOS.agent()` or `Agen
 | `skill_catalogue(enabled=None)` | Read or choose catalogue vs on-demand search | `bool \| Agent` |
 | `set_skill_catalogue(enabled)` | Choose catalogue vs on-demand search | `Agent` |
 | `add_goal_tools(store)` | Register `get_goal`/`update_goal` against a `GoalStore` | `int` |
-| `add_job_tools(jobs, session="default")` | Register `job_output`/`job_kill` against a `JobRegistry` | `int` |
+| `add_job_tools(jobs, session="default")` | Register `poll_job`/`kill_job` against a `JobRegistry` | `int` |
 | `add_bash_tool(name="bash", workspace_root=None, jobs=None, session=None)` | Register a sandboxed bash tool | `Agent` |
 | `compact_now(retain_tokens=0)` | Ask the model to write a context checkpoint now | `dict \| None` |
 | `close()` | Release runtime extensions and stop the agent | `None` |

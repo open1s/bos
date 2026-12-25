@@ -104,7 +104,7 @@ impl Default for AdmissionPolicy {
 pub struct InitialToolScope {
     /// Names admitted initially for a work turn.
     pub core: BTreeSet<String>,
-    /// Prefixes admitted initially for a work turn, e.g. `job_`.
+    /// Prefixes admitted initially for a work turn, e.g. `poll_`.
     pub core_prefixes: Vec<String>,
 }
 
@@ -538,7 +538,7 @@ mod tests {
             tool("federation_search", 100),
             LlmTool::web_search(None),
         ];
-        let scope = InitialToolScope::new(["read_file", "bash"], ["job_"]);
+        let scope = InitialToolScope::new(["read_file", "bash"], ["poll_"]);
 
         let (kept, withheld) = split_for_intent(ActionIntent::Unknown, tools.clone(), &scope);
         let kept_names: Vec<&str> = kept.iter().map(|tool| tool.name.as_str()).collect();
@@ -579,10 +579,10 @@ mod tests {
 
     #[test]
     fn the_core_scope_accepts_name_prefixes() {
-        let scope = InitialToolScope::new(["bash"], ["job_"]);
+        let scope = InitialToolScope::new(["bash"], ["poll_"]);
         assert!(scope.admits("bash"));
-        assert!(scope.admits("job_output"));
-        assert!(!scope.admits("schedule_create"));
+        assert!(scope.admits("poll_job"));
+        assert!(!scope.admits("spawn_schedule"));
     }
 
     #[test]

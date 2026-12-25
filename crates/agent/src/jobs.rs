@@ -163,7 +163,7 @@ pub struct BackgroundJob {
     /// The process id, once the host assigned it.
     pub pid: Option<u32>,
     /// The working directory the process was started in, which is the path a
-    /// policy re-check names for job_output and job_kill.
+    /// policy re-check names for poll_job and kill_job.
     pub cwd: PathBuf,
     /// Pipe readers still draining this job's output.
     writers: usize,

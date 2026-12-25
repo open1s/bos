@@ -79,11 +79,11 @@ verdict := {"allow": true, "rule": "capability-granted"} if {
 # rule: spawn-subagent
 } else := {"allow": true, "rule": "spawn-subagent"} if {
     input.action == "spawn"
-    input.tool == "subagent"
+    input.tool == "spawn_agent"
 # rule: spawn-job-control
 } else := {"allow": true, "rule": "spawn-job-control"} if {
     input.action == "spawn"
-    input.tool == "job_kill"
+    input.tool == "kill_job"
 # rule: spawn-shell-full-access
 } else := {"allow": true, "rule": "spawn-shell-full-access"} if {
     input.action == "spawn"
@@ -99,7 +99,7 @@ verdict := {"allow": true, "rule": "capability-granted"} if {
 # string is data, not a Rego constant, so a preset ceiling and the session mode
 # are already folded into data.permission by the host.
 gated_capability(tool) if {
-    some gated in ["run_in_background", "job_output", "job_list", "job_kill", "subagent"]
+    some gated in ["run_in_background", "poll_job", "list_jobs", "kill_job", "spawn_agent"]
     tool == gated
 }
 

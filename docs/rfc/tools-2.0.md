@@ -63,7 +63,7 @@ change; **open** — still missing.
 | FR-06 idempotency | open | `ToolMetadata.side_effects` declares read/write/network/process/spend/auth; the read-only retry guard in `tool_calls.rs` respects it | No idempotency declaration, no execution/idempotency key, no automatic retry policy for non-idempotent tools |
 | FR-07 continuation | added (producers partial) | `ToolContinuation` reads the search tools' `next` pointer; the read tools carry `next_offset` as their only continuation (no `next` or `continuation` duplicate); `next_offset` is always present (the line to pass as `offset`, or `null` when fully read), per file for a batch including a failed entry; the hint names it and the input remains `offset`; `truncated` distinguishes a cut report from a failed operation | Most non-file tools still return no continuation; a truncated envelope keeps both ends but does not synthesize a narrower call |
 | FR-08 discovery/activation | done | `react::tool::admission` (`admit`, `WithheldReason`), `find_tool` reveal + `schema_budget`, `deferred`/`is_skill` on the trait, capability `Visibility` | Activation is static per request; deactivation of in-flight calls is handled only by cancellation |
-| FR-09 task tools | partial | `bsh::task_tools` (`task_create/join/status/list/cancel/retry/graph`); the envelope can carry `pending`, but task payloads report `state` (domain state, e.g. `running`), which is deliberately NOT read as the call outcome | Task tools would need to declare `status: pending` (or a continuation) explicitly; `task_join` blocking semantics are not documented in the schema; no notification-based completion path |
+| FR-09 task tools | partial | `bsh::task_tools` (`spawn_task/poll_task/poll_task_status/list_tasks/kill_task/spawn_task_retry/spawn_task_graph`); the envelope can carry `pending`, but task payloads report `state` (domain state, e.g. `running`), which is deliberately NOT read as the call outcome | Task tools would need to declare `status: pending` (or a continuation) explicitly; `poll_task` blocking semantics are not documented in the schema; no notification-based completion path |
 | FR-10 browser tools | partial | `bsh::browser` returns URL/title/state on open and explicit failure messages; `ToolError::Unavailable` can now represent "no engine running" | Click/type/press still do not separate "event accepted" from "form submitted" in the result contract |
 | FR-11 scheduling | partial | `bsh::schedule` validates recurrence before activation and returns normalized next time | Tool results do not yet carry a continuation/next-execution field in the envelope |
 | FR-12 federation delegation | partial | `capability::FederationTransport`, `federation::service` delegation lifecycle; `federation_tools` exposes peers/capabilities/delegate | No task-intent-level delegation result envelope (delegation id, state, result, continuation) |
@@ -116,7 +116,7 @@ Rules:
   call (`grep` finding nothing exits 1). A payload status word is trusted only
   when the payload also names its tool (`{"tool": …, "status": …}`, the
   file-tool contract), because a bare `status` may be domain state:
-  `job_output` returns `status: "failed"` for a job it successfully
+  `poll_job` returns `status: "failed"` for a job it successfully
   described, and that call did not fail.
 - `continuation` is omitted when there is nothing more to fetch, which is what
   tells the model the result is complete. The read tools use `next_offset` as

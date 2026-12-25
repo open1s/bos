@@ -337,8 +337,8 @@ bounded by two numbers that are the same number for a turn.
 
 **Intent scope.** Agent::set_initial_tool_scope declares the host's core
 definitions: `crates/bsh/src/prompts.rs::CORE_TOOLS` (ask_user, bash, edit_file,
-glob, grep, listen, read_file, run_code, sed, subagent, talk_to, write_file)
-plus the `job_` prefix. Every other registered tool (codel, patch, read_files,
+glob, grep, kill_job, list_jobs, poll_inbox, poll_job, read_file, run_code, sed,
+send_agent_message, spawn_agent, write_file). Every other registered tool (codel, patch, read_files,
 list_dir, update_plan, web_search, mcp, memory, federation, schedules,
 surfaces, extensions) stays registered and discoverable, and its prompt
 paragraph is not appended until the array would carry it.

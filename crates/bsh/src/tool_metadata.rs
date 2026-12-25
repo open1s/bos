@@ -27,30 +27,30 @@ pub(crate) fn builtin_metadata(name: &str) -> Option<ToolMetadata> {
             .with_risk("medium")
             .with_side_effects(["write"])
             .with_permissions(["surface.write"]),
-        "schedule_list" => read_only("schedule.read"),
-        "schedule_create" | "schedule_edit" | "schedule_delete" => ToolMetadata::new()
+        "list_schedules" => read_only("schedule.read"),
+        "spawn_schedule" | "edit_schedule" | "kill_schedule" => ToolMetadata::new()
             .with_version("1.0.0")
             .with_risk("medium")
             .with_side_effects(["write"])
             .with_permissions(["schedule.write"]),
-        "task_create" => ToolMetadata::new()
+        "spawn_task" => ToolMetadata::new()
             .with_version("1.0.0")
             .with_risk("medium")
             .with_side_effects(["write", "spend"])
             .with_permissions(["task.write", "agent.spawn"]),
-        "task_join" => read_only("task.read"),
-        "task_cancel" => ToolMetadata::new()
+        "poll_task" => read_only("task.read"),
+        "kill_task" => ToolMetadata::new()
             .with_version("1.0.0")
             .with_risk("medium")
             .with_side_effects(["write"])
             .with_permissions(["task.write"]),
-        "task_status" | "task_list" => read_only("task.read"),
-        "task_graph" => ToolMetadata::new()
+        "poll_task_status" | "list_tasks" => read_only("task.read"),
+        "spawn_task_graph" => ToolMetadata::new()
             .with_version("1.0.0")
             .with_risk("medium")
             .with_side_effects(["write", "spend", "spawn"])
             .with_permissions(["task.write", "agent.spawn"]),
-        "task_retry" => ToolMetadata::new()
+        "spawn_task_retry" => ToolMetadata::new()
             .with_version("1.0.0")
             .with_risk("medium")
             .with_side_effects(["write", "spend"])
@@ -66,56 +66,58 @@ pub(crate) fn builtin_metadata(name: &str) -> Option<ToolMetadata> {
             .with_risk("medium")
             .with_side_effects(["network"])
             .with_permissions(["net.egress"]),
-        "subagent" => ToolMetadata::new()
+        "spawn_agent" => ToolMetadata::new()
             .with_version("1.0.0")
             .with_risk("high")
             .with_side_effects(["spend"])
             .with_permissions(["agent.spawn"]),
         // A follow-up is another child turn, so it costs a model run: the same
         // spend and the same spawn capability the first delegation declares.
-        "talk_to" => ToolMetadata::new()
+        "send_agent_message" => ToolMetadata::new()
             .with_version("1.0.0")
             .with_risk("high")
             .with_side_effects(["spend"])
             .with_permissions(["agent.spawn"]),
         // Reading an inbox is a read: it drains mail addressed to this agent,
         // which is state of this conversation, not of the machine.
-        "listen" => read_only("agent.read:inbox"),
+        "poll_inbox" => read_only("agent.read:inbox"),
         // Stopping a child signals a task this session owns: no spend, but a
         // process-level effect the audit must record.
-        "interrupt_agent" => ToolMetadata::new()
+        "kill_agent" => ToolMetadata::new()
             .with_version("1.0.0")
             .with_risk("low")
             .with_side_effects(["process"])
             .with_permissions(["agent.write:runs"]),
-        "job_list" | "job_output" => ToolMetadata::new()
+        "list_jobs" | "poll_job" => ToolMetadata::new()
             .with_version("1.0.0")
             .with_risk("low")
             .with_side_effects(["read"])
             .with_permissions(["proc.read:jobs"]),
-        "job_kill" => ToolMetadata::new()
+        "kill_job" => ToolMetadata::new()
             .with_version("1.0.0")
             .with_risk("medium")
             .with_side_effects(["process"])
             .with_permissions(["proc.signal:jobs"]),
-        "federation_status" | "federation_peers" | "federation_capabilities" => {
+        "poll_federation_status" | "list_federation_peers" | "list_federation_capabilities" => {
             read_only("net.federation")
         }
-        "federation_delegate" => ToolMetadata::new()
+        "spawn_federation_delegation" => ToolMetadata::new()
             .with_version("1.0.0")
             .with_risk("medium")
             .with_side_effects(["network", "write"])
             .with_permissions(["net.federation"])
             // Submission plus the bounded wait it is allowed to honour.
             .with_timeout_ms(90_000),
-        "federation_await" => ToolMetadata::new()
+        "poll_federation_delegation" => ToolMetadata::new()
             .with_version("1.0.0")
             .with_risk("low")
             .with_side_effects(["network", "read"])
             .with_permissions(["net.federation"])
             // Long-polling a submitted delegation is a read, not a write.
             .with_timeout_ms(330_000),
-        "federation_cancel" | "federation_query" | "federation_cleanup" => ToolMetadata::new()
+        "kill_federation_delegation"
+        | "poll_federation_peer_knowledge"
+        | "kill_federation_peer_artifacts" => ToolMetadata::new()
             .with_version("1.0.0")
             .with_risk("medium")
             .with_side_effects(["network", "write"])
@@ -170,14 +172,14 @@ mod tests {
             "update_plan",
             "get_goal",
             "update_goal",
-            "job_output",
-            "job_kill",
-            "job_list",
-            "talk_to",
-            "listen",
-            "interrupt_agent",
-            "schedule_create",
-            "schedule_list",
+            "poll_job",
+            "kill_job",
+            "list_jobs",
+            "send_agent_message",
+            "poll_inbox",
+            "kill_agent",
+            "spawn_schedule",
+            "list_schedules",
         ] {
             let metadata = builtin_metadata(name).unwrap_or_else(|| panic!("{name} is declared"));
             assert_eq!(metadata.version.as_deref(), Some("1.0.0"), "{name}");

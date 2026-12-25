@@ -1031,7 +1031,7 @@ class Agent:
         return self._inner.add_goal_tools(store)
 
     def add_job_tools(self, jobs: object, session: str = "default") -> int:
-        """Register the job_output and job_kill tools against a roster."""
+        """Register the poll_job and kill_job tools against a roster."""
         return self._inner.add_job_tools(jobs, session)
 
     async def add_bash_tool(

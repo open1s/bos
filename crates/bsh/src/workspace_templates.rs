@@ -36,7 +36,7 @@ pub(crate) const POLICY_TEMPLATE: &str = r##"# =================================
 #   input.session         the turn's session id
 #   input.preset          the agent preset id in effect ("" when none)
 #   input.tool            the tool asking: read_file, write_file, bash,
-#                         browser_open, mcp, run_in_background, subagent, ...
+#                         browser_open, mcp, run_in_background, spawn_agent, ...
 #   input.action          "read" | "write" | "egress" | "spawn" | "capability"
 #   input.target.kind     "path" | "host"
 #   input.target.path     absolute path (kind == "path")
@@ -189,7 +189,7 @@ denied_host(input) if {
 # 4. Tools this workspace does not offer.
 #
 # The tool name refuses both the registration question ("capability", asked for
-# the gated tools bash, run_in_background, job_output, job_kill and subagent)
+# the gated tools bash, run_in_background, poll_job, kill_job and spawn_agent)
 # and every call-time action, so a tool named here cannot slip in through a
 # turn that was built before this policy was saved.
 deny_tools := [

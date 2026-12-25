@@ -418,8 +418,8 @@ delegate tool says so in its answer (`executable: false`) instead of waiting out
 its whole request on a state that cannot move.
 
 A delegation that is not terminal when the wait ends is not lost: the answer
-names its target and id, and `federation_await` reads the owner's record again
-with the same bounded wait. The same tool settles a message: `talk_to` to
+names its target and id, and `poll_federation_delegation` reads the owner's record again
+with the same bounded wait. The same tool settles a message: `send_agent_message` to
 `peer:<name>` records a peer-owned task and returns its id, which `await` (or the
 send's own `wait_seconds`) then reads. Awaiting never resubmits the work. Both
 waits ask
@@ -824,10 +824,10 @@ let progress = runner.run(executor, 4).await?;
   handshakes without dropping established connections. Outbound TLS is the same
   shape: BSH keeps Zenoh on a loopback client proxy that owns the client
   certificate, so Reload TLS also replaces the client cert and its CA.
-The model has the same surface as `federation_status`, `federation_peers`,
-`federation_delegate`, `federation_await`, `federation_cancel`,
-`federation_query` and `federation_cleanup` tools; it reads peer ids from
-`federation_peers` instead of being asked to type them.
+The model has the same surface as `poll_federation_status`, `list_federation_peers`,
+`list_federation_capabilities`, `spawn_federation_delegation`, `poll_federation_delegation`, `kill_federation_delegation`,
+`poll_federation_peer_knowledge` and `kill_federation_peer_artifacts` tools; it reads peer ids from
+`list_federation_peers` instead of being asked to type them.
 
 - Knowledge federation is opt-in: a host must install a `KnowledgeService` and a
   `KnowledgeAuthorizer`. BSH installs both when

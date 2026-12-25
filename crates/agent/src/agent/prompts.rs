@@ -102,7 +102,7 @@ pub fn compose_system_prompt_with(persona: &str, complete: bool) -> String {
 pub const TOOL_BASH: &str = "Check `exit_code` in every bash result; a non-zero exit is reported, not failed - investigate before moving on. Before you write a script or one-off command for work a dedicated tool already does, use that tool; the shell is for what no tool covers.";
 
 /// The reference's background-job rule, with BSH's `wait_ms` argument.
-pub const TOOL_JOBS: &str = "Track every background job id you start. You are notified in-session when a job finishes — do not busy-poll or sleep on it; keep working on independent steps and never duplicate a running job's work. Before the final answer, collect every still-relevant job with job_output (pass wait_ms only when genuinely blocked on it), and job_kill jobs that stopped mattering.";
+pub const TOOL_JOBS: &str = "Track every background job id you start. You are notified in-session when a job finishes — do not busy-poll or sleep on it; keep working on independent steps and never duplicate a running job's work. Before the final answer, collect every still-relevant job with poll_job (pass wait_ms only when genuinely blocked on it), and kill_job jobs that stopped mattering.";
 
 /// The reference's todo guidance, with BSH's `update_plan` tool and item shape.
 pub const TOOL_PLAN: &str = "Record and update a task list to plan multi-step work and show progress; skip trivial single-step tasks. Add one item per concrete step before starting. While work remains, keep exactly one item in_progress. Mark each item completed as soon as it is done, and update the whole list before you give the final answer.";
@@ -110,7 +110,7 @@ pub const TOOL_PLAN: &str = "Record and update a task list to plan multi-step wo
 /// The ordered per-tool guidance for the tools this crate owns.
 pub const TOOL_GUIDANCE: &[(&str, &str)] = &[
     ("bash", TOOL_BASH),
-    ("job_output", TOOL_JOBS),
+    ("poll_job", TOOL_JOBS),
     ("update_plan", TOOL_PLAN),
 ];
 

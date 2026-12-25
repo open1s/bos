@@ -222,13 +222,13 @@ pub(crate) struct ToolGates {
     pub(crate) bash: bool,
     /// Whether that shell may expose `run_in_background`.
     pub(crate) background_spawn: bool,
-    /// Whether `job_output` may read a job's captured output.
+    /// Whether `poll_job` may read a job's captured output.
     pub(crate) output: bool,
-    /// Whether `job_list` may enumerate the session's jobs.
+    /// Whether `list_jobs` may enumerate the session's jobs.
     pub(crate) list: bool,
-    /// Whether `job_kill` may terminate a job.
+    /// Whether `kill_job` may terminate a job.
     pub(crate) kill: bool,
-    /// Whether the `subagent` tool may be attached.
+    /// Whether the `spawn_agent` tool may be attached.
     pub(crate) subagent: bool,
 }
 
@@ -259,10 +259,10 @@ pub(crate) fn tool_gates_for(
     ToolGates {
         bash: allowed && bash,
         background_spawn: allowed && bash && capability("run_in_background"),
-        output: allowed && in_preset("job_output") && capability("job_output"),
-        list: allowed && in_preset("job_list") && capability("job_list"),
-        kill: allowed && in_preset("job_kill") && capability("job_kill"),
-        subagent: allowed && in_preset("subagent") && capability("subagent"),
+        output: allowed && in_preset("poll_job") && capability("poll_job"),
+        list: allowed && in_preset("list_jobs") && capability("list_jobs"),
+        kill: allowed && in_preset("kill_job") && capability("kill_job"),
+        subagent: allowed && in_preset("spawn_agent") && capability("spawn_agent"),
     }
 }
 
@@ -848,32 +848,32 @@ fn build_agent_for_session_inner(
             shell_tools.push(Arc::new(DeclaredTool::new(run_code, declare("run_code"))));
             shell_tools.push(Arc::new(DeclaredTool::new(bash, declare("bash"))));
         }
-        if gates.output && !off_tool("job_output") {
+        if gates.output && !off_tool("poll_job") {
             shell_tools.push(Arc::new(DeclaredTool::new(
                 Arc::new(
-                    agent::tools::JobTool::reader("job_output")
+                    agent::tools::JobTool::reader("poll_job")
                         .with_policy(policy.clone(), session, preset.clone())
                         .with_jobs(jobs.clone(), session),
                 ),
-                declare("job_output"),
+                declare("poll_job"),
             )));
         }
-        if gates.list && !off_tool("job_list") {
+        if gates.list && !off_tool("list_jobs") {
             shell_tools.push(Arc::new(DeclaredTool::new(
                 Arc::new(
-                    agent::tools::JobTool::lister("job_list").with_jobs(jobs.clone(), session),
+                    agent::tools::JobTool::lister("list_jobs").with_jobs(jobs.clone(), session),
                 ),
-                declare("job_list"),
+                declare("list_jobs"),
             )));
         }
-        if gates.kill && !off_tool("job_kill") {
+        if gates.kill && !off_tool("kill_job") {
             shell_tools.push(Arc::new(DeclaredTool::new(
                 Arc::new(
-                    agent::tools::JobTool::stopper("job_kill")
+                    agent::tools::JobTool::stopper("kill_job")
                         .with_policy(policy.clone(), session, preset.clone())
                         .with_jobs(jobs.clone(), session),
                 ),
-                declare("job_kill"),
+                declare("kill_job"),
             )));
         }
         if !shell_tools.is_empty() {
@@ -1162,13 +1162,15 @@ fn build_agent_for_session_inner(
             if !writes
                 && matches!(
                     name.as_str(),
-                    "federation_delegate" | "federation_cancel" | "federation_cleanup"
+                    "spawn_federation_delegation"
+                        | "kill_federation_delegation"
+                        | "kill_federation_peer_artifacts"
                 )
             {
                 continue;
             }
             if !eff.distributed_delegate
-                && (name == "federation_delegate" || name == "federation_await")
+                && (name == "spawn_federation_delegation" || name == "poll_federation_delegation")
             {
                 continue;
             }
@@ -1422,7 +1424,7 @@ fn build_agent_for_session_inner(
     let mut task_subagents: Option<Arc<SubagentContext>> = None;
     if let Some((parent, registry)) = subagents
         && gates.subagent
-        && !off_tool("subagent")
+        && !off_tool("spawn_agent")
     {
         let context = Arc::new(SubagentContext::new(
             &agent,
@@ -1437,9 +1439,9 @@ fn build_agent_for_session_inner(
                 .unwrap_or_default(),
             crate::context::RuntimeFacts::from_effective(&eff),
             SubagentTools {
-                message: !off_tool("talk_to"),
-                interrupt: !off_tool("interrupt_agent"),
-                mailbox: !off_tool("listen"),
+                message: !off_tool("send_agent_message"),
+                interrupt: !off_tool("kill_agent"),
+                mailbox: !off_tool("poll_inbox"),
             },
         ));
         task_subagents = Some(context.clone());
@@ -1462,7 +1464,7 @@ fn build_agent_for_session_inner(
             (!root.is_empty()).then(|| std::path::PathBuf::from(root))
         });
     if let Some(workspace) = task_root
-        && !off_tool("task_create")
+        && !off_tool("spawn_task")
     {
         let task_bash = agent.registry().and_then(|registry| registry.get("bash"));
         crate::task_tools::attach(
@@ -2157,7 +2159,7 @@ pub(crate) fn policy_for_effective(settings: &Settings, eff: &Effective) -> Arc<
     let root = workspace_root(eff).map(|path| path.canonicalize().unwrap_or(path));
     Arc::new(build_policy(settings, eff, root.as_deref()))
 }
-/// The factory one parent turn hands to its subagent tool.
+/// The factory one parent turn hands to its `spawn_agent` tool.
 pub(crate) struct SubagentContext {
     session: String,
     parent: String,
@@ -2184,14 +2186,14 @@ pub(crate) struct SubagentContext {
     tools: SubagentTools,
 }
 
-/// Which delegation companions a turn carries beside `subagent`.
+/// Which delegation companions a turn carries beside `spawn_agent`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct SubagentTools {
-    /// Whether `talk_to` may continue a child's conversation.
+    /// Whether `send_agent_message` may continue a child's conversation.
     pub(crate) message: bool,
-    /// Whether `interrupt_agent` may stop a running child.
+    /// Whether `kill_agent` may stop a running child.
     pub(crate) interrupt: bool,
-    /// Whether `listen` may drain this agent's inbox.
+    /// Whether `poll_inbox` may drain this agent's inbox.
     pub(crate) mailbox: bool,
 }
 
@@ -2248,7 +2250,7 @@ impl SubagentContext {
     fn authorize_spawn(&self) -> Result<(), ToolError> {
         match check_spawn(
             &self.policy,
-            "subagent",
+            "spawn_agent",
             &self.session,
             &self.preset,
             &self.root,
@@ -2332,7 +2334,7 @@ impl SubagentContext {
             }
             registry.announce(&task_id).await;
         });
-        // Detached means interruptible: the handle is what interrupt_agent
+        // Detached means interruptible: the handle is what kill_agent
         // aborts. A turn that settles first drops it in finish/fail.
         registry_for_handle.set_handle(&handle_id, handle.abort_handle());
         Ok((id, title))
@@ -2363,7 +2365,7 @@ impl SubagentContext {
         self.registry.set_agent(&run.id, child.clone());
         child
     }
-    /// Build a child and, below the depth cap, give it the subagent tool too.
+    /// Build a child and, below the depth cap, give it the `spawn_agent` tool too.
     fn child(&self, child_id: &str) -> Agent {
         self.child_with_delegation(child_id, true)
     }
@@ -2391,7 +2393,7 @@ impl SubagentContext {
         for tool in &self.async_tools {
             if let Err(error) = child.try_add_async_tool(tool.clone()) {
                 warn!(
-                    "subagent tool '{}' was not registered: {error}",
+                    "spawn_agent tool '{}' was not registered: {error}",
                     tool.name()
                 );
             }
@@ -2483,9 +2485,9 @@ pub(crate) fn rebuild_child_agent(
                         .is_none_or(|tools| tools.iter().any(|tool| tool == name))
             };
             SubagentTools {
-                message: carries("talk_to"),
-                interrupt: carries("interrupt_agent"),
-                mailbox: carries("listen"),
+                message: carries("send_agent_message"),
+                interrupt: carries("kill_agent"),
+                mailbox: carries("poll_inbox"),
             }
         },
     );
@@ -2588,22 +2590,22 @@ pub(crate) async fn stream_child(
 /// The child gets its own context and never reads the parent's conversation, so
 /// who started it and how to answer are facts only the brief can supply. The
 /// run's final message is delivered to the parent's inbox when it settles;
-/// `talk_to` is how the child reaches the parent before that.
+/// `send_agent_message` is how the child reaches the parent before that.
 fn child_brief(parent: &str, prompt: &str) -> String {
     format!(
         "{prompt}\n\n[You were started by the agent at address \"{parent}\", which cannot see this turn. \
          Your final message is delivered to its inbox when this turn ends, so make it the answer it \
-         needs. talk_to(to: \"{parent}\", message: \"<your result>\") reaches it sooner, and is how \
+         needs. send_agent_message(to: \"{parent}\", message: \"<your result>\") reaches it sooner, and is how \
          you ask a question before you are done.]"
     )
 }
 
-/// Install the subagent spawn tool and its companions.
+/// Install the `spawn_agent` tool and its companions.
 pub(crate) fn attach_subagent_tool(agent: &mut Agent, context: Arc<SubagentContext>) {
     let message_context = Arc::clone(&context);
     let tool = agent::tools::AsyncFunctionTool::from_fn(
-        "subagent",
-        "Delegate ONE self-contained part of a large job to a focused child agent with its own context; write a complete prompt and run up to three children at once. Returns immediately with a subagent_id; the child runs in the background and its answer arrives in your inbox (read it with listen) when it finishes. Not for a trivial single step or tightly coupled sequential work.",
+        "spawn_agent",
+        "Delegate ONE self-contained part of a large job to a focused child agent with its own context; write a complete prompt and run up to three children at once. Returns immediately with a subagent_id; the child runs in the background and its answer arrives in your inbox (read it with poll_inbox) when it finishes. Not for a trivial single step or tightly coupled sequential work.",
         serde_json::json!({
             "type": "object",
             "properties": {
@@ -2633,16 +2635,16 @@ pub(crate) fn attach_subagent_tool(agent: &mut Agent, context: Arc<SubagentConte
                     "status": "running",
                     "title": title,
                     "note": format!(
-                        "The child runs in the background and its answer is delivered to the inbox of the agent at \"{parent}\" when it finishes; read it with listen before you finish the turn. Its mail address is the subagent_id, so you can also write to it mid-run with talk_to."
+                        "The child runs in the background and its answer is delivered to the inbox of the agent at \"{parent}\" when it finishes; read it with poll_inbox before you finish the turn. Its mail address is the subagent_id, so you can also write to it mid-run with send_agent_message."
                     )
                 }))
             }
         },
     );
     if let Err(error) = agent.try_add_async_tool(crate::tool_view::wrap_async(Arc::new(
-        DeclaredAsyncTool::new(Arc::new(tool), declare("subagent")),
+        DeclaredAsyncTool::new(Arc::new(tool), declare("spawn_agent")),
     ))) {
-        warn!("subagent tool was not registered: {error}");
+        warn!("spawn_agent tool was not registered: {error}");
         return;
     }
     let tools = message_context.tools;
@@ -2698,9 +2700,9 @@ pub(crate) struct MailboxBinding {
     title: String,
     /// Whether this agent is a run or the conversation's own turn.
     kind: crate::mailbox::PartyKind,
-    /// Whether `talk_to` is installed.
+    /// Whether `send_agent_message` is installed.
     send: bool,
-    /// Whether `listen` is installed.
+    /// Whether `poll_inbox` is installed.
     read: bool,
 }
 
@@ -2735,11 +2737,11 @@ pub(crate) fn attach_mailbox_tools(
 fn reply_instruction(from: &str, id: Option<&str>) -> String {
     match id {
         Some(id) => format!(
-            "Answer with the talk_to tool: talk_to(to: \"{from}\", in_reply_to: \"{id}\", message: \"<your answer>\"). \
+            "Answer with the send_agent_message tool: send_agent_message(to: \"{from}\", in_reply_to: \"{id}\", message: \"<your answer>\"). \
              The sender waits on that answer, and a turn that ends without sending it carries nothing back."
         ),
         None => format!(
-            "Answer with the talk_to tool: talk_to(to: \"{from}\", message: \"<your answer>\"). \
+            "Answer with the send_agent_message tool: send_agent_message(to: \"{from}\", message: \"<your answer>\"). \
              The sender waits on that answer, and a turn that ends without sending it carries nothing back."
         ),
     }
@@ -2752,15 +2754,15 @@ fn attach_talk_to_tool(
     delegate: Option<Arc<SubagentContext>>,
 ) {
     let tool = agent::tools::AsyncFunctionTool::from_fn(
-        "talk_to",
-        "Write a message into another agent's inbox: your parent, a sibling, a child, or (as peer:<name>) an enrolled BSH peer. Use it when the answer needs that agent's own context or turn, not what this turn can read itself. The result carries the message id to quote as in_reply_to when answering mail; the recipient's copy names your address, that id and the talk_to call that carries the answer back. A local recipient reads it with the listen tool; a finished child starts a new turn with it, rebuilt from its own transcript. The recipient cannot see this conversation, so the message must carry its own context. Pass wait_seconds to get the answer back in this call.",
+        "send_agent_message",
+        "Send a message into another agent's inbox: your parent, a sibling, a child, or (as peer:<name>) an enrolled BSH peer. Use it when the answer needs that agent's own context or turn, not what this turn can read itself. The result carries the message id to quote as in_reply_to when answering mail; the recipient's copy names your address, that id and the send_agent_message call that carries the answer back. A local recipient reads it with the poll_inbox tool; a finished child starts a new turn with it, rebuilt from its own transcript. The recipient cannot see this conversation, so the message must carry its own context. Pass wait_seconds to get the answer back in this call.",
         serde_json::json!({
             "type": "object",
             "properties": {
-                "to": { "type": "string", "description": "An address: a parent's, sibling's or child's run id, or peer:<name>; listen lists every address you can reach." },
+                "to": { "type": "string", "description": "An address: a parent's, sibling's or child's run id, or peer:<name>; poll_inbox lists every address you can reach." },
                 "message": { "type": "string", "description": "The message, with the context the recipient needs." },
                 "subject": { "type": "string", "description": "One-line summary shown before the body." },
-                "in_reply_to": { "type": "string", "description": "The id of the message you are answering, as listen reported it." },
+                "in_reply_to": { "type": "string", "description": "The id of the message you are answering, as poll_inbox reported it." },
                 "wait_seconds": { "type": "integer", "minimum": 0, "maximum": 300, "description": "Block up to this long for the answer, returned as `reply`: the recipient's message, the result of the turn a finished child starts with this message, or a peer's settled task. 0 sends and returns at once." }
             },
             "required": ["to", "message"]
@@ -2783,7 +2785,7 @@ fn attach_talk_to_tool(
                     .to_string();
                 if to.is_empty() {
                     return Err(ToolError::InvalidInput(
-                        "to is required; the listen tool lists every address this agent can reach"
+                        "to is required; the poll_inbox tool lists every address this agent can reach"
                             .to_string(),
                     ));
                 }
@@ -2826,7 +2828,7 @@ fn attach_talk_to_tool(
                             "to": to,
                             "status": "peer_task_created",
                             "task": sent,
-                            "note": "The peer records this in its own task queue. Pass wait_seconds to wait for its answer here, or read it later with federation_await, passing this target and the task id."
+                            "note": "The peer records this in its own task queue. Pass wait_seconds to wait for its answer here, or read it later with poll_federation_delegation, passing this target and the task id."
                         }));
                     }
                     // A peer answers on its own clock, so the reply is the task
@@ -2849,7 +2851,7 @@ fn attach_talk_to_tool(
                         }
                         (None, None) => {
                             payload["note"] = serde_json::Value::String(format!(
-                                "The peer has not settled this task yet ({state}); wait again with federation_await, passing this target and the task id."
+                                "The peer has not settled this task yet ({state}); wait again with poll_federation_delegation, passing this target and the task id."
                             ));
                         }
                     }
@@ -2859,12 +2861,12 @@ fn attach_talk_to_tool(
                 // another conversation is indistinguishable from an unknown one.
                 let Some(party) = binding.registry.mailbox().party(&to) else {
                     return Err(ToolError::InvalidInput(format!(
-                        "no address {to:?}; the listen tool lists the addresses you can reach"
+                        "no address {to:?}; the poll_inbox tool lists the addresses you can reach"
                     )));
                 };
                 if party.session != binding.session {
                     return Err(ToolError::InvalidInput(format!(
-                        "no address {to:?}; the listen tool lists the addresses you can reach"
+                        "no address {to:?}; the poll_inbox tool lists the addresses you can reach"
                     )));
                 }
                 if to == binding.own {
@@ -2897,7 +2899,7 @@ fn attach_talk_to_tool(
                     });
                     if wait == 0 {
                         payload["note"] = serde_json::Value::String(
-                            "The message waits in the recipient's inbox until it calls the listen tool; nothing is injected into a running turn. Its copy carries how_to_reply - your address and this id - so keep the id: an answer quoting it is matched to this message. Pass wait_seconds to get the answer in this call."
+                            "The message waits in the recipient's inbox until it calls the poll_inbox tool; nothing is injected into a running turn. Its copy carries how_to_reply - your address and this id - so keep the id: an answer quoting it is matched to this message. Pass wait_seconds to get the answer in this call."
                                 .to_string(),
                         );
                         return Ok(payload);
@@ -2907,7 +2909,7 @@ fn attach_talk_to_tool(
                         &mut payload,
                         await_answer(&binding.registry, &binding.own, &to, &sent, wait).await,
                         format!(
-                            "No answer within {wait}s. The message is in the inbox, and its copy carries how_to_reply, so a running child answers when it reads it with `listen`; sending again after its turn ends starts a new one. A run's own answer also lands in your inbox when it settles."
+                            "No answer within {wait}s. The message is in the inbox, and its copy carries how_to_reply, so a running child answers when it reads it with `poll_inbox`; sending again after its turn ends starts a new one. A run's own answer also lands in your inbox when it settles."
                         ),
                     );
                     Ok(payload)
@@ -2944,7 +2946,7 @@ fn attach_talk_to_tool(
                         return Ok(serde_json::json!({
                             "to": to,
                             "status": "queued",
-                            "note": "The child started a turn while this call was made; the message - with the talk_to call that answers it - starts the next one. Its answer lands in your inbox; read it with listen."
+                            "note": "The child started a turn while this call was made; the message - with the send_agent_message call that answers it - starts the next one. Its answer lands in your inbox; read it with poll_inbox."
                         }));
                     }
                     return deliver().await;
@@ -2956,7 +2958,7 @@ fn attach_talk_to_tool(
                     return Ok(serde_json::json!({
                         "to": to,
                         "status": "started",
-                        "note": "The child is answering in the background; its prompt names the talk_to call that answers you. Pass wait_seconds to get its answer here, or read it with listen before you finish the turn."
+                        "note": "The child is answering in the background; its prompt names the send_agent_message call that answers you. Pass wait_seconds to get its answer here, or read it with poll_inbox before you finish the turn."
                     }));
                 }
                 let mut payload = serde_json::json!({
@@ -2967,7 +2969,7 @@ fn attach_talk_to_tool(
                     &mut payload,
                     await_answer(&context.registry, &binding.own, &to, "", wait).await,
                     format!(
-                        "The child is still running after {wait}s; its answer lands in your inbox when it settles - read it with listen before you finish the turn."
+                        "The child is still running after {wait}s; its answer lands in your inbox when it settles - read it with poll_inbox before you finish the turn."
                     ),
                 );
                 Ok(payload)
@@ -2975,9 +2977,9 @@ fn attach_talk_to_tool(
         },
     );
     if let Err(error) = agent.try_add_async_tool(crate::tool_view::wrap_async(Arc::new(
-        DeclaredAsyncTool::new(Arc::new(tool), declare("talk_to")),
+        DeclaredAsyncTool::new(Arc::new(tool), declare("send_agent_message")),
     ))) {
-        warn!("talk_to tool was not registered: {error}");
+        warn!("send_agent_message tool was not registered: {error}");
     }
 }
 
@@ -3070,8 +3072,8 @@ fn record_exchange(payload: &mut serde_json::Value, exchange: Option<Exchange>, 
 /// Install the tool that reads this agent's own inbox.
 fn attach_listen_tool(agent: &mut Agent, binding: MailboxBinding) {
     let tool = agent::tools::AsyncFunctionTool::from_fn(
-        "listen",
-        "Read your own inbox: every message other agents sent you, plus your address and the roster you can write to. Each message carries reply_to, its id, and how_to_reply - the exact talk_to call that answers it. wait_seconds (0-300) waits for the first message and returns when it is delivered; reading drains the inbox (nothing is injected into a running turn). Answer a message someone waited on with its talk_to call before your turn ends: the sender cannot see your turn, so an answer only in your final reply reaches nobody.",
+        "poll_inbox",
+        "Read your own inbox: every message other agents sent you, plus your address and the roster you can write to. Each message carries reply_to, its id, and how_to_reply - the exact send_agent_message call that answers it. wait_seconds (0-300) waits for the first message and returns when it is delivered; reading drains the inbox (nothing is injected into a running turn). Answer a message someone waited on with its send_agent_message call before your turn ends: the sender cannot see your turn, so an answer only in your final reply reaches nobody.",
         serde_json::json!({
             "type": "object",
             "properties": {
@@ -3198,9 +3200,9 @@ fn attach_listen_tool(agent: &mut Agent, binding: MailboxBinding) {
         },
     );
     if let Err(error) = agent.try_add_async_tool(crate::tool_view::wrap_async(Arc::new(
-        DeclaredAsyncTool::new(Arc::new(tool), declare("listen")),
+        DeclaredAsyncTool::new(Arc::new(tool), declare("poll_inbox")),
     ))) {
-        warn!("listen tool was not registered: {error}");
+        warn!("poll_inbox tool was not registered: {error}");
     }
 }
 
@@ -3228,12 +3230,12 @@ async fn continue_child(
 /// Install the tool that stops a running child.
 fn attach_subagent_interrupt_tool(agent: &mut Agent, context: Arc<SubagentContext>) {
     let tool = agent::tools::AsyncFunctionTool::from_fn(
-        "interrupt_agent",
-        "Stop a running subagent. The child's turn is aborted and its slot is released; the run is marked failed with 'interrupted by the parent turn', and any prompts queued behind it are dropped. A run that already settled is reported unchanged, not stopped. Use it when a child is clearly going the wrong way; continue the same child with talk_to, or delegate again with a corrected prompt.",
+        "kill_agent",
+        "Stop a running subagent. The child's turn is aborted and its slot is released; the run is marked failed with 'interrupted by the parent turn', and any prompts queued behind it are dropped. A run that already settled is reported unchanged, not stopped. Use it when a child is clearly going the wrong way; continue the same child with send_agent_message, or delegate again with a corrected prompt.",
         serde_json::json!({
             "type": "object",
             "properties": {
-                "subagent_id": { "type": "string", "description": "The id the subagent tool returned; listen prints the roster of the agents you can reach." }
+                "subagent_id": { "type": "string", "description": "The id the `spawn_agent` tool returned; poll_inbox prints the roster of the agents you can reach." }
             },
             "required": ["subagent_id"]
         }),
@@ -3248,18 +3250,18 @@ fn attach_subagent_interrupt_tool(agent: &mut Agent, context: Arc<SubagentContex
                     .to_string();
                 if id.is_empty() {
                     return Err(ToolError::InvalidInput(
-                        "subagent_id is required; listen prints the roster of the agents you can reach"
+                        "subagent_id is required; poll_inbox prints the roster of the agents you can reach"
                             .to_string(),
                     ));
                 }
                 let Some(run) = context.registry.run(&id) else {
                     return Err(ToolError::InvalidInput(format!(
-                        "no subagent run '{id}'; listen prints the roster of the agents you can reach"
+                        "no subagent run '{id}'; poll_inbox prints the roster of the agents you can reach"
                     )));
                 };
                 if run.session != context.session {
                     return Err(ToolError::InvalidInput(format!(
-                        "no subagent run '{id}'; listen prints the roster of the agents you can reach"
+                        "no subagent run '{id}'; poll_inbox prints the roster of the agents you can reach"
                     )));
                 }
                 if !run.status.is_running() {
@@ -3267,7 +3269,7 @@ fn attach_subagent_interrupt_tool(agent: &mut Agent, context: Arc<SubagentContex
                         "subagent_id": id,
                         "interrupted": false,
                         "status": run.status.as_str(),
-                        "note": "The run already settled; its answer is in your inbox - read it with listen."
+                        "note": "The run already settled; its answer is in your inbox - read it with poll_inbox."
                     }));
                 }
                 if !run.hosted_locally() {
@@ -3283,7 +3285,7 @@ fn attach_subagent_interrupt_tool(agent: &mut Agent, context: Arc<SubagentContex
                             "subagent_id": id,
                             "interrupted": false,
                             "status": now.status.as_str(),
-                            "note": "The run settled before it could be stopped; its answer is in your inbox - read it with listen."
+                            "note": "The run settled before it could be stopped; its answer is in your inbox - read it with poll_inbox."
                         }));
                     }
                     return Err(ToolError::Failed(format!(
@@ -3294,15 +3296,15 @@ fn attach_subagent_interrupt_tool(agent: &mut Agent, context: Arc<SubagentContex
                     "subagent_id": id,
                     "interrupted": true,
                     "status": "failed",
-                    "note": "The child's turn was stopped and its slot released. Continue the same child with talk_to (it is rebuilt from its transcript), or start a new subagent if the work needs a fresh context."
+                    "note": "The child's turn was stopped and its slot released. Continue the same child with send_agent_message (it is rebuilt from its transcript), or start a new subagent if the work needs a fresh context."
                 }))
             }
         },
     );
     if let Err(error) = agent.try_add_async_tool(crate::tool_view::wrap_async(Arc::new(
-        DeclaredAsyncTool::new(Arc::new(tool), declare("interrupt_agent")),
+        DeclaredAsyncTool::new(Arc::new(tool), declare("kill_agent")),
     ))) {
-        warn!("interrupt_agent tool was not registered: {error}");
+        warn!("kill_agent tool was not registered: {error}");
     }
 }
 
@@ -7761,7 +7763,7 @@ fn schedule_tools(
     let create_queue = queue.clone();
     let create_session = session.clone();
     tools.push(Arc::new(FunctionTool::new(
-        "schedule_create",
+        "spawn_schedule",
         "Create a scheduled task: a prompt the scheduler sends to this session. every_seconds = 0 runs it once; N repeats every N seconds while the app is open.",
         serde_json::json!({
             "type": "object",
@@ -7825,7 +7827,7 @@ fn schedule_tools(
                 "session_id": create_session,
                 "every_seconds": every_seconds,
                 "status": "pending",
-                "applies": "when this turn ends; call schedule_list to confirm"
+                "applies": "when this turn ends; call list_schedules to confirm"
             }))
         },
     )));
@@ -7833,7 +7835,7 @@ fn schedule_tools(
     let list_saved = saved.clone();
     let list_queue = queue.clone();
     tools.push(Arc::new(FunctionTool::new(
-        "schedule_list",
+        "list_schedules",
         "List automation tasks with cadence, enabled state, last run and next run, plus changes still pending from this turn.",
         serde_json::json!({
             "type": "object",
@@ -7881,12 +7883,12 @@ fn schedule_tools(
     let edit_saved = saved.clone();
     let edit_queue = queue.clone();
     tools.push(Arc::new(FunctionTool::new(
-        "schedule_edit",
+        "edit_schedule",
         "Change a task's name, prompt, cadence or enabled state (false pauses, true resumes, including a one-shot task that already ran).",
         serde_json::json!({
             "type": "object",
             "properties": {
-                "id": { "type": "string", "description": "Task id from schedule_list." },
+                "id": { "type": "string", "description": "Task id from list_schedules." },
                 "name": { "type": "string", "description": "New title." },
                 "prompt": { "type": "string", "description": "New instruction." },
                 "every_seconds": { "type": "integer", "minimum": 0, "description": "New cadence; 0 means one shot." },
@@ -7899,7 +7901,7 @@ fn schedule_tools(
             let id = required_id(args)?;
             if !edit_saved.iter().any(|task| task.id == id) {
                 return Err(ToolError::InvalidInput(format!(
-                    "no automation task '{id}'; call schedule_list"
+                    "no automation task '{id}'; call list_schedules"
                 )));
             }
             let name = optional_text(args, "name")?;
@@ -7930,7 +7932,7 @@ fn schedule_tools(
             Ok(serde_json::json!({
                 "id": id,
                 "status": "pending",
-                "applies": "when this turn ends; call schedule_list to confirm"
+                "applies": "when this turn ends; call list_schedules to confirm"
             }))
         },
     )));
@@ -7938,12 +7940,12 @@ fn schedule_tools(
     let delete_saved = saved;
     let delete_queue = queue;
     tools.push(Arc::new(FunctionTool::new(
-        "schedule_delete",
+        "kill_schedule",
         "Delete an automation task. Deleting stops the next firing, not a turn it already started.",
         serde_json::json!({
             "type": "object",
             "properties": {
-                "id": { "type": "string", "description": "Task id from schedule_list." }
+                "id": { "type": "string", "description": "Task id from list_schedules." }
             },
             "required": ["id"],
             "additionalProperties": false
@@ -7952,14 +7954,14 @@ fn schedule_tools(
             let id = required_id(args)?;
             if !delete_saved.iter().any(|task| task.id == id) {
                 return Err(ToolError::InvalidInput(format!(
-                    "no automation task '{id}'; call schedule_list"
+                    "no automation task '{id}'; call list_schedules"
                 )));
             }
             delete_queue.push(ScheduleRequest::Remove { id: id.clone() });
             Ok(serde_json::json!({
                 "id": id,
                 "status": "pending",
-                "applies": "when this turn ends; call schedule_list to confirm"
+                "applies": "when this turn ends; call list_schedules to confirm"
             }))
         },
     )));
@@ -7972,7 +7974,7 @@ fn required_id(args: &serde_json::Value) -> Result<String, ToolError> {
     match args.get("id").and_then(serde_json::Value::as_str) {
         Some(id) if !id.trim().is_empty() => Ok(id.trim().to_string()),
         _ => Err(ToolError::InvalidInput(
-            "id is required; call schedule_list for the ids".to_string(),
+            "id is required; call list_schedules for the ids".to_string(),
         )),
     }
 }
@@ -9042,8 +9044,8 @@ mod tests {
             "list_dir",
             "update_plan",
             "web_search",
-            "job_list",
-            "subagent",
+            "list_jobs",
+            "spawn_agent",
         ];
         let mut saw = 0;
         for name in declared {
@@ -9593,26 +9595,26 @@ mod tests {
         let standard = build(&settings);
         let names = tool_names(&standard);
         assert!(
-            names.iter().any(|n| n == "federation_status"),
+            names.iter().any(|n| n == "poll_federation_status"),
             "the queries stay: {names:?}"
         );
         assert!(
-            !names.iter().any(|n| n == "federation_delegate"),
+            !names.iter().any(|n| n == "spawn_federation_delegation"),
             "Standard must not delegate to peers: {names:?}"
         );
         assert!(
-            !names.iter().any(|n| n == "federation_await"),
+            !names.iter().any(|n| n == "poll_federation_delegation"),
             "awaiting a delegation rides the same gate: {names:?}"
         );
         settings.global.default_preset = "federation".to_string();
         let federated = build(&settings);
         let names = tool_names(&federated);
         assert!(
-            names.iter().any(|n| n == "federation_delegate"),
+            names.iter().any(|n| n == "spawn_federation_delegation"),
             "Federation grants the delegate: {names:?}"
         );
         assert!(
-            names.iter().any(|n| n == "federation_await"),
+            names.iter().any(|n| n == "poll_federation_delegation"),
             "and its continuation: {names:?}"
         );
     }
@@ -9706,7 +9708,10 @@ mod tests {
             "an address with mail tools but no rule mails what it could read itself"
         );
         assert!(
-            agent.required_tools().iter().any(|name| name == "listen"),
+            agent
+                .required_tools()
+                .iter()
+                .any(|name| name == "poll_inbox"),
             "the rule names the mail tools, so the schema budget keeps them"
         );
     }
@@ -9739,7 +9744,7 @@ mod tests {
             .into_iter()
             .map(|tool| tool.name)
             .collect();
-        for core in ["talk_to", "listen"] {
+        for core in ["send_agent_message", "poll_inbox"] {
             assert!(
                 names.iter().any(|name| name == core),
                 "{core} is advertised without discovery: {names:?}"
@@ -9913,7 +9918,7 @@ mod tests {
             );
         }
         assert!(
-            withheld.contains("federation_status"),
+            withheld.contains("poll_federation_status"),
             "the Federation tool is withheld by intent: {withheld:?}"
         );
         assert!(
@@ -11067,9 +11072,9 @@ mod tests {
             names("shell"),
             vec![
                 "bash".to_string(),
-                "job_kill".to_string(),
-                "job_list".to_string(),
-                "job_output".to_string(),
+                "kill_job".to_string(),
+                "list_jobs".to_string(),
+                "poll_job".to_string(),
                 "run_code".to_string(),
             ]
         );
@@ -11405,33 +11410,33 @@ mod tests {
                 "diagnostics__graph".to_string(),
                 "diagnostics__why".to_string(),
                 "edit_file".to_string(),
+                "edit_schedule".to_string(),
                 "extensions__list".to_string(),
-                "federation_cancel".to_string(),
-                "federation_capabilities".to_string(),
-                "federation_cleanup".to_string(),
-                "federation_peers".to_string(),
-                "federation_query".to_string(),
-                "federation_status".to_string(),
                 "glob".to_string(),
                 "grep".to_string(),
-                "job_kill".to_string(),
-                "job_list".to_string(),
-                "job_output".to_string(),
+                "kill_federation_delegation".to_string(),
+                "kill_federation_peer_artifacts".to_string(),
+                "kill_job".to_string(),
+                "kill_schedule".to_string(),
                 "list_dir".to_string(),
+                "list_federation_capabilities".to_string(),
+                "list_federation_peers".to_string(),
+                "list_jobs".to_string(),
+                "list_schedules".to_string(),
                 "memory-tools__memory_forget".to_string(),
                 "memory-tools__memory_recall".to_string(),
                 "memory-tools__memory_remember".to_string(),
                 "patch".to_string(),
                 "patch_surface".to_string(),
+                "poll_federation_peer_knowledge".to_string(),
+                "poll_federation_status".to_string(),
+                "poll_job".to_string(),
                 "present_surface".to_string(),
                 "read_file".to_string(),
                 "read_files".to_string(),
                 "run_code".to_string(),
-                "schedule_create".to_string(),
-                "schedule_delete".to_string(),
-                "schedule_edit".to_string(),
-                "schedule_list".to_string(),
                 "sed".to_string(),
+                "spawn_schedule".to_string(),
                 "surface_catalogue".to_string(),
                 "update_plan".to_string(),
                 "write_file".to_string(),
@@ -11448,16 +11453,16 @@ mod tests {
                 "diagnostics__graph".to_string(),
                 "diagnostics__why".to_string(),
                 "extensions__list".to_string(),
-                "federation_capabilities".to_string(),
-                "federation_peers".to_string(),
-                "federation_query".to_string(),
-                "federation_status".to_string(),
                 "glob".to_string(),
                 "grep".to_string(),
                 "list_dir".to_string(),
+                "list_federation_capabilities".to_string(),
+                "list_federation_peers".to_string(),
                 "memory-tools__memory_forget".to_string(),
                 "memory-tools__memory_recall".to_string(),
                 "memory-tools__memory_remember".to_string(),
+                "poll_federation_peer_knowledge".to_string(),
+                "poll_federation_status".to_string(),
                 "read_file".to_string(),
                 "read_files".to_string(),
                 "update_plan".to_string(),
@@ -11746,10 +11751,10 @@ mod tests {
         (
             bash.is_some(),
             background,
-            registry.get("job_output").is_some(),
-            registry.get("job_list").is_some(),
-            registry.get("job_kill").is_some(),
-            registry.get_async("subagent").is_some(),
+            registry.get("poll_job").is_some(),
+            registry.get("list_jobs").is_some(),
+            registry.get("kill_job").is_some(),
+            registry.get_async("spawn_agent").is_some(),
         )
     }
 
@@ -11782,27 +11787,27 @@ mod tests {
                 Some(&[
                     "bash",
                     "run_in_background",
-                    "job_output",
-                    "job_list",
-                    "job_kill",
-                    "subagent",
+                    "poll_job",
+                    "list_jobs",
+                    "kill_job",
+                    "spawn_agent",
                 ]),
                 (false, false, false, false, false, false),
             ),
             (
                 READ_ONLY,
-                Some(&["subagent"]),
+                Some(&["spawn_agent"]),
                 (false, false, false, false, false, false),
             ),
             (WORKSPACE_WRITE, None, (true, true, true, true, true, true)),
             (
                 WORKSPACE_WRITE,
-                Some(&["bash", "job_output", "job_kill"]),
+                Some(&["bash", "poll_job", "kill_job"]),
                 (true, true, true, false, true, false),
             ),
             (
                 WORKSPACE_WRITE,
-                Some(&["subagent"]),
+                Some(&["spawn_agent"]),
                 (false, false, false, false, false, true),
             ),
             (FULL_ACCESS, None, (true, true, true, true, true, true)),
@@ -11812,7 +11817,7 @@ mod tests {
             assert_eq!(
                 gated_tools(&settings),
                 *expected,
-                "registered (bash, run_in_background, job_output, job_kill, subagent) \
+                "registered (bash, run_in_background, poll_job, kill_job, spawn_agent) \
                  for permission={permission} tools={tools:?}"
             );
         }
@@ -11925,7 +11930,7 @@ mod tests {
         for (permission, tools) in [
             (READ_ONLY, None),
             (WORKSPACE_WRITE, None),
-            (WORKSPACE_WRITE, Some(&["bash", "job_kill"][..])),
+            (WORKSPACE_WRITE, Some(&["bash", "kill_job"][..])),
             (FULL_ACCESS, None),
         ] {
             let settings = with_tools(permission, tools);
@@ -11979,16 +11984,13 @@ verdict := {{"allow": false, "rule": "{rule}", "reason": "refused by the workspa
     #[test]
     fn a_rego_capability_denial_removes_only_the_named_tool() {
         let root = scratch("policy-capability-job-output");
-        write_policy(
-            &root,
-            &deny_rule("no-job-output", "capability", "job_output"),
-        );
+        write_policy(&root, &deny_rule("no-job-output", "capability", "poll_job"));
         let settings = rooted(&root);
         let (bash, background, output, list, kill, subagent) = gated_tools(&settings);
-        assert!(bash, "bash is not part of the job_output decision");
-        assert!(background, "the background flag is not job_output either");
-        assert!(!output, "the denied capability removed job_output");
-        assert!(list, "the roster is not part of the job_output decision");
+        assert!(bash, "bash is not part of the poll_job decision");
+        assert!(background, "the background flag is not poll_job either");
+        assert!(!output, "the denied capability removed poll_job");
+        assert!(list, "the roster is not part of the poll_job decision");
         assert!(kill, "an unrelated tool stayed");
         assert!(subagent, "an unrelated tool stayed");
     }
@@ -12117,7 +12119,10 @@ verdict := {{"allow": false, "rule": "{rule}", "reason": "refused by the workspa
     fn a_rego_subagent_spawn_denial_creates_no_child() {
         use std::sync::Arc;
         let root = scratch("policy-subagent-denied");
-        write_policy(&root, &deny_rule("no-subagent-spawn", "spawn", "subagent"));
+        write_policy(
+            &root,
+            &deny_rule("no-subagent-spawn", "spawn", "spawn_agent"),
+        );
         let settings = rooted(&root);
         let runs = Arc::new(crate::subagent::SubagentRegistry::default());
         let built = crate::caps::build_agent_for_session_with_subagents(
@@ -12131,12 +12136,12 @@ verdict := {{"allow": false, "rule": "{rule}", "reason": "refused by the workspa
         );
         let registry = built.agent.registry().expect("registry");
         assert!(
-            registry.get_async("subagent").is_some(),
+            registry.get_async("spawn_agent").is_some(),
             "the capability query allows the tool; the spawn check is the one that refuses"
         );
         let error = registry
             .execute(
-                "subagent",
+                "spawn_agent",
                 &serde_json::json!({
                     "description": "probe",
                     "prompt": "This must never run."
@@ -12157,14 +12162,14 @@ verdict := {{"allow": false, "rule": "{rule}", "reason": "refused by the workspa
         );
     }
 
-    /// A policy that denies the job_kill spawn leaves the process running: the
+    /// A policy that denies the kill_job spawn leaves the process running: the
     /// refusal names the rule, the roster still reads Running, and the pid is
     /// still alive. The command's marker is never written.
     #[test]
     fn a_rego_job_kill_spawn_denial_leaves_the_process_running() {
         use std::sync::Arc;
         let root = scratch("policy-job-kill-denied");
-        write_policy(&root, &deny_rule("no-job-kill", "spawn", "job_kill"));
+        write_policy(&root, &deny_rule("no-job-kill", "spawn", "kill_job"));
         let settings = rooted(&root);
         let jobs = Arc::new(agent::jobs::JobRegistry::new());
         let built = crate::caps::build_agent_for_session_with_subagents_and_jobs(
@@ -12198,7 +12203,7 @@ verdict := {{"allow": false, "rule": "{rule}", "reason": "refused by the workspa
         assert!(agent::jobs::pid_exists(pid), "the premise: it is running");
 
         let error = registry
-            .execute("job_kill", &serde_json::json!({ "id": id }))
+            .execute("kill_job", &serde_json::json!({ "id": id }))
             .expect_err("the workspace policy denies the kill");
         assert!(error.to_string().contains("no-job-kill"), "{error}");
         assert_eq!(
@@ -15876,7 +15881,7 @@ verdict := {"allow": false, "rule": "no-secret-reads", "reason": "secrets are no
         assert!(!read_env(&back), "and its deny list is back");
     }
 
-    /// The parent turn gets the subagent tool; an ordinary build (the one the
+    /// The parent turn gets the `spawn_agent` tool; an ordinary build (the one the
     /// child uses) does not, so children cannot recurse.
     #[test]
     fn a_parent_turn_carries_the_subagent_tool() {
@@ -15896,8 +15901,8 @@ verdict := {"allow": false, "rule": "no-secret-reads", "reason": "secrets are no
             .agent
             .registry()
             .expect("registry")
-            .get_async("subagent")
-            .expect("the parent turn carries the subagent tool");
+            .get_async("spawn_agent")
+            .expect("the parent turn carries the spawn_agent tool");
         assert!(
             tool.description().contains("a focused child agent"),
             "the tool description tells the model to split a large job"
@@ -15917,7 +15922,7 @@ verdict := {"allow": false, "rule": "no-secret-reads", "reason": "secrets are no
                 .agent
                 .registry()
                 .expect("registry")
-                .get_async("subagent")
+                .get_async("spawn_agent")
                 .is_none(),
             "a plain build does not carry the tool"
         );
@@ -15946,9 +15951,9 @@ verdict := {"allow": false, "rule": "no-secret-reads", "reason": "secrets are no
                 .agent
                 .registry()
                 .expect("registry")
-                .get_async("subagent")
+                .get_async("spawn_agent")
                 .is_none(),
-            "read-only withholds the subagent tool"
+            "read-only withholds the spawn_agent tool"
         );
         assert!(
             !denied
@@ -15976,7 +15981,7 @@ verdict := {"allow": false, "rule": "no-secret-reads", "reason": "secrets are no
                 .agent
                 .registry()
                 .expect("registry")
-                .get_async("subagent")
+                .get_async("spawn_agent")
                 .is_none(),
             "a preset allowlist excluding subagent removes it"
         );
@@ -15991,7 +15996,7 @@ verdict := {"allow": false, "rule": "no-secret-reads", "reason": "secrets are no
     }
 
     /// A settled run answers into the inbox of the agent that started it, so
-    /// the parent reads the child's final message with `listen`.
+    /// the parent reads the child's final message with `poll_inbox`.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_settled_run_answers_into_its_parents_inbox() {
         let registry = crate::subagent::SubagentRegistry::default();
@@ -16012,10 +16017,10 @@ verdict := {"allow": false, "rule": "no-secret-reads", "reason": "secrets are no
         assert_eq!(inbox[0].text, "the answer");
     }
 
-    /// `talk_to` writes into the recipient's inbox rather than into its
+    /// `send_agent_message` writes into the recipient's inbox rather than into its
     /// running turn, refuses an address it cannot reach, and RESUMES a settled
     /// or stopped run by rebuilding its child from the rows the run produced.
-    /// `listen` is what makes the inbox readable, and the roster it prints is
+    /// `poll_inbox` is what makes the inbox readable, and the roster it prints is
     /// how a reply is addressed.
     #[test]
     fn a_stopped_run_reads_as_an_answer_in_its_parents_inbox() {
@@ -16045,8 +16050,8 @@ verdict := {"allow": false, "rule": "no-secret-reads", "reason": "secrets are no
             .agent
             .registry()
             .expect("registry")
-            .get_async("listen")
-            .expect("listen is attached to a readable turn");
+            .get_async("poll_inbox")
+            .expect("poll_inbox is attached to a readable turn");
         let runtime = tokio::runtime::Runtime::new().expect("runtime");
         runtime.block_on(async {
             let id = registry
@@ -16080,7 +16085,7 @@ verdict := {"allow": false, "rule": "no-secret-reads", "reason": "secrets are no
                 messages[0]["how_to_reply"]
                     .as_str()
                     .expect("how_to_reply")
-                    .contains(&format!("talk_to(to: \"{id}\"")),
+                    .contains(&format!("send_agent_message(to: \"{id}\"")),
                 "the answer path still names the run: {inbox}"
             );
             let again = read
@@ -16095,10 +16100,10 @@ verdict := {"allow": false, "rule": "no-secret-reads", "reason": "secrets are no
         });
     }
 
-    /// `talk_to` writes into the recipient's inbox rather than into its
+    /// `send_agent_message` writes into the recipient's inbox rather than into its
     /// running turn, refuses an address it cannot reach, and RESUMES a settled
     /// or stopped run by rebuilding its child from the rows the run produced.
-    /// `listen` is what makes the inbox readable, and the roster it prints is
+    /// `poll_inbox` is what makes the inbox readable, and the roster it prints is
     /// how a reply is addressed.
     #[test]
     fn talk_to_delivers_to_an_inbox_and_resumes_a_settled_run() {
@@ -16128,8 +16133,8 @@ verdict := {"allow": false, "rule": "no-secret-reads", "reason": "secrets are no
             .agent
             .registry()
             .expect("registry")
-            .get_async("talk_to")
-            .expect("talk_to is attached to a writable turn");
+            .get_async("send_agent_message")
+            .expect("send_agent_message is attached to a writable turn");
         let runtime = tokio::runtime::Runtime::new().expect("runtime");
         runtime.block_on(async {
             let id = registry
@@ -16213,7 +16218,7 @@ verdict := {"allow": false, "rule": "no-secret-reads", "reason": "secrets are no
                 .expect("the resumed prompt is a row");
             assert!(row.starts_with("again\n\n"), "{row}");
             assert!(
-                row.contains("talk_to(to: \"inbox-session\""),
+                row.contains("send_agent_message(to: \"inbox-session\""),
                 "the call that answers the sender rides in the prompt: {row}"
             );
 
@@ -16233,8 +16238,8 @@ verdict := {"allow": false, "rule": "no-secret-reads", "reason": "secrets are no
                 .agent
                 .registry()
                 .expect("registry")
-                .get_async("listen")
-                .expect("listen rides the same turn as talk_to")
+                .get_async("poll_inbox")
+                .expect("poll_inbox rides the same turn as send_agent_message")
                 .run(&serde_json::json!({}))
                 .await
                 .expect("the inbox answers");
@@ -16248,7 +16253,7 @@ verdict := {"allow": false, "rule": "no-secret-reads", "reason": "secrets are no
                 .as_str()
                 .expect("every message names the call that answers it");
             assert!(
-                how.contains("talk_to(to: \"child-7\"") && how.contains(&receipt.id),
+                how.contains("send_agent_message(to: \"child-7\"") && how.contains(&receipt.id),
                 "the answer path names the sender and this message: {how}"
             );
             assert_eq!(read["messages"][0]["subject"], "where the parser lives");
@@ -16266,7 +16271,7 @@ verdict := {"allow": false, "rule": "no-secret-reads", "reason": "secrets are no
                 .agent
                 .registry()
                 .expect("registry")
-                .get_async("listen")
+                .get_async("poll_inbox")
                 .expect("messages")
                 .run(&serde_json::json!({}))
                 .await
@@ -16295,7 +16300,7 @@ verdict := {"allow": false, "rule": "no-secret-reads", "reason": "secrets are no
             "the address that started the run: {brief}"
         );
         assert!(
-            brief.contains("talk_to(to: \"session-7\", message: \"<your result>\")"),
+            brief.contains("send_agent_message(to: \"session-7\", message: \"<your result>\")"),
             "the exact call that answers the parent: {brief}"
         );
         assert!(
@@ -16352,7 +16357,7 @@ verdict := {"allow": false, "rule": "no-secret-reads", "reason": "secrets are no
                     .expect("the mailbox tool")
                     .clone()
             };
-            let asked = tool(&root, "talk_to")
+            let asked = tool(&root, "send_agent_message")
                 .run(&serde_json::json!({
                     "to": child_id.clone(),
                     "message": "where is the parser?"
@@ -16361,7 +16366,7 @@ verdict := {"allow": false, "rule": "no-secret-reads", "reason": "secrets are no
                 .expect("the request is delivered");
             assert_eq!(asked["status"], "delivered");
 
-            let received = tool(&child, "listen")
+            let received = tool(&child, "poll_inbox")
                 .run(&serde_json::json!({}))
                 .await
                 .expect("the child reads its inbox");
@@ -16372,7 +16377,7 @@ verdict := {"allow": false, "rule": "no-secret-reads", "reason": "secrets are no
             assert_eq!(from, "reply-session", "the request says where to answer");
             assert_eq!(received["messages"][0]["text"], "where is the parser?");
 
-            let answered = tool(&child, "talk_to")
+            let answered = tool(&child, "send_agent_message")
                 .run(&serde_json::json!({
                     "to": from,
                     "message": "the parser is in src/parse.rs"
@@ -16381,7 +16386,7 @@ verdict := {"allow": false, "rule": "no-secret-reads", "reason": "secrets are no
                 .expect("the reply is delivered to the from address");
             assert_eq!(answered["status"], "delivered");
 
-            let reply = tool(&root, "listen")
+            let reply = tool(&root, "poll_inbox")
                 .run(&serde_json::json!({}))
                 .await
                 .expect("the root reads its inbox");
@@ -16393,9 +16398,9 @@ verdict := {"allow": false, "rule": "no-secret-reads", "reason": "secrets are no
         });
     }
 
-    /// Getting an answer is one call: `talk_to` with `wait_seconds` returns
+    /// Getting an answer is one call: `send_agent_message` with `wait_seconds` returns
     /// the reply the recipient writes back, and takes it out of the inbox so a
-    /// later `listen` does not read the answer twice.
+    /// later `poll_inbox` does not read the answer twice.
     #[test]
     fn talk_to_returns_the_answer_in_the_same_call() {
         use std::sync::Arc;
@@ -16424,8 +16429,8 @@ verdict := {"allow": false, "rule": "no-secret-reads", "reason": "secrets are no
             .agent
             .registry()
             .expect("registry")
-            .get_async("talk_to")
-            .expect("talk_to is attached to a writable turn");
+            .get_async("send_agent_message")
+            .expect("send_agent_message is attached to a writable turn");
         let runtime = tokio::runtime::Runtime::new().expect("runtime");
         runtime.block_on(async {
             let id = registry
@@ -16639,7 +16644,7 @@ verdict := {"allow": false, "rule": "no-secret-reads", "reason": "secrets are no
         let send = child
             .registry()
             .expect("registry")
-            .get_async("talk_to")
+            .get_async("send_agent_message")
             .expect("a child carries the send tool");
         let runtime = tokio::runtime::Runtime::new().expect("runtime");
         runtime.block_on(async {
@@ -16664,10 +16669,10 @@ verdict := {"allow": false, "rule": "no-secret-reads", "reason": "secrets are no
     fn the_build_carries_the_schedule_tools() {
         let names = tool_names(&build(&bare()));
         for name in [
-            "schedule_create",
-            "schedule_edit",
-            "schedule_list",
-            "schedule_delete",
+            "spawn_schedule",
+            "edit_schedule",
+            "list_schedules",
+            "kill_schedule",
         ] {
             assert!(names.iter().any(|tool| tool == name), "{name}: {names:?}");
         }
@@ -16697,7 +16702,7 @@ verdict := {"allow": false, "rule": "no-secret-reads", "reason": "secrets are no
             .registry()
             .expect("registry")
             .execute(
-                "schedule_create",
+                "spawn_schedule",
                 &serde_json::json!({
                     "prompt": "Check the federation peers and report any that are down.",
                     "every_seconds": 3600
@@ -16749,7 +16754,7 @@ verdict := {"allow": false, "rule": "no-secret-reads", "reason": "secrets are no
             .agent
             .registry()
             .expect("registry")
-            .execute("schedule_list", &serde_json::json!({}))
+            .execute("list_schedules", &serde_json::json!({}))
             .expect("the list");
         assert_eq!(listed["schedules"][0]["name"], "Nightly");
         assert_eq!(listed["schedules"][0]["every_seconds"], 86_400);
@@ -16761,7 +16766,7 @@ verdict := {"allow": false, "rule": "no-secret-reads", "reason": "secrets are no
             .agent
             .registry()
             .expect("registry")
-            .execute("schedule_list", &serde_json::json!({}))
+            .execute("list_schedules", &serde_json::json!({}))
             .expect("the list");
         assert_eq!(listed["pending"][0]["action"], "delete");
         let _ = ScheduleQueue::global().drain();
@@ -16775,11 +16780,13 @@ verdict := {"allow": false, "rule": "no-secret-reads", "reason": "secrets are no
     fn the_standard_preset_offers_the_federation_tools() {
         let built = build(&bare());
         let names = tool_names(&built);
-        for name in ["federation_status", "federation_peers"] {
+        for name in ["poll_federation_status", "list_federation_peers"] {
             assert!(names.iter().any(|tool| tool == name), "{name}: {names:?}");
         }
         assert!(
-            !names.iter().any(|tool| tool == "federation_delegate"),
+            !names
+                .iter()
+                .any(|tool| tool == "spawn_federation_delegation"),
             "Standard keeps delegation on this node: {names:?}"
         );
         let advertised: Vec<String> = built
@@ -16789,11 +16796,15 @@ verdict := {"allow": false, "rule": "no-secret-reads", "reason": "secrets are no
             .map(|tool| tool.name)
             .collect();
         assert!(
-            advertised.iter().any(|tool| tool == "federation_status"),
+            advertised
+                .iter()
+                .any(|tool| tool == "poll_federation_status"),
             "the status probe is the signpost in the array: {advertised:?}"
         );
         assert!(
-            !advertised.iter().any(|tool| tool == "federation_delegate"),
+            !advertised
+                .iter()
+                .any(|tool| tool == "spawn_federation_delegation"),
             "the rest of the family is withheld: {advertised:?}"
         );
         assert!(
@@ -16810,11 +16821,11 @@ verdict := {"allow": false, "rule": "no-secret-reads", "reason": "secrets are no
         );
     }
 
-    /// `interrupt_agent` aborts the child's task, releases its slot and marks
+    /// `kill_agent` aborts the child's task, releases its slot and marks
     /// the run failed with the reason; a run that already settled reports
     /// itself instead of being rewritten.
     #[test]
-    fn interrupt_agent_stops_a_running_child() {
+    fn kill_agent_stops_a_running_child() {
         use std::sync::Arc;
         let registry = Arc::new(crate::subagent::SubagentRegistry::default());
         let built = crate::caps::build_agent_for_session_with_subagents(
@@ -16830,8 +16841,8 @@ verdict := {"allow": false, "rule": "no-secret-reads", "reason": "secrets are no
             .agent
             .registry()
             .expect("registry")
-            .get_async("interrupt_agent")
-            .expect("interrupt_agent is attached to a writable turn");
+            .get_async("kill_agent")
+            .expect("kill_agent is attached to a writable turn");
         let runtime = tokio::runtime::Runtime::new().expect("runtime");
         runtime.block_on(async {
             let id = registry

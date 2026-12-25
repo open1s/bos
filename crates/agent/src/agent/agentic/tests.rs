@@ -1615,8 +1615,8 @@ fn scoped_agent(names: &[&'static str]) -> Agent {
         )));
     }
     agent.set_initial_tool_scope(react::tool::admission::InitialToolScope::new(
-        ["read_file", "bash", "update_plan"],
-        ["job_"],
+        ["read_file", "bash", "update_plan", "poll_job"],
+        std::iter::empty::<&str>(),
     ));
     agent
 }
@@ -1633,9 +1633,9 @@ fn a_conversation_carries_only_the_discovery_surface() {
     let agent = scoped_agent(&[
         "read_file",
         "bash",
-        "job_output",
+        "poll_job",
         "federation_search",
-        "schedule_create",
+        "spawn_schedule",
     ]);
     agent.set_action_intent(ActionIntent::Unknown);
 
@@ -1655,9 +1655,9 @@ fn a_conversation_carries_only_the_discovery_surface() {
         vec![
             "bash",
             "federation_search",
-            "job_output",
+            "poll_job",
             "read_file",
-            "schedule_create"
+            "spawn_schedule"
         ],
         "every withheld definition is reported, not dropped"
     );
@@ -1756,27 +1756,21 @@ fn a_work_turn_keeps_the_core_and_discovers_a_specialist() {
     let agent = scoped_agent(&[
         "read_file",
         "bash",
-        "job_output",
+        "poll_job",
         "update_plan",
         "federation_search",
-        "schedule_create",
+        "spawn_schedule",
     ]);
     agent.set_action_intent(ActionIntent::Action);
 
     let names = tool_names(agent.model_tools());
-    for core in [
-        "bash",
-        "job_output",
-        "read_file",
-        "update_plan",
-        "find_tool",
-    ] {
+    for core in ["bash", "poll_job", "read_file", "update_plan", "find_tool"] {
         assert!(
             names.iter().any(|name| name == core),
             "{core} is core: {names:?}"
         );
     }
-    for specialist in ["federation_search", "schedule_create"] {
+    for specialist in ["federation_search", "spawn_schedule"] {
         assert!(
             !names.iter().any(|name| name == specialist),
             "{specialist} is specialist, not initial: {names:?}"
@@ -1786,7 +1780,7 @@ fn a_work_turn_keeps_the_core_and_discovers_a_specialist() {
     let admission = agent.tool_admission();
     let withheld = admission.withheld_names();
     assert!(withheld.contains(&"federation_search".to_string()));
-    assert!(withheld.contains(&"schedule_create".to_string()));
+    assert!(withheld.contains(&"spawn_schedule".to_string()));
 
     // Both specialist classes are reachable through one discovery call.
     let search = super::discovery::find_tool(
@@ -1796,7 +1790,7 @@ fn a_work_turn_keeps_the_core_and_discovers_a_specialist() {
         super::discovery::Withheld::new(Vec::new(), Vec::new())
             .with_budget(Arc::clone(&agent.schema_withheld)),
     );
-    for specialist in ["federation_search", "schedule_create"] {
+    for specialist in ["federation_search", "spawn_schedule"] {
         let reported = search
             .run(&serde_json::json!({"name": specialist}))
             .expect("the search answers");
@@ -1982,14 +1976,18 @@ async fn consecutive_turns_recompute_the_tool_array() {
 fn specialist_capabilities_are_discoverable_and_invokable() {
     let agent = scoped_agent(&[
         "read_file",
-        "federation_status",
-        "schedule_create",
+        "poll_federation_status",
+        "spawn_schedule",
         "mcp__github_search",
     ]);
     agent.set_action_intent(ActionIntent::Action);
     let admission = agent.tool_admission();
     let withheld = admission.withheld_names();
-    for specialist in ["federation_status", "schedule_create", "mcp__github_search"] {
+    for specialist in [
+        "poll_federation_status",
+        "spawn_schedule",
+        "mcp__github_search",
+    ] {
         assert!(
             withheld.contains(&specialist.to_string()),
             "{specialist} is withheld and reported: {withheld:?}"
@@ -2003,7 +2001,11 @@ fn specialist_capabilities_are_discoverable_and_invokable() {
         super::discovery::Withheld::new(Vec::new(), Vec::new())
             .with_budget(Arc::clone(&agent.schema_withheld)),
     );
-    for specialist in ["federation_status", "schedule_create", "mcp__github_search"] {
+    for specialist in [
+        "poll_federation_status",
+        "spawn_schedule",
+        "mcp__github_search",
+    ] {
         let reported = search
             .run(&serde_json::json!({"name": specialist}))
             .expect("the search answers");

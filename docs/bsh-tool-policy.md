@@ -76,18 +76,18 @@ A **capability** question is asked once per turn, while the agent is built, for
 each tool the host can withhold. The tool name is the subject and the target is
 the workspace root; the answer decides whether the tool is offered at all.
 
-    {"session": "…", "preset": "…", "tool": "job_output",
+    {"session": "…", "preset": "…", "tool": "poll_job",
      "action": "capability", "target": {"kind": "path", "path": "/workspace"}}
 
 The gated names are `run_in_background` (the shell's detached-run flag),
-`job_output`, `job_list`, `job_kill` and `subagent`. `bash` itself is
+`poll_job`, `list_jobs`, `kill_job` and `spawn_agent`. `bash` itself is
 governed by the permission matrix and the preset's `tools` allowlist as well
 as by its spawn check at call time. The automation-task tools are gated by the
 permission matrix alone - a writable turn schedules, Read Only does not - and
-each of them still answers to its own per-tool switch. `talk_to` and `interrupt_agent` are
+each of them still answers to its own per-tool switch. `send_agent_message` and `kill_agent` are
 not separate capabilities: continuing or stopping a child is delegation again,
-so `talk_to` asks the `subagent` spawn question at call time, and both
-ride the `subagent` gate at build time.
+so `send_agent_message` asks the `spawn_agent` spawn question at call time, and both
+ride the `spawn_agent` gate at build time.
 
 ## The data
 
@@ -109,7 +109,7 @@ The host installs one data document:
 `permission` is the **effective** permission: the session's mode capped by the
 preset's ceiling (`read-only` | `workspace-write` | `danger-full-access`).
 The baseline's capability rule reads it, so a read-only turn refuses
-`run_in_background`, `job_output`, `job_list`, `job_kill` and `subagent` in
+`run_in_background`, `poll_job`, `list_jobs`, `kill_job` and `spawn_agent` in
 Rego as well as in the host's registration matrix. `preset_permission` remains the preset's
 own ceiling, which is what the generated read-only module reads.
 
@@ -270,7 +270,7 @@ explicit empty list mounts nothing:
     egress = []                       # None inherits; [] denies; entries intersect
     web_search = false                # hosted web-search override
     plugins = ["files"]              # bundle names: shell, files, plan
-    tools = ["read_file", "bash", "job_output", "job_kill", "subagent"]
+    tools = ["read_file", "bash", "poll_job", "kill_job", "spawn_agent"]
     skills = ["alpha"]               # explicit skill allowlist
     mcps = ["github"]                # MCP server namespaces
     mcp_tools = ["github_search"]    # optional MCP tool allowlist
@@ -321,16 +321,20 @@ explicit empty list mounts nothing:
   or extension server registers under).
 - The tool vocabulary is `bash`, `glob`, `grep`, `read_file`, `read_files`,
   `write_file`, `edit_file`, `sed`, `patch`, `list_dir`, `update_plan`,
-  `job_output`, `job_list`, `job_kill`, `subagent`, `talk_to`,
-  `interrupt_agent`, the four `schedule_*` tools and the `federation_*`
-  family. `schedule_*` answers to the permission matrix (Read Only schedules
-  nothing) rather than to a Rego capability, and `federation_*` answers to the
-  federation enable switch and the Extensions list.
+  `poll_job`, `list_jobs`, `kill_job`, `spawn_agent`, `poll_inbox`,
+  `send_agent_message`, `kill_agent`, the schedule tools (`list_schedules`, `spawn_schedule`,
+  `edit_schedule`, `kill_schedule`) and the federation tools (`poll_federation_status`,
+  `list_federation_peers`, `list_federation_capabilities`, `spawn_federation_delegation`,
+  `poll_federation_delegation`, `kill_federation_delegation`, `poll_federation_peer_knowledge`,
+  `kill_federation_peer_artifacts`). The schedule tools answer to the permission matrix
+  (Read Only schedules nothing) rather than to a Rego capability, and the
+  federation tools answer to the federation enable switch and the Extensions
+  list.
   `run_in_background` is the shell's own flag, so the `bash` entry gates it;
   it is also its own capability name for a Rego policy. A preset cannot use
   `tools` to widen the permission matrix: the allowlist is intersected with
-  the effective permission, so `tools = ["subagent"]` under a read-only
-  ceiling still registers no subagent tool.
+  the effective permission, so `tools = ["spawn_agent"]` under a read-only
+  ceiling still registers no spawn_agent tool.
 
 ### The file tools' own ignore file
 
@@ -675,11 +679,11 @@ In plain English:
   `data.egress_hosts`, at a port in `data.egress_ports` when that list is
   non-empty. A present file that declares no rule denies all egress.
 - **Spawn** is allowed for `bash` with the workspace root as its working
-  directory, and for `job_kill` (stopping a job the session owns) and
-  `subagent` (delegating to a child agent). A workspace policy may narrow
+  directory, and for `kill_job` (stopping a job the session owns) and
+  `spawn_agent` (delegating to a child agent). A workspace policy may narrow
   those; running any other tool as a process is refused.
-- **Capability** questions allow `run_in_background`, `job_output`,
-  `job_list`, `job_kill` and `subagent` only while `data.permission` is not
+- **Capability** questions allow `run_in_background`, `poll_job`,
+  `list_jobs`, `kill_job` and `spawn_agent` only while `data.permission` is not
   `read-only`.
 - Anything else falls to a default refusal.
 

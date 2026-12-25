@@ -515,8 +515,8 @@ impl Tool for BashTool {
         );
         if self.background {
             description.push_str(
-                " With run_in_background it returns a job id at once; read it with job_output, \
-                 stop it with job_kill.",
+                " With run_in_background it returns a job id at once; read it with poll_job, \
+                 stop it with kill_job.",
             );
         }
         description

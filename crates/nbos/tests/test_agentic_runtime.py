@@ -173,8 +173,8 @@ def test_job_tools_register_against_a_roster_once():
     jobs = JobRegistry()
     assert agent.add_job_tools(jobs, "default") == 2
     assert agent.add_job_tools(jobs, "default") == 0
-    assert "job_output" in agent.list_tools()
-    assert "job_kill" in agent.list_tools()
+    assert "poll_job" in agent.list_tools()
+    assert "kill_job" in agent.list_tools()
 
 
 @pytest.mark.asyncio

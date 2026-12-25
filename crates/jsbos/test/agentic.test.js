@@ -163,8 +163,8 @@ test('job tools register against a roster once', async (t) => {
   const jobs = new JobRegistry()
   t.is(agent.addJobTools(jobs, 'default'), 2)
   t.is(agent.addJobTools(jobs, 'default'), 0)
-  t.true(agent.toolNames.includes('job_output'))
-  t.true(agent.toolNames.includes('job_kill'))
+  t.true(agent.toolNames.includes('poll_job'))
+  t.true(agent.toolNames.includes('kill_job'))
 })
 
 test('the bash tool can route background jobs', async (t) => {

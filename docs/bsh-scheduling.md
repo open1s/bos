@@ -17,7 +17,7 @@ through the shell as well (see below), so both end in the same list.
 [[schedules]]
 id = "task-1762480000"
 name = "Peer audit"
-prompt = "Check federation_status and list any peer that is unreachable."
+prompt = "Check poll_federation_status and list any peer that is unreachable."
 session_id = "ses-3f2a"
 every_seconds = 3600      # 0 means one shot
 enabled = true
@@ -33,10 +33,10 @@ drawn and not accepted by the model's tools either.
 
 | Tool | What it does |
 |---|---|
-| `schedule_create` | Queue a task: `prompt` (required), `name`, `every_seconds`, `session_id`. Returns the minted `id`. |
-| `schedule_list` | Every saved task with `enabled`, `last_run`, `next_run`, plus the requests still pending from this turn. |
-| `schedule_edit` | Change `name`, `prompt`, `every_seconds`, or `enabled` (false pauses, true resumes/re-arms). |
-| `schedule_delete` | Remove a task by id. |
+| `spawn_schedule` | Queue a task: `prompt` (required), `name`, `every_seconds`, `session_id`. Returns the minted `id`. |
+| `list_schedules` | Every saved task with `enabled`, `last_run`, `next_run`, plus the requests still pending from this turn. |
+| `edit_schedule` | Change `name`, `prompt`, `every_seconds`, or `enabled` (false pauses, true resumes/re-arms). |
+| `kill_schedule` | Remove a task by id. |
 
 Rules worth knowing:
 
@@ -64,7 +64,7 @@ save. The tools therefore validate their fields and push a
 - at the end of the turn that made the request, and
 - on the 30-second scheduler tick (before it decides what is due).
 
-One `save_global()` covers the batch. `schedule_list` reports both the saved
+One `save_global()` covers the batch. `list_schedules` reports both the saved
 list and the pending requests, so a create followed by a list in the same turn
 does not look like a lost write.
 
@@ -89,23 +89,24 @@ Consequences worth stating:
 ## Federation, scheduled
 
 The shipped `standard`, `federation` and `creator` presets mount the `federation`
-bundle, so their turns carry `federation_status`, `federation_peers`,
-`federation_delegate`, `federation_cancel`, `federation_query` and
-`federation_cleanup`. Only `federation_status` rides every request: it is
-the signpost that tells the model the family exists. The other five are
-deferred like the browser, so a turn that needs a peer calls `find_tool` and
-then the reported tool directly (the prompt's discovery paragraph says so), and every other
-turn pays only the small status schema. A read-only turn keeps the three
-queries and loses the three actions.
+bundle, so their turns carry `poll_federation_status`, `list_federation_peers`,
+`list_federation_capabilities`, `spawn_federation_delegation`, `poll_federation_delegation`,
+`kill_federation_delegation`, `poll_federation_peer_knowledge` and `kill_federation_peer_artifacts`. Only
+`poll_federation_status` rides every request: it is the signpost that tells the model
+the family exists. The other seven are deferred like the browser, so a turn
+that needs a peer calls `find_tool` and then the reported tool directly (the
+prompt's discovery paragraph says so), and every other turn pays only the
+small status schema. A read-only turn keeps the read-only queries and loses
+the actions.
 
 A task whose prompt asks for a peer check runs those tools in a normal turn,
 and its result folds into the session like any other answer.
 
-A literal "peer audit every hour" is therefore one `schedule_create`:
+A literal "peer audit every hour" is therefore one `spawn_schedule`:
 
 ```json
 {
-  "prompt": "Call federation_status and federation_peers. Report each peer that is unreachable and the last error; do not delegate anything.",
+  "prompt": "Call poll_federation_status and list_federation_peers. Report each peer that is unreachable and the last error; do not delegate anything.",
   "name": "Peer audit",
   "every_seconds": 3600
 }

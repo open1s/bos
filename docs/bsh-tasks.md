@@ -2,7 +2,7 @@
 
 Status: design approved (grilling session, 2026-11-07). Implemented: the
 record plus store, the typed host.runs seam and its shell service, the five
-tools (task_create, task_join, task_cancel, task_status, task_list, task_retry),
+tools (spawn_task, poll_task, kill_task, poll_task_status, list_tasks, spawn_task_retry, spawn_task_graph),
 the Tasks tab (a fit-to-pane graph with staggered rows and routed connectors,
 plus the board list), the turn-tier scheduler with dependencies and a deadline
 sweep, the subagent executor, the job executor (a command through the turn's own
@@ -117,7 +117,7 @@ Status rules:
 
 Verification execution: a task's `verification_contract` is run by the host
 runtime after a successful settle. The contract is created through
-`task_create`'s structured `verification_contract` field (command, artifact,
+`spawn_task`'s structured `verification_contract` field (command, artifact,
 review or human) and is validated before execution; peer-owned tasks cannot
 carry a local contract. A command runs through the controlled shell with the
 runtime's sandbox and timeout; an artifact is checked for existence/digest
@@ -131,7 +131,7 @@ records with states NotStarted/Started/Completed/Failed/Compensating/Compensated
 Verified/Unknown. A failed execution is not treated as "no side effect" for a
 non-idempotent/unknown task. Non-idempotent and unknown retries require a
 host/UI `RetryAuthorization` (approver, reason, assessed state NoEffect/
-Completed/Partial/Unknown); the model-facing `task_retry` tool has no
+Completed/Partial/Unknown); the model-facing `spawn_task_retry` tool has no
 confirmation boolean and is refused for these tasks. Partial/Unknown states
 require a compensation command and an independent verification command: the
 compensation runs first, then verification; only a passing verification marks
@@ -217,7 +217,7 @@ command channel.
 
 The model spawns tasks without blocking, continues its own work, then joins:
 
-    task_join(ids, mode = all, timeout)
+    poll_task(ids, mode = all, timeout)
 
 The join returns one snapshot: per-run state, result text, artifacts, usage, and
 still-running for unfinished runs. Joining is by run id; joining a parent task
@@ -276,15 +276,15 @@ at the deadline). Nothing auto-approves.
 
 ## Model surface (first party, task-first)
 
-    task_create(intent, tier, trigger, target, capability, command, parent,
+    spawn_task(intent, tier, trigger, target, capability, command, parent,
                 deps, budget, retry) -> task id plus run id
-    task_join(ids, mode, timeout)       -> per-run state, result, usage
-    task_status(id)                     -> record minus large fields
-    task_list(filter)                   -> board rows
-    task_cancel(id)                     -> outcome
+    poll_task(ids, mode, timeout)       -> per-run state, result, usage
+    poll_task_status(id)                     -> record minus large fields
+    list_tasks(filter)                   -> board rows
+    kill_task(id)                     -> outcome
 
-Legacy tools stay as aliases for one release: subagent,
-federation_delegate, job tools, and schedule_create/edit/list/delete map onto
+Legacy tools stay as aliases for one release: spawn_agent,
+spawn_federation_delegation, job tools, and spawn_schedule/edit/list/delete map onto
 the same records. The Automation pane becomes a filtered Tasks view.
 
 ## Board (right pane, Tasks tab, seventh)
@@ -326,7 +326,7 @@ package. The first-party tasks extension ships with it granted.
 
 1. Import [[schedules]] from settings.toml into task records with trigger every
    (or at for one-shots) and tier turn; disable the old clock path.
-2. Keep schedule_* and the tier tools as aliases for one release; route both to
+2. Keep the schedule tools and the tier tools as aliases for one release; route both to
    the task records so there is one source of truth.
 3. Rewrite the Automation pane as the Tasks board filtered to scheduled rows.
 4. Replace prompt guidance: Delegating with subagents and the jobs paragraph
@@ -337,8 +337,8 @@ package. The first-party tasks extension ships with it granted.
 
 P1 Walking skeleton (seam plus one vertical slice)
 - host.runs (turn and subagent), host.clock, run_settled; extension skeleton
-  with the automation capability; task record plus store; task_create(tier =
-  subagent, trigger now) and task_join; a minimal Tasks tab row.
+  with the automation capability; task record plus store; spawn_task(tier =
+  subagent, trigger now) and poll_task; a minimal Tasks tab row.
 - Done: an extension-started subagent appears as a task, the board draws it,
   join returns its result; an ungranted extension is denied.
 

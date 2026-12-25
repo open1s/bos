@@ -1224,7 +1224,7 @@ AuditEvent --*--> SubjectRef (Task/Attempt/ChangeSet/Change/Review/Finding)
 
 **写入：**
 
-- task_create / attempt 开始：创建或绑定 change_set_id。
+- spawn_task / attempt 开始：创建或绑定 change_set_id。
 - task 在 turn 内启动：parent = turn.change_set_id。
 - task 的 Attempt 写 change_set_id；review 打开后写 review_id。
 - task 结束：seal change set；不因 review 状态改 task status。

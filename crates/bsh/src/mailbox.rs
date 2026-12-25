@@ -123,7 +123,7 @@ impl DeliveryError {
     pub(crate) fn message(&self, to: &str) -> String {
         match self {
             Self::Unknown => format!(
-                "address {to} belongs to another conversation; the listen tool lists the addresses you can reach"
+                "address {to} belongs to another conversation; the poll_inbox tool lists the addresses you can reach"
             ),
             Self::Transport(reason) => format!("the message to {to} was not delivered: {reason}"),
         }

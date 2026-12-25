@@ -681,7 +681,7 @@ Phase 1 is complete only when:
 
 1. Should phase 1 ACP Server require an already-running `bsh host`, or should a separate Host supervisor be delivered first?
 2. Which sandbox implementation can enforce the entire ACP child process tree on each supported platform?
-3. Should ACP Client external delegation initially be exposed only through the existing `subagent` tool, or also through a user-visible explicit Agent selector?
+3. Should ACP Client external delegation initially be exposed only through the existing `spawn_agent` tool, or also through a user-visible explicit Agent selector?
 4. Which ACP v1 optional capabilities are required by the first target IDE, beyond the baseline profile in this RFC?
 
 This document described a design first; the Agent role now exists in

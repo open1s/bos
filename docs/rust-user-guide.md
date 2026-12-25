@@ -441,7 +441,7 @@ use react::tool::admission::InitialToolScope;
 let mut agent = Agent::from_config(config);
 agent.set_initial_tool_scope(InitialToolScope::new(
     ["read_file", "write_file", "bash", "update_plan"],
-    ["job_"],
+    ["poll_"],
 ));
 agent.set_action_intent(ActionIntent::Action); // or Explanation / Unknown
 ```

@@ -470,7 +470,7 @@ BSH provides a native GPUI environment for developing, using and operating agent
   calls, repeated exchanges, oscillation, stagnation and a reply that repeats
   itself instead of answering — are detected deterministically, and the run
   recovers by nudging, blocking or terminating with a stated reason.
-- **Agent mail** — every agent has an address: `talk_to` writes to a parent, a sibling or a child and `listen` reads the inbox. Mail crosses processes on the bus, an answer can be waited for in the same call or read later, and a child's result arrives as mail from the agent that produced it.
+- **Agent mail** — every agent has an address: `send_agent_message` writes to a parent, a sibling or a child and `poll_inbox` reads the inbox. Mail crosses processes on the bus, an answer can be waited for in the same call or read later, and a child's result arrives as mail from the agent that produced it.
 - **Integrated terminal** — Ghostty terminal surface with command-policy checks.
 - **Browser pane** — embedded WebView for browsing alongside an agent.
 - **Code editor** — file tree, tabs, diffs and tree-sitter language grammars.

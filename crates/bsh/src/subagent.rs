@@ -661,7 +661,7 @@ impl SubagentRegistry {
     }
 
     /// Send a settled run's answer to the inbox of the agent that started it,
-    /// so the parent reads it with `listen` even when the child wrote no
+    /// so the parent reads it with `poll_inbox` even when the child wrote no
     /// mail itself.
     pub(crate) async fn announce(&self, id: &str) {
         let Some(run) = self.run(id) else {
@@ -718,7 +718,7 @@ impl SubagentRegistry {
     }
 
     /// The answers of `parent`'s settled runs that never reached its inbox,
-    /// each returned once. A turn stopped by `interrupt_agent` or the session
+    /// each returned once. A turn stopped by `kill_agent` or the session
     /// stop settles without a delivery, and a refused delivery leaves no mail
     /// either; the row is still the answer, so the parent reads it instead of
     /// waiting on mail that will not come.

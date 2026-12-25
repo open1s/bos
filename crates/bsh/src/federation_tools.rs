@@ -35,14 +35,14 @@ impl FederationTool {
         .into_iter()
         .map(|name| Self {
             name: match name {
-                "status" => "federation_status",
-                "peers" => "federation_peers",
-                "capabilities" => "federation_capabilities",
-                "delegate" => "federation_delegate",
-                "await" => "federation_await",
-                "cancel" => "federation_cancel",
-                "query" => "federation_query",
-                "cleanup" => "federation_cleanup",
+                "status" => "poll_federation_status",
+                "peers" => "list_federation_peers",
+                "capabilities" => "list_federation_capabilities",
+                "delegate" => "spawn_federation_delegation",
+                "await" => "poll_federation_delegation",
+                "cancel" => "kill_federation_delegation",
+                "query" => "poll_federation_peer_knowledge",
+                "cleanup" => "kill_federation_peer_artifacts",
                 _ => unreachable!("a fixed tool list"),
             },
         })
@@ -513,7 +513,7 @@ async fn await_delegation(
             Ok(next) => record = next,
             Err(error) => {
                 return Err(ToolError::Failed(format!(
-                    "delegation {} on {target} is still open, but its status could not be read: {error}; call federation_await with this target and delegation id to keep waiting",
+                    "delegation {} on {target} is still open, but its status could not be read: {error}; call poll_federation_delegation with this target and delegation id to keep waiting",
                     id.as_str()
                 )));
             }
@@ -537,7 +537,7 @@ fn delegation_result(record: &federation::DelegationRecord) -> Value {
     } else if !executable {
         "recorded on the peer but NOT executed: a delegation runs one capability, so pass capability and input to run work; a prose objective is queued, not run".to_string()
     } else {
-        "still running: call federation_await with this target and delegation id to keep waiting; do not submit it again".to_string()
+        "still running: call poll_federation_delegation with this target and delegation id to keep waiting; do not submit it again".to_string()
     };
     json!({
         "target": record.request.target.to_string(),
@@ -566,13 +566,13 @@ impl Tool for FederationTool {
 
     fn description(&self) -> String {
         match self.name {
-            "federation_status" => "Federation status: node identity, enrolled peers and outstanding delegations. The rest of the family (peers, delegate, query, cancel, cleanup) is reachable through find_tool.".to_string(),
-            "federation_peers" => "List enrolled and discovered peers.".to_string(),
-            "federation_delegate" => "Run work on another node by naming a capability and its input. Use this whenever the user asks a peer/node/other machine to do something executable. target may be omitted when exactly one trusted peer exists. A prose objective is only queued, not run, on a peer with no language-model executor; when the answer is not ready within wait_ms, call federation_await with the returned id instead of submitting again.".to_string(),
-            "federation_await" => "Keep waiting for work you already handed a peer: a delegation by id, or a message by the task id its send returned. It reads the owner's record and never resubmits the work; use it when federation_delegate returned terminal:false, or when a peer mail answer was not waited for.".to_string(),
-            "federation_cancel" => "Cancel a delegation.".to_string(),
-            "federation_query" => "Ask a peer for knowledge.".to_string(),
-            "federation_cleanup" => "Delete artifacts on a peer.".to_string(),
+            "poll_federation_status" => "Federation status: node identity, enrolled peers and outstanding delegations. The rest of the family (peers, delegate, query, cancel, cleanup) is reachable through find_tool.".to_string(),
+            "list_federation_peers" => "List enrolled and discovered federation peers.".to_string(),
+            "spawn_federation_delegation" => "Run work on another node by naming a capability and its input. Use this whenever the user asks a peer/node/other machine to do something executable. target may be omitted when exactly one trusted peer exists. A prose objective is only queued, not run, on a peer with no language-model executor; when the answer is not ready within wait_ms, call poll_federation_delegation with the returned id instead of submitting again.".to_string(),
+            "poll_federation_delegation" => "Keep waiting for work you already handed a peer: a delegation by id, or a message by the task id its send returned. It reads the owner's record and never resubmits the work; use it when spawn_federation_delegation returned terminal:false, or when a peer mail answer was not waited for.".to_string(),
+            "kill_federation_delegation" => "Cancel a delegation.".to_string(),
+            "poll_federation_peer_knowledge" => "Ask a peer for knowledge.".to_string(),
+            "kill_federation_peer_artifacts" => "Delete artifacts on a peer.".to_string(),
             _ => String::new(),
         }
     }
@@ -583,16 +583,16 @@ impl Tool for FederationTool {
 
     /// The family is callable without being advertised, except its signpost.
     fn deferred(&self) -> bool {
-        self.name != "federation_status"
+        self.name != "poll_federation_status"
     }
 
     fn json_schema(&self) -> Value {
         match self.name {
-            "federation_status" | "federation_peers" => json!({
+            "poll_federation_status" | "list_federation_peers" => json!({
                 "type": "object",
                 "properties": {}
             }),
-            "federation_delegate" => json!({
+            "spawn_federation_delegation" => json!({
                 "type": "object",
                 "required": ["objective"],
                 "properties": {
@@ -603,17 +603,17 @@ impl Tool for FederationTool {
                     "wait_ms": {"type": "integer"}
                 }
             }),
-            "federation_await" => json!({
+            "poll_federation_delegation" => json!({
                 "type": "object",
                 "required": ["target"],
                 "properties": {
                     "target": {"type": "string", "description": "peer id or name the work was sent to"},
-                    "delegation": {"type": "string", "description": "the id federation_delegate returned"},
+                    "delegation": {"type": "string", "description": "the id spawn_federation_delegation returned"},
                     "task": {"type": "string", "description": "the peer task id a message was recorded as; use this instead of delegation to read a mail answer"},
                     "wait_ms": {"type": "integer", "description": "how long to wait for a terminal state; the work's own deadline still wins"}
                 }
             }),
-            "federation_cancel" => json!({
+            "kill_federation_delegation" => json!({
                 "type": "object",
                 "required": ["target", "delegation"],
                 "properties": {
@@ -621,7 +621,7 @@ impl Tool for FederationTool {
                     "delegation": {"type": "string"}
                 }
             }),
-            "federation_query" => json!({
+            "poll_federation_peer_knowledge" => json!({
                 "type": "object",
                 "required": ["target", "query"],
                 "properties": {
@@ -630,7 +630,7 @@ impl Tool for FederationTool {
                     "max_items": {"type": "integer"}
                 }
             }),
-            "federation_cleanup" => json!({
+            "kill_federation_peer_artifacts" => json!({
                 "type": "object",
                 "required": ["target", "uris"],
                 "properties": {
@@ -654,7 +654,7 @@ impl FederationTool {
         let runtime = runtime()?;
         let node = runtime.node();
         match self.name {
-            "federation_status" => Ok(json!({
+            "poll_federation_status" => Ok(json!({
                 "running": true,
                 "node": runtime.node_id().to_string(),
                 "name": runtime.node_name(),
@@ -663,7 +663,7 @@ impl FederationTool {
                 "leases": node.leases().read().map(|store| store.iter().count()).unwrap_or(0),
                 "federation": runtime.federation().map(ToString::to_string),
             })),
-            "federation_peers" => {
+            "list_federation_peers" => {
                 let live: std::collections::BTreeSet<NodeId> = runtime
                     .announced_peers()
                     .into_iter()
@@ -691,7 +691,7 @@ impl FederationTool {
                     .unwrap_or_default();
                 Ok(json!({ "peers": peers }))
             }
-            "federation_delegate" => {
+            "spawn_federation_delegation" => {
                 let target = target(input)?;
                 let objective = string(input, "objective")?;
                 let capability = input.get("capability").and_then(Value::as_str);
@@ -713,7 +713,7 @@ impl FederationTool {
                 };
                 Ok(delegation_result(&record))
             }
-            "federation_await" => {
+            "poll_federation_delegation" => {
                 let target = target(input)?;
                 let wait = wait_ms(input, 20_000, 300_000);
                 if let Some(id) = input.get("task").and_then(Value::as_str) {
@@ -731,7 +731,7 @@ impl FederationTool {
                     Some(id) => DelegationId::new(id.to_string()),
                     None => {
                         return Err(ToolError::InvalidInput(
-                            "pass delegation (the id federation_delegate returned) or task (the id a message to a peer returned)"
+                            "pass delegation (the id spawn_federation_delegation returned) or task (the id a message to a peer returned)"
                                 .to_string(),
                         ));
                     }
@@ -754,7 +754,7 @@ impl FederationTool {
                 };
                 Ok(delegation_result(&record))
             }
-            "federation_cancel" => {
+            "kill_federation_delegation" => {
                 let target = target(input)?;
                 let delegation = DelegationId::new(string(input, "delegation")?);
                 let record = node
@@ -763,7 +763,7 @@ impl FederationTool {
                     .map_err(|error| ToolError::Failed(error.to_string()))?;
                 serde_json::to_value(record).map_err(|error| ToolError::Failed(error.to_string()))
             }
-            "federation_query" => {
+            "poll_federation_peer_knowledge" => {
                 let target = target(input)?;
                 let mut query =
                     KnowledgeQuery::new(agent_request_id("agent"), KnowledgePurpose::Answer);
@@ -782,7 +782,7 @@ impl FederationTool {
                     .map_err(|error| ToolError::Failed(error.to_string()))?;
                 serde_json::to_value(response).map_err(|error| ToolError::Failed(error.to_string()))
             }
-            "federation_cleanup" => {
+            "kill_federation_peer_artifacts" => {
                 let target = target(input)?;
                 let uris = input
                     .get("uris")
@@ -824,14 +824,14 @@ mod tests {
         assert_eq!(
             names,
             [
-                "federation_status",
-                "federation_peers",
-                "federation_capabilities",
-                "federation_delegate",
-                "federation_await",
-                "federation_cancel",
-                "federation_query",
-                "federation_cleanup",
+                "poll_federation_status",
+                "list_federation_peers",
+                "list_federation_capabilities",
+                "spawn_federation_delegation",
+                "poll_federation_delegation",
+                "kill_federation_delegation",
+                "poll_federation_peer_knowledge",
+                "kill_federation_peer_artifacts",
             ]
         );
     }
@@ -908,7 +908,7 @@ mod tests {
             payload["note"]
                 .as_str()
                 .expect("note")
-                .contains("federation_await"),
+                .contains("poll_federation_delegation"),
             "{payload}"
         );
     }
@@ -916,7 +916,7 @@ mod tests {
     #[test]
     fn delegate_names_its_target_and_objective() {
         let tool = FederationTool {
-            name: "federation_delegate",
+            name: "spawn_federation_delegation",
         };
         let schema = tool.json_schema();
         assert_eq!(schema["required"][0], "objective");
@@ -926,7 +926,7 @@ mod tests {
     #[test]
     fn await_takes_a_delegation_or_a_mail_task() {
         let tool = FederationTool {
-            name: "federation_await",
+            name: "poll_federation_delegation",
         };
         let schema = tool.json_schema();
         assert_eq!(schema["required"], json!(["target"]));

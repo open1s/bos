@@ -148,7 +148,7 @@ new AgentBuilder(bus, options = {})
 | `removeSkillsByNames(names)` | Remove skills by name | `number` |
 | `listSkills()` | Snapshot every registered skill | `Array<object>` |
 | `addGoalTools(store)` | Register `get_goal`/`update_goal` against a `GoalStore` | `number` |
-| `addJobTools(jobs, session)` | Register `job_output`/`job_kill` against a `JobRegistry` | `number` |
+| `addJobTools(jobs, session)` | Register `poll_job`/`kill_job` against a `JobRegistry` | `number` |
 | `addBashTool(name, workspaceRoot, jobs, session)` | Register a sandboxed bash tool | `Promise<AgentBuilder>` |
 
 #### Execution Methods
@@ -228,7 +228,7 @@ High-level agent wrapper. Created via `AgentBuilder.start()`.
 | `contextBudget()` / `setContextBudget(tokens)` | Read or set the context budget | `number \| AgentWrapperClass` |
 | `skillCatalogue()` / `setSkillCatalogue(enabled)` | Read or choose catalogue vs search | `boolean \| AgentWrapperClass` |
 | `addGoalTools(store)` | Register `get_goal`/`update_goal` | `number` |
-| `addJobTools(jobs, session)` | Register `job_output`/`job_kill` | `number` |
+| `addJobTools(jobs, session)` | Register `poll_job`/`kill_job` | `number` |
 | `addBashTool(name, workspaceRoot, jobs, session)` | Register a sandboxed bash tool | `Promise<AgentWrapperClass>` |
 
 #### Properties

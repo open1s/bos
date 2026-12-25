@@ -1928,7 +1928,7 @@ impl PyAgent {
         Ok(registered)
     }
 
-    /// Register the `job_output` and `job_kill` tools against `jobs`.
+    /// Register the `poll_job` and `kill_job` tools against `jobs`.
     #[pyo3(signature = (jobs, session = "default".to_string()))]
     fn add_job_tools(
         &self,
@@ -1942,11 +1942,11 @@ impl PyAgent {
         let mut registered = 0u32;
         for tool in [
             std::sync::Arc::new(
-                agent::tools::JobTool::reader("job_output")
+                agent::tools::JobTool::reader("poll_job")
                     .with_jobs(jobs.inner.clone(), session.clone()),
             ) as std::sync::Arc<dyn agent::tools::Tool>,
             std::sync::Arc::new(
-                agent::tools::JobTool::stopper("job_kill")
+                agent::tools::JobTool::stopper("kill_job")
                     .with_jobs(jobs.inner.clone(), session.clone()),
             ),
         ] {

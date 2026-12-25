@@ -1331,8 +1331,8 @@ impl Preset {
         push_list(&mut out, "plugins", &self.plugins);
         out.push_str(
             "# Tool allowlist. Unset inherits the mounted bundles; [] mounts no tools.\n\
-             # Vocabulary: bash, job_output, job_kill, read_file, write_file, edit_file,\n\
-             # list_dir, update_plan, subagent. run_in_background follows bash.\n",
+             # Vocabulary: bash, poll_job, kill_job, read_file, write_file, edit_file,\n\
+             # list_dir, update_plan, spawn_agent. run_in_background follows bash.\n",
         );
         push_optional_list(
             &mut out,
@@ -2891,7 +2891,7 @@ search_depth = "advanced"
             mcp_tools: Some(vec!["github_search".to_string()]),
             builtin_policy: vec!["deny-secrets".to_string()],
             policy_mode: Some(PolicyMode::Advisory),
-            tools: Some(vec!["read_file".to_string(), "subagent".to_string()]),
+            tools: Some(vec!["read_file".to_string(), "spawn_agent".to_string()]),
             skills: Some(vec!["alpha".to_string()]),
             mcps: Some(vec!["github".to_string()]),
             extensions: Some(vec!["dsh-echo".to_string()]),

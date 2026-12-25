@@ -326,14 +326,14 @@ fn delegation_and_job_control_are_spawns_the_baseline_permits() {
 
     // A child agent is a spawn the baseline permits; a workspace policy may
     // narrow it.
-    let subagent = set.check(&ask("subagent", Action::Spawn, dir.path()));
+    let subagent = set.check(&ask("spawn_agent", Action::Spawn, dir.path()));
     assert!(subagent.is_allowed(), "{subagent:?}");
     assert_eq!(subagent.rule.as_deref(), Some("spawn-subagent"));
 
     // Stopping a job this session owns is control, not a new process, so the
     // target's path does not have to be the workspace root.
     let kill = set.check(&ask(
-        "job_kill",
+        "kill_job",
         Action::Spawn,
         &dir.path().parent().expect("parent").join("elsewhere"),
     ));
@@ -356,10 +356,10 @@ fn capability_follows_the_effective_permission_in_data() {
     };
     let gated = [
         "run_in_background",
-        "job_output",
-        "job_list",
-        "job_kill",
-        "subagent",
+        "poll_job",
+        "list_jobs",
+        "kill_job",
+        "spawn_agent",
     ];
 
     let writable = tool_set("workspace-write");
