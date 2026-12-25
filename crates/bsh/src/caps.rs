@@ -1918,36 +1918,7 @@ fn compose_registry(agent: &mut Agent, session: &str, preset: &str) -> Result<us
 }
 /// The serialized length of the tool definitions an agent sends.
 pub(crate) fn workspace_tool_scope() -> react::tool::admission::InitialToolScope {
-    react::tool::admission::InitialToolScope::new(
-        [
-            "ask_user",
-            "bash",
-            "codel",
-            "edit_file",
-            "forget",
-            "glob",
-            "grep",
-            "job_kill",
-            "job_list",
-            "job_output",
-            "listen",
-            "list_dir",
-            "mcp",
-            "patch",
-            "read_file",
-            "read_files",
-            "recall",
-            "remember",
-            "run_code",
-            "sed",
-            "subagent",
-            "talk_to",
-            "update_plan",
-            "web_search",
-            "write_file",
-        ],
-        ["job_"],
-    )
+    crate::prompts::core_scope()
 }
 
 pub(crate) fn tools_schema_chars(tools: &[react::llm::LlmTool]) -> usize {
@@ -2632,12 +2603,12 @@ pub(crate) fn attach_subagent_tool(agent: &mut Agent, context: Arc<SubagentConte
     let message_context = Arc::clone(&context);
     let tool = agent::tools::AsyncFunctionTool::from_fn(
         "subagent",
-        "Delegate ONE self-contained part of a large job to a focused child agent with its own context; write a complete prompt and run up to three children at once. Returns immediately with a subagent_id; the child keeps running in the background and its answer is delivered to your inbox (read it with listen) when it finishes. Do not use it for a trivial single step or tightly coupled sequential work.",
+        "Delegate ONE self-contained part of a large job to a focused child agent with its own context; write a complete prompt and run up to three children at once. Returns immediately with a subagent_id; the child runs in the background and its answer arrives in your inbox (read it with listen) when it finishes. Not for a trivial single step or tightly coupled sequential work.",
         serde_json::json!({
             "type": "object",
             "properties": {
                 "description": { "type": "string", "description": "Short 3-8 word title for the child run; shown in the subagent menu." },
-                "prompt": { "type": "string", "description": "Complete self-contained task: goal, relevant paths and context, constraints, expected output format, and what to report. The child cannot see this conversation." }
+                "prompt": { "type": "string", "description": "Complete self-contained task: goal, paths, context, constraints, expected output and what to report. The child cannot see this conversation." }
             },
             "required": ["description", "prompt"]
         }),
@@ -2782,15 +2753,15 @@ fn attach_talk_to_tool(
 ) {
     let tool = agent::tools::AsyncFunctionTool::from_fn(
         "talk_to",
-        "Write a message into another agent's inbox: your parent, a sibling, a child you started, or (as peer:<name>) an enrolled BSH peer. Use it when the answer needs that agent's own context or its own turn, not for what this turn can read itself. The result carries the message id, which you quote as in_reply_to when you answer mail from your own inbox - the way a reply names what it answers. The copy the recipient gets names that same answer path - your address, this id, and the talk_to call that carries the answer back - so a recipient that follows its mail answers you instead of ending its turn with nothing sent. A local recipient reads it with the listen tool; a finished child of yours starts a new turn with it instead, rebuilt from its own transcript. The recipient cannot see this conversation, so the message must carry its own context. Pass wait_seconds to get the answer back in this one call instead of reading your inbox afterwards.",
+        "Write a message into another agent's inbox: your parent, a sibling, a child, or (as peer:<name>) an enrolled BSH peer. Use it when the answer needs that agent's own context or turn, not what this turn can read itself. The result carries the message id to quote as in_reply_to when answering mail; the recipient's copy names your address, that id and the talk_to call that carries the answer back. A local recipient reads it with the listen tool; a finished child starts a new turn with it, rebuilt from its own transcript. The recipient cannot see this conversation, so the message must carry its own context. Pass wait_seconds to get the answer back in this call.",
         serde_json::json!({
             "type": "object",
             "properties": {
-                "to": { "type": "string", "description": "An address: your parent's, a sibling's or child's run id, or peer:<name> for a federated peer. listen lists every address you can reach." },
-                "message": { "type": "string", "description": "The message, with the context the recipient needs to act on it." },
-                "subject": { "type": "string", "description": "A one-line summary the recipient sees before the body; keep the body self-contained regardless." },
-                "in_reply_to": { "type": "string", "description": "The id of the message you are answering, as listen reported it. It lets the sender match your answer to its question without reading its inbox for it." },
-                "wait_seconds": { "type": "integer", "minimum": 0, "maximum": 300, "description": "Block up to this long for the answer and return it as `reply`: the message the recipient writes back, the result of the turn a finished child starts with this message, or a peer's settled task. 0 sends and returns at once." }
+                "to": { "type": "string", "description": "An address: a parent's, sibling's or child's run id, or peer:<name>; listen lists every address you can reach." },
+                "message": { "type": "string", "description": "The message, with the context the recipient needs." },
+                "subject": { "type": "string", "description": "One-line summary shown before the body." },
+                "in_reply_to": { "type": "string", "description": "The id of the message you are answering, as listen reported it." },
+                "wait_seconds": { "type": "integer", "minimum": 0, "maximum": 300, "description": "Block up to this long for the answer, returned as `reply`: the recipient's message, the result of the turn a finished child starts with this message, or a peer's settled task. 0 sends and returns at once." }
             },
             "required": ["to", "message"]
         }),
@@ -3100,11 +3071,11 @@ fn record_exchange(payload: &mut serde_json::Value, exchange: Option<Exchange>, 
 fn attach_listen_tool(agent: &mut Agent, binding: MailboxBinding) {
     let tool = agent::tools::AsyncFunctionTool::from_fn(
         "listen",
-        "Read your own inbox: every message other agents sent you, plus your own address and the roster of addresses you can write to. Each message carries reply_to (the sender's address), its id, and how_to_reply - the exact talk_to call that answers it. wait_seconds (0-300) waits for the first one and returns the moment it is delivered. Reading drains the inbox - nothing is injected into a running turn. A message that arrived because someone else waited on it must be answered with that talk_to call before your turn ends: the sender cannot see your turn, so an answer you only write into your own reply reaches nobody.",
+        "Read your own inbox: every message other agents sent you, plus your address and the roster you can write to. Each message carries reply_to, its id, and how_to_reply - the exact talk_to call that answers it. wait_seconds (0-300) waits for the first message and returns when it is delivered; reading drains the inbox (nothing is injected into a running turn). Answer a message someone waited on with its talk_to call before your turn ends: the sender cannot see your turn, so an answer only in your final reply reaches nobody.",
         serde_json::json!({
             "type": "object",
             "properties": {
-                "wait_seconds": { "type": "integer", "minimum": 0, "maximum": 3000, "description": "Wait up to this many seconds for the first message, woken by its delivery or by a child run settling rather than re-checked on a timer; 0 reads whatever is already waiting." }
+                "wait_seconds": { "type": "integer", "minimum": 0, "maximum": 3000, "description": "Wait up to this many seconds for the first message, woken by delivery or a child settling; 0 reads what is already waiting." }
             }
         }),
         move |args| {
@@ -5538,9 +5509,9 @@ impl agent::tools::Tool for RunCodeTool {
         serde_json::json!({
             "type": "object",
             "properties": {
-                "code": { "type": "string", "description": "Python source. It runs inside the workspace; print only the evidence you need." },
+                "code": { "type": "string", "description": "Python source, run inside the workspace; print only the evidence you need." },
                 "description": { "type": "string", "description": "Short summary of this program for the transcript." },
-                "capture_output": { "type": "boolean", "description": "When no final expression produces a result, use captured stdout as the result; valid JSON becomes a structured value." },
+                "capture_output": { "type": "boolean", "description": "With no final expression, use stdout as the result (valid JSON becomes structured)." },
                 "timeout_secs": { "type": "integer", "minimum": 1, "maximum": 600, "description": "Optional timeout; defaults to the shell timeout." }
             },
             "required": ["code"],
@@ -5923,13 +5894,13 @@ pub(crate) fn read_file_tool(
     let cursor: ReadCursor = Arc::new(Mutex::new(HashMap::new()));
     FunctionTool::new(
         "read_file",
-        "Read a UTF-8 text file. With only path it starts at line 1; after a partial read the same call continues from next_offset, so pass offset=1 to restart. limit bounds the window and is at least 2048 lines: a smaller value is raised, because a page is what one round trip buys. Paths are workspace-relative or absolute inside the workspace; ignored paths are refused. Returns start_line, end_line, total_lines and next_offset: the line to read next, or null when done.",
+        "Read a UTF-8 text file. With only path it starts at line 1; after a partial read the same call continues from next_offset (offset=1 restarts). limit is at least 2048 lines; a smaller value is raised. Paths are workspace-relative or absolute inside the workspace; ignored paths are refused. Returns start_line, end_line, total_lines and next_offset (null when done).",
         serde_json::json!({
             "type": "object",
             "properties": {
-                "path": { "type": "string", "description": "Path of the UTF-8 text file to read, relative to the workspace or absolute inside the allowed workspace." },
-                "offset": { "type": "integer", "minimum": 1, "description": "Optional 1-based starting line; defaults to 1 (the first line is 1, not 0). Pass the previous result's next_offset to continue." },
-                "limit": { "type": "integer", "minimum": 1, "description": "Maximum lines from offset. The minimum page is 2048 lines: a smaller value is raised to 2048, so ask for 2048 or more. A cut window returns next_offset." }
+                "path": { "type": "string", "description": "Path of the UTF-8 text file, relative to the workspace or absolute inside it." },
+                "offset": { "type": "integer", "minimum": 1, "description": "Optional 1-based starting line; defaults to 1. Pass the previous result's next_offset to continue." },
+                "limit": { "type": "integer", "minimum": 1, "description": "Maximum lines from offset; the minimum page is 2048 (a smaller value is raised). A cut window returns next_offset." }
             },
             "required": ["path"],
             "additionalProperties": false
@@ -6072,7 +6043,7 @@ pub(crate) fn read_files_tool(
 ) -> FunctionTool {
     FunctionTool::new(
         "read_files",
-        "Read up to 10 UTF-8 files in one call; each is permission-checked and returns its own start_line, end_line, total_lines and next_offset: the line to read next, or null when done. Each file's page is at least 2048 lines (a smaller limit is raised). Combined content is capped at 1 MiB; inspect each entry's error field.",
+        "Read up to 10 UTF-8 files in one call; each is permission-checked and returns its own start_line, end_line, total_lines and next_offset (null when done). Each page is at least 2048 lines; combined content is capped at 1 MiB; inspect each entry's error field.",
         serde_json::json!({
             "type": "object",
             "properties": {
@@ -6084,9 +6055,9 @@ pub(crate) fn read_files_tool(
                         "type": "string",
                         "minLength": 1,
                         "maxLength": 4096,
-                        "description": "A file path relative to the workspace or an absolute path inside the allowed workspace."
+                        "description": "A path relative to the workspace or absolute inside it."
                     },
-                    "description": "One to ten distinct UTF-8 text file paths. Results preserve this order."
+                    "description": "One to ten distinct UTF-8 text file paths; results keep this order."
                 },
                 "offset": {
                     "type": "integer",
@@ -6096,7 +6067,7 @@ pub(crate) fn read_files_tool(
                 "limit": {
                     "type": "integer",
                     "minimum": 1,
-                    "description": "Maximum lines per file. The minimum page is 2048 lines: a smaller value is raised to 2048, so ask for 2048 or more. A cut file returns next_offset."
+                    "description": "Maximum lines per file; the minimum page is 2048 (a smaller value is raised). A cut file returns next_offset."
                 }
             },
             "required": ["paths"],
@@ -7019,12 +6990,12 @@ fn write_file_tool(
 ) -> FunctionTool {
     FunctionTool::new(
         "write_file",
-        "Write a UTF-8 text file, creating parent directories as needed. A path excluded by the workspace's .bsh/.ignore is refused. The write is atomic, and a byte-identical write is a no-op, so it cannot wake a build watcher for nothing.",
+        "Write a UTF-8 text file, creating parent directories. A path excluded by .bsh/.ignore is refused. The write is atomic and a byte-identical write is a no-op, so it cannot wake a build watcher for nothing.",
         serde_json::json!({
             "type": "object",
             "properties": {
-                "path": { "type": "string", "description": "Destination path, relative to the workspace or absolute inside the allowed workspace." },
-                "content": { "type": "string", "description": "Complete UTF-8 file contents to write. This replaces the existing file; prefer edit_file for a targeted change." }
+                "path": { "type": "string", "description": "Destination path, relative to the workspace or absolute inside it." },
+                "content": { "type": "string", "description": "Complete UTF-8 contents; replaces the file. Prefer edit_file for a targeted change." }
             },
             "required": ["path", "content"],
             "additionalProperties": false
@@ -7091,14 +7062,14 @@ fn edit_file_tool(
 ) -> FunctionTool {
     FunctionTool::new(
         "edit_file",
-        "Replace an exact string in one existing UTF-8 text file. Read it first and copy old_string verbatim, including indentation; include surrounding lines when the snippet may repeat. It must occur exactly once unless replace_all=true.",
+        "Replace an exact string in one existing UTF-8 text file. Read it first and copy old_string verbatim, including indentation; add surrounding lines when the snippet may repeat. It must occur exactly once unless replace_all=true.",
         serde_json::json!({
             "type": "object",
             "properties": {
-                "path": { "type": "string", "description": "Path of the existing UTF-8 file to edit, relative to the workspace or absolute inside the allowed workspace." },
-                "old_string": { "type": "string", "minLength": 1, "description": "Exact non-empty text to find. By default it must occur exactly once; include enough surrounding context to make it unique." },
-                "new_string": { "type": "string", "description": "Replacement text. Use an empty string to delete the matched text." },
-                "replace_all": { "type": "boolean", "description": "Set true only when every occurrence of old_string should be replaced." }
+                "path": { "type": "string", "description": "Path of the existing UTF-8 file to edit, relative to the workspace or absolute inside it." },
+                "old_string": { "type": "string", "minLength": 1, "description": "Exact non-empty text to find; by default it must occur exactly once (add context to make it unique)." },
+                "new_string": { "type": "string", "description": "Replacement text; empty deletes the matched text." },
+                "replace_all": { "type": "boolean", "description": "Replace every occurrence of old_string." }
             },
             "required": ["path", "old_string", "new_string"],
             "additionalProperties": false
@@ -9670,8 +9641,8 @@ mod tests {
             "the failed-call rule reaches the request"
         );
         assert!(
-            prompt.contains(agent::prompts::TOOL_PLAN),
-            "the plan rule reaches the request"
+            prompt.contains(agent::prompts::TOOL_BASH),
+            "the shell rule reaches the request"
         );
         assert!(
             prompt.contains("For file work, use the builtin tools, not the shell."),
@@ -9910,9 +9881,8 @@ mod tests {
             "read_file",
             "glob",
             "grep",
-            "codel",
+            "sed",
             "run_code",
-            "update_plan",
             "find_tool",
         ] {
             assert!(
@@ -10289,9 +10259,9 @@ mod tests {
     }
 
     /// The prompt and the request carry the same tool set: every guidance
-    /// section is present exactly when its tool is registered. A preset that
-    /// removes the shell takes the bash rule with it, and the reverse cannot
-    /// happen either.
+    /// section is present exactly when its tool is registered and in the
+    /// initial core. A preset that removes the shell takes the bash rule with
+    /// it, and the reverse cannot happen either.
     #[test]
     fn the_prompt_names_a_tool_only_when_the_build_carries_it() {
         let cases: Vec<(&str, BuiltAgent)> = vec![
@@ -10307,6 +10277,7 @@ mod tests {
                 build(&settings)
             }),
         ];
+        let scope = crate::prompts::core_scope();
         for (label, built) in cases {
             let names = built
                 .agent
@@ -10328,8 +10299,8 @@ mod tests {
             {
                 assert_eq!(
                     prompt.contains(text),
-                    names.iter().any(|name| name == tool),
-                    "{label}: guidance for {tool} follows registration"
+                    names.iter().any(|name| name == tool) && scope.admits(tool),
+                    "{label}: guidance for {tool} follows the registered core"
                 );
             }
         }

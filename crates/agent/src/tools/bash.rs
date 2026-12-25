@@ -507,16 +507,16 @@ impl Tool for BashTool {
             .map(|runtime| runtime.dialect().to_string())
             .unwrap_or_else(|_| "no POSIX shell installed".to_string());
         let mut description = format!(
-            "Run one shell command in the {dialect} dialect and return stdout, stderr and exit \
-             code. Pass the WHOLE command line in `command`; pipes, redirection and \
-             `&&` are supported. Relative paths resolve from the workspace root. \
-             Commands are NOT reinterpreted as CMD or PowerShell. Use the file tools \
-             for file inspection and changes, not cat, sed, or shell redirection."
+            "Run one shell command in the {dialect} dialect; returns stdout, stderr and exit \
+             code. Pass the WHOLE command line in `command`; pipes, redirection and `&&` are \
+             supported. Relative paths resolve from the workspace root. Commands are NOT \
+             reinterpreted as CMD or PowerShell. Use file tools for inspection and changes, \
+             not cat, sed or shell redirection."
         );
         if self.background {
             description.push_str(
-                " With run_in_background the call returns a job id at once instead \
-                 of waiting; read it with job_output, stop it with job_kill.",
+                " With run_in_background it returns a job id at once; read it with job_output, \
+                 stop it with job_kill.",
             );
         }
         description
@@ -533,7 +533,7 @@ impl Tool for BashTool {
             "properties": {
                 "command": {
                     "type": "string",
-                    "description": "The complete shell command line to run."
+                    "description": "The full shell command line to run."
                 }
             },
             "required": ["command"],
@@ -542,7 +542,7 @@ impl Tool for BashTool {
         if self.background {
             schema["properties"]["run_in_background"] = serde_json::json!({
                 "type": "boolean",
-                "description": "Start the command as a background job and return its id at once.",
+                "description": "Run as a background job; returns its id at once.",
                 "default": false
             });
         }
@@ -556,7 +556,7 @@ impl Tool for BashTool {
             "command".to_string(),
             react::tool::ToolParameterProperty {
                 param_type: "string".to_string(),
-                description: Some("The complete shell command line to run.".to_string()),
+                description: Some("The full shell command line to run.".to_string()),
                 enum_values: None,
             },
         );
@@ -566,8 +566,7 @@ impl Tool for BashTool {
                 react::tool::ToolParameterProperty {
                     param_type: "boolean".to_string(),
                     description: Some(
-                        "Start the command as a background job and return its id at once."
-                            .to_string(),
+                        "Run as a background job; returns its id at once.".to_string(),
                     ),
                     enum_values: None,
                 },

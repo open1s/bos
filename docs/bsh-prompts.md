@@ -298,10 +298,10 @@ per-request cost. Bytes:
 
 | Layer | Bytes |
 |---|---|
-| `DEFAULT_SYSTEM_PROMPT` (identity + persona + contract) | 3,697 |
-| `HARNESS_CONTEXT` | 1,421 |
-| Tool sections (bare build) | 5,690 |
-| Built prompt | 10,808 |
+| `DEFAULT_SYSTEM_PROMPT` (identity + persona + contract) | 3,514 |
+| `HARNESS_CONTEXT` | 1,487 |
+| Tool sections (bare build) | 7,205 |
+| Built prompt | 12,206 |
 
 The sed tool's section adds 547 bytes (545 of guidance plus its separator) to
 both rows, on top of the 2026-11-09 measurement.
@@ -336,9 +336,13 @@ registry. The array is scoped by the turn's intent first (issue #435), then
 bounded by two numbers that are the same number for a turn.
 
 **Intent scope.** Agent::set_initial_tool_scope declares the host's core
-definitions (BSH: files, search, shell and jobs, the plan, clarification, web
-search, the MCP gateway and subagent). Agent::set_action_intent then selects
-one of three arrays:
+definitions: `crates/bsh/src/prompts.rs::CORE_TOOLS` (ask_user, bash, edit_file,
+glob, grep, listen, read_file, run_code, sed, subagent, talk_to, write_file)
+plus the `job_` prefix. Every other registered tool (codel, patch, read_files,
+list_dir, update_plan, web_search, mcp, memory, federation, schedules,
+surfaces, extensions) stays registered and discoverable, and its prompt
+paragraph is not appended until the array would carry it.
+Agent::set_action_intent then selects one of three arrays:
 
 - Action: the core plus find_tool; Federation, scheduling, goals, surface,
   memory, browser, extra MCP servers and extension tools stay registered and
@@ -353,9 +357,9 @@ An intent-withheld definition is reported with reason IntentScope in the same
 admission decision, so find_tool reaches it exactly like a deferred or
 budget-withheld one. Advertising, discovery and invocation stay separate: the
 tool remains registered and callable, and policy still authorizes or denies the
-call at invocation time. Measured on the default test build: 25 definitions ->
-1 (chat) / 17 (work); the complete composition 26,099 -> 10,181 / 23,071 bytes
-(~6,524 -> 2,545 / 5,767 tokens).
+call at invocation time. Measured on the default test build: 30 definitions ->
+1 (chat) / 13 (work); tool schema 21,107 -> 1,126 / 10,940 bytes, the whole
+request 33,325 -> 13,344 / 23,158 bytes (~8,331 -> 3,336 / 5,789 tokens).
 
 | Writer | Limit | Owner |
 |---|---|---|
