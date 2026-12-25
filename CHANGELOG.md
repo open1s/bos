@@ -1,5 +1,26 @@
 # Changelog
 
+## v4.1.53 (2026-12-25)
+
+The model-facing prompts are tighter, and the initial tool scope comes from one
+shared list instead of being repeated in two places.
+
+- **Prompt prose is tightened without changing the rules.** The shared workflow
+  contract, discovery guidance, per-tool guidance, shipped personas, harness
+  context and the built-in tool descriptions and parameter docs say the same
+  thing in fewer bytes.
+- **One core tool scope.** `bsh::prompts::CORE_TOOLS` / `core_scope()` is the
+  single list behind the initial tool array (`caps::workspace_tool_scope`):
+  ask_user, bash, edit_file, glob, grep, listen, read_file, run_code, sed,
+  subagent, talk_to, write_file, plus the `job_` prefix. Every other registered
+  tool stays callable through `find_tool`, which returns its schema on demand.
+- **Guidance follows the advertised tools.** `append_tool_guidance` appends a
+  per-tool paragraph only for a tool the initial array carries, so a tool
+  outside the core (codel, patch, web_search, MCP, ...) no longer spends prompt
+  bytes up front.
+- **Prompt budget refreshed.** `docs/bsh-prompts.md` records the new layer byte
+  counts and names the core scope.
+
 ## v4.1.52 (2026-12-25)
 
 The context meter reports the model's own context size, auto-compaction folds
