@@ -3680,6 +3680,7 @@ impl TurnExecutor for RichAnswerExecutor {
                 prompt_tokens: 11,
                 completion_tokens: 7,
                 cached_tokens: 3,
+                ..Default::default()
             }),
             first_output: Some(1_700_000_000),
             model: "test/fast".to_string(),

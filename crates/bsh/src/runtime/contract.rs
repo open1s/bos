@@ -2293,6 +2293,9 @@ pub struct TurnUsage {
     pub cached_tokens: u64,
     /// Completion tokens.
     pub completion_tokens: u64,
+    /// Prompt tokens the turn's last model call carried: the request's own
+    /// context size, not the sum across its tool-loop calls.
+    pub context_tokens: u64,
 }
 
 impl TurnUsage {

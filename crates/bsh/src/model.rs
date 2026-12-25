@@ -114,9 +114,9 @@ pub(crate) struct LogMarker {
 /// What one turn cost, as the provider counted it.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(crate) struct MessageUsage {
-    /// Prompt tokens billed for this turn.
+    /// Prompt tokens billed for this turn, summed over every model call.
     pub(crate) prompt_tokens: u64,
-    /// Completion tokens billed for this turn.
+    /// Completion tokens billed for this turn, summed over every model call.
     pub(crate) completion_tokens: u64,
     /// Prompt tokens the provider served from its cache.
     #[serde(default)]
@@ -124,6 +124,10 @@ pub(crate) struct MessageUsage {
     /// The model this turn ran against.
     #[serde(default)]
     pub(crate) model: String,
+    /// Prompt tokens the turn's last model call carried: the request's own
+    /// context size, unlike `prompt_tokens` which sums the whole tool loop.
+    #[serde(default)]
+    pub(crate) context_tokens: u64,
 }
 
 impl MessageUsage {
@@ -890,6 +894,7 @@ mod tests {
             completion_tokens: 2,
             cached_tokens: 0,
             model: "deepseek-chat".to_string(),
+            ..MessageUsage::default()
         };
         let text = serde_json::to_string(&usage).expect("serialize");
         let back: MessageUsage = serde_json::from_str(&text).expect("deserialize");

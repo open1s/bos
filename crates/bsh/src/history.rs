@@ -5286,6 +5286,7 @@ mod tests {
                     completion_tokens: 6,
                     cached_tokens: 2,
                     model: "model".to_string(),
+                    ..MessageUsage::default()
                 }),
                 timing: Some(MessageTiming {
                     start: Some(1),

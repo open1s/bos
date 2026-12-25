@@ -15700,6 +15700,7 @@ fn the_stat_pills_take_the_measured_chrome(cx: &mut TestAppContext) {
                     completion_tokens: 50,
                     cached_tokens: 199,
                     model: "probe".to_string(),
+                    ..MessageUsage::default()
                 }),
                 ..Default::default()
             });
@@ -15763,6 +15764,7 @@ fn a_notice_takes_its_own_line_under_the_stat_pills(cx: &mut TestAppContext) {
                     completion_tokens: 50,
                     cached_tokens: 199,
                     model: "probe".to_string(),
+                    ..MessageUsage::default()
                 }),
                 ..Default::default()
             });
@@ -15843,6 +15845,7 @@ fn the_usage_pill_opens_the_measured_token_dialog(cx: &mut TestAppContext) {
                     completion_tokens: 50,
                     cached_tokens: 199,
                     model: "probe".to_string(),
+                    ..MessageUsage::default()
                 }),
                 ..Default::default()
             });
@@ -15923,6 +15926,7 @@ fn the_context_meter_opens_the_measured_breakdown_panel(cx: &mut TestAppContext)
                     completion_tokens: 1_350,
                     cached_tokens: 11_000,
                     model: "probe".to_string(),
+                    context_tokens: 16_384,
                 }),
                 ..Default::default()
             });
@@ -32284,6 +32288,7 @@ fn the_context_panel_prices_only_the_tail_of_the_transcript(cx: &mut TestAppCont
             completion_tokens: 30,
             cached_tokens: 0,
             model: "local-model".to_string(),
+            ..MessageUsage::default()
         });
     }
     let (harness, cx) = cx.add_window_view(move |window, cx| {

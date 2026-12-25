@@ -16103,6 +16103,9 @@ fn session_usage(session: &SessionProjection) -> Option<TurnUsage> {
         total.prompt_tokens += usage.prompt_tokens;
         total.completion_tokens += usage.completion_tokens;
         total.cached_tokens += usage.cached_tokens.min(usage.prompt_tokens);
+        if usage.context_tokens > 0 {
+            total.context_tokens = usage.context_tokens;
+        }
     }
     (!total.is_empty()).then_some(total)
 }
@@ -22531,6 +22534,7 @@ mod tests {
                     prompt_tokens: 8_000,
                     cached_tokens: 3_000,
                     completion_tokens: 200,
+                    ..TurnUsage::default()
                 }),
             ),
             message(
@@ -22542,6 +22546,7 @@ mod tests {
                     // mistake; the desktop's sum clamps it and so does this.
                     cached_tokens: 6_500,
                     completion_tokens: 100,
+                    ..TurnUsage::default()
                 }),
             ),
         ];

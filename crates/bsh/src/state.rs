@@ -2289,8 +2289,29 @@ impl AppState {
         // The window the model actually resolved, which is what auto-compaction
         // measures against; the workspace budget is only its last fallback.
         let budget = self.effective().context_budget as u64;
-        let (prompt, _) = self.last_usage()?;
-        (budget > 0 && prompt > 0).then_some((prompt, budget))
+        if budget == 0 {
+            return None;
+        }
+        let usage = self
+            .active_session()?
+            .messages
+            .last()?
+            .meta
+            .as_ref()?
+            .usage
+            .as_ref()?;
+        if usage.prompt_tokens == 0 {
+            return None;
+        }
+        // The last model call's prompt size, not the turn's billed sum across
+        // its tool-loop calls. Rows written before `context_tokens` existed
+        // price the next request rather than trusting that summed figure.
+        let prompt = if usage.context_tokens > 0 {
+            usage.context_tokens
+        } else {
+            self.context_breakdown()?.total()
+        };
+        (prompt > 0).then_some((prompt, budget))
     }
 
     /// The last turn's prompt tokens as a share of the context budget.
@@ -3752,6 +3773,7 @@ impl AppState {
                         usage.prompt_tokens += prompt;
                         usage.completion_tokens += completion;
                         usage.cached_tokens += cached;
+                        usage.context_tokens = prompt;
                         usage.model = model.clone();
                     }
                 }
@@ -7608,8 +7630,10 @@ mod tests {
             let session = state.store.session_mut(&id).expect("the session");
             // Two rows of 600_000 characters price at ~150_000 tokens each, so
             // the request is over four fifths of a 350_000 window.
-            session.messages =
-                vec![ChatMessage::user("x".repeat(600_000)), ChatMessage::assistant()];
+            session.messages = vec![
+                ChatMessage::user("x".repeat(600_000)),
+                ChatMessage::assistant(),
+            ];
             session.messages[1].text = "y".repeat(600_000);
         }
         let session = state.active_session().expect("the session");
@@ -7632,6 +7656,59 @@ mod tests {
         assert!(
             (350_000.0 * crate::runtime::compaction::RETAIN_RATIO) as usize == 56_000,
             "the ratio is the shipped backend's default"
+        );
+    }
+
+    /// The context meter reads the last model call's prompt size, not the
+    /// turn's billed sum across every tool-loop call.
+    #[test]
+    fn the_context_meter_reads_the_last_call_not_the_turn_sum() {
+        use crate::model::{ChatMessage, MessageMeta, MessageUsage};
+        let (mut state, id) = goal_state("context-last-call");
+        {
+            let session = state.store.session_mut(&id).expect("the session");
+            let mut answer = ChatMessage::assistant();
+            answer.meta = Some(MessageMeta {
+                usage: Some(MessageUsage {
+                    prompt_tokens: 1_800_000,
+                    completion_tokens: 100,
+                    context_tokens: 198_000,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            });
+            session.messages.push(answer);
+        }
+        let (used, _) = state.context_figures().expect("the figures");
+        assert_eq!(
+            used, 198_000,
+            "the last call's prompt, not the turn's 1.8M billed sum"
+        );
+    }
+
+    /// Rows written before `context_tokens` existed price the next request
+    /// instead of trusting a multi-call prompt sum as a context size.
+    #[test]
+    fn a_legacy_usage_row_prices_the_next_request_instead_of_its_sum() {
+        use crate::model::{ChatMessage, MessageMeta, MessageUsage};
+        let (mut state, id) = goal_state("context-legacy");
+        {
+            let session = state.store.session_mut(&id).expect("the session");
+            let mut answer = ChatMessage::assistant();
+            answer.text = "x".repeat(4_000);
+            answer.meta = Some(MessageMeta {
+                usage: Some(MessageUsage {
+                    prompt_tokens: 1_800_000,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            });
+            session.messages.push(answer);
+        }
+        let (used, _) = state.context_figures().expect("the figures");
+        assert!(
+            used < 100_000,
+            "the heuristic price replaces the 1.8M legacy sum, got {used}"
         );
     }
 

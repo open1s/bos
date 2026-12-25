@@ -662,6 +662,7 @@ impl SessionRepo {
                 completion_tokens: usage.completion_tokens,
                 cached_tokens: usage.cached_tokens,
                 model: model.to_string(),
+                context_tokens: usage.context_tokens,
             });
         }
         // The row clock is milliseconds, the same unit as its `start`, so the
@@ -1498,6 +1499,7 @@ fn projection_from_session_slice(
                     prompt_tokens: usage.prompt_tokens,
                     completion_tokens: usage.completion_tokens,
                     cached_tokens: usage.cached_tokens,
+                    context_tokens: usage.context_tokens,
                 }),
             injections: injection_views(message, bound),
             images: message
@@ -1625,6 +1627,7 @@ pub(crate) fn session_from_projection(projection: &SessionProjection, workspace:
                     prompt_tokens: usage.prompt_tokens,
                     completion_tokens: usage.completion_tokens,
                     cached_tokens: usage.cached_tokens,
+                    context_tokens: usage.context_tokens,
                     ..MessageUsage::default()
                 }),
                 timing: Some(MessageTiming {

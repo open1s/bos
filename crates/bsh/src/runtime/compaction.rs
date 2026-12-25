@@ -48,7 +48,23 @@ pub(crate) fn auto_retain(
     let ceiling = trigger_ceiling(budget, max_tokens, threshold)?;
     let priced = ContextBreakdown::price(system_prompt_chars, tools_schema_chars, transcript);
     let appended = ContextBreakdown::price(system_prompt_chars, 0, appended).messages;
-    if priced.total() + appended < ceiling as u64 {
+    // A provider's own prompt figure can be denser than the character
+    // heuristic; the newest measured request in the transcript keeps the
+    // trigger honest. Rows predating `context_tokens` carry no measurement.
+    let measured = transcript
+        .iter()
+        .rev()
+        .find_map(|message| {
+            message
+                .meta
+                .as_ref()
+                .and_then(|meta| meta.usage.as_ref())
+                .map(|usage| usage.context_tokens)
+                .filter(|tokens| *tokens > 0)
+        })
+        .map(|tokens| tokens.saturating_add(appended))
+        .unwrap_or(0);
+    if priced.total().saturating_add(appended).max(measured) < ceiling as u64 {
         return None;
     }
     // A tail larger than the trigger would fold again on the very next turn,
@@ -95,7 +111,10 @@ mod tests {
             Some(10_000),
             "the trigger is the declared 20_000, not four fifths of the window"
         );
-        assert!(retain.expect("a fold") < 20_000, "the tail fits the trigger");
+        assert!(
+            retain.expect("a fold") < 20_000,
+            "the tail fits the trigger"
+        );
     }
 
     /// A threshold no window could prompt is clamped to the window's own
@@ -106,6 +125,35 @@ mod tests {
         assert_eq!(
             auto_retain(0, 0, &transcript, &[], 16_000, Some(4_000), Some(500_000)),
             auto_retain(0, 0, &transcript, &[], 16_000, Some(4_000), None),
+        );
+    }
+
+    /// The provider's prompt figure can be denser than the heuristic; the
+    /// measured context starts the fold at the same ceiling.
+    #[test]
+    fn a_provider_measured_context_over_the_ceiling_starts_the_fold() {
+        let measured = |tokens: u64| {
+            let mut last = ChatMessage::assistant();
+            last.meta = Some(crate::model::MessageMeta {
+                usage: Some(crate::model::MessageUsage {
+                    context_tokens: tokens,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            });
+            [ChatMessage::user("hello"), last]
+        };
+        let below = measured(400_000);
+        assert_eq!(
+            auto_retain(0, 0, &below, &[], 1_048_576, Some(16_800), None),
+            None,
+            "a measured context under the ceiling is left alone"
+        );
+        let over = measured(850_000);
+        assert_eq!(
+            auto_retain(0, 0, &over, &[], 1_048_576, Some(16_800), None),
+            Some((1_048_576.0 * RETAIN_RATIO) as usize),
+            "the measured context over four fifths of the window folds"
         );
     }
 }
