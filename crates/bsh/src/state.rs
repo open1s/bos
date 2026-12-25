@@ -717,6 +717,8 @@ pub(crate) struct AppState {
     pub(crate) collapsed: BTreeSet<String>,
     /// Session id to the instant its stream started.
     pub(crate) streams: HashMap<String, u64>,
+    /// Recent output deltas of each streaming session, for its live token rate.
+    stream_rates: HashMap<String, StreamRate>,
     /// Sessions whose current turn is a goal round (set by the round opener,
     /// cleared by a manual turn), for the no-progress gate.
     goal_rounds: std::collections::HashSet<String>,
@@ -888,6 +890,58 @@ struct BreakdownCache {
     prefix_total: u64,
 }
 
+/// How far back the live output rate averages received deltas.
+const STREAM_RATE_WINDOW: std::time::Duration = std::time::Duration::from_secs(3);
+/// How long after its last delta a turn's rate is still shown.
+const STREAM_RATE_STALE: std::time::Duration = std::time::Duration::from_millis(1_500);
+/// The shortest span the rate divides by, so one burst chunk cannot report an
+/// unbounded instantaneous rate.
+const STREAM_RATE_MIN_SPAN: f32 = 1.0;
+
+/// Recent output deltas of one streaming turn, for its live token rate.
+#[derive(Default)]
+struct StreamRate {
+    /// Each sample is one delta's arrival and its ASCII/non-ASCII character
+    /// counts, so chunk boundaries do not change the priced density.
+    samples: std::collections::VecDeque<(std::time::Instant, usize, usize)>,
+}
+
+impl StreamRate {
+    fn push(&mut self, at: std::time::Instant, ascii: usize, other: usize) {
+        self.samples
+            .retain(|(when, _, _)| at.duration_since(*when) < STREAM_RATE_WINDOW);
+        self.samples.push_back((at, ascii, other));
+    }
+
+    /// Tokens per second over the samples still inside the window, or none
+    /// once the output has gone quiet.
+    fn tokens_per_second(&self, now: std::time::Instant) -> Option<u64> {
+        let (last, _, _) = *self.samples.back()?;
+        if now.duration_since(last) >= STREAM_RATE_STALE {
+            return None;
+        }
+        let mut first = None;
+        let (mut ascii, mut other) = (0usize, 0usize);
+        for (at, a, o) in &self.samples {
+            if now.duration_since(*at) >= STREAM_RATE_WINDOW {
+                continue;
+            }
+            first.get_or_insert(*at);
+            ascii += a;
+            other += o;
+        }
+        let tokens = ascii.div_ceil(4) + other;
+        if tokens == 0 {
+            return None;
+        }
+        let seconds = now
+            .duration_since(first?)
+            .as_secs_f32()
+            .max(STREAM_RATE_MIN_SPAN);
+        Some((tokens as f32 / seconds) as u64)
+    }
+}
+
 /// Why one goal mutation was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum GoalRefusal {
@@ -1006,6 +1060,7 @@ impl AppState {
             active_id: None,
             collapsed: BTreeSet::new(),
             streams: HashMap::new(),
+            stream_rates: HashMap::new(),
             goal_rounds: std::collections::HashSet::new(),
             turn_guards: HashMap::new(),
             goal_progress: HashMap::new(),
@@ -2160,6 +2215,7 @@ impl AppState {
             return false;
         }
         self.streams.remove(id);
+        self.stream_rates.remove(id);
         self.turn_seen.remove(id);
         self.inflight_tails.remove(id);
         self.journaled_at.remove(id);
@@ -2194,6 +2250,7 @@ impl AppState {
             );
         }
         self.streams.remove(id);
+        self.stream_rates.remove(id);
         self.turn_seen.remove(id);
         self.steer_mailboxes.remove(id);
         self.turn_extension_activations.remove(id);
@@ -2251,21 +2308,29 @@ impl AppState {
         log::info!("harness shutting down: {saved} sessions saved");
     }
 
-    /// Snapshot the history, append the user turn and the assistant placeholder.
-    /// The last turn's prompt and completion tokens, when the run reported any.
-    pub(crate) fn last_usage(&self) -> Option<(u64, u64)> {
-        let session = self.active_session()?;
-        let meta = session.messages.last()?.meta.as_ref()?;
-        let usage = meta.usage.as_ref()?;
-        Some((usage.prompt_tokens, usage.completion_tokens))
+    /// Output rate of the turn streaming on the screen, from the deltas it has
+    /// delivered in the last few seconds. Nothing before the first delta, and
+    /// nothing once the deltas stop or the turn settles.
+    pub(crate) fn tokens_per_second(&self) -> Option<u64> {
+        let id = self.active_id.as_deref()?;
+        if !self.streams.contains_key(id) {
+            return None;
+        }
+        self.stream_rates
+            .get(id)?
+            .tokens_per_second(std::time::Instant::now())
     }
 
-    /// Output rate of the streaming turn, in tokens per second.
-    pub(crate) fn tokens_per_second(&self) -> Option<u64> {
-        self.turn_started?;
-        let (_, completion) = self.last_usage()?;
-        let seconds = self.turn_started?.elapsed().as_secs_f32();
-        (seconds >= 1.0 && completion > 0).then(|| (completion as f32 / seconds) as u64)
+    /// Fold one streaming output delta into its session's live rate.
+    fn note_stream_output(&mut self, id: &str, ascii: usize, other: usize) {
+        if ascii + other == 0 || !self.streams.contains_key(id) {
+            return;
+        }
+        self.stream_rates.entry(id.to_string()).or_default().push(
+            std::time::Instant::now(),
+            ascii,
+            other,
+        );
     }
 
     /// The model the status bar names: the last turn's, else the configured one.
@@ -2629,6 +2694,7 @@ impl AppState {
             session.loaded_from + session.messages.len() - 1
         };
         self.inflight_tails.insert(id.clone(), tail);
+        self.stream_rates.remove(&id);
         self.streams.insert(id.clone(), now());
         self.goal_rounds.remove(&id);
         self.turn_seen.insert(id.clone(), std::time::Instant::now());
@@ -2685,6 +2751,7 @@ impl AppState {
             let _ = self.store.save_document(session);
         }
         self.inflight_tails.insert(session_id.to_string(), tail);
+        self.stream_rates.remove(session_id);
         self.streams.insert(session_id.to_string(), now());
         self.goal_rounds.insert(session_id.to_string());
         self.turn_seen
@@ -3718,6 +3785,16 @@ impl AppState {
         let model = matches!(event, AgentEvent::Usage { .. })
             .then(|| self.effective_in(id).model)
             .unwrap_or_default();
+        // A streamed text or reasoning delta feeds the live rate from the
+        // moment it lands, not from the end-of-call usage block.
+        let output_delta = match &event {
+            AgentEvent::Text(text) | AgentEvent::Reasoning(text) => {
+                let total = text.chars().count();
+                let ascii = text.chars().filter(char::is_ascii).count();
+                (ascii, total - ascii)
+            }
+            _ => (0, 0),
+        };
         {
             let Some(session) = self.store.session_mut(id) else {
                 return;
@@ -3806,6 +3883,7 @@ impl AppState {
                 }
             }
         }
+        self.note_stream_output(id, output_delta.0, output_delta.1);
         if terminal {
             if self.was_goal_round(id) {
                 self.record_goal_progress(id);
@@ -3815,6 +3893,7 @@ impl AppState {
                 self.reconcile_plan(id);
             }
             self.streams.remove(id);
+            self.stream_rates.remove(id);
             self.turn_seen.remove(id);
             self.inflight_tails.remove(id);
             self.journaled_at.remove(id);
@@ -4158,6 +4237,7 @@ impl AppState {
     pub(crate) fn archive_session(&mut self, id: &str) {
         self.runner.stop(id);
         self.streams.remove(id);
+        self.stream_rates.remove(id);
         self.turn_seen.remove(id);
         self.steer_mailboxes.remove(id);
         self.turn_extension_activations.remove(id);
@@ -7709,6 +7789,73 @@ mod tests {
         assert!(
             used < 100_000,
             "the heuristic price replaces the 1.8M legacy sum, got {used}"
+        );
+    }
+
+    /// The live rate averages only the recent window, surfaces with the first
+    /// delta, and goes quiet after the stream stops delivering.
+    #[test]
+    fn the_stream_rate_prices_recent_deltas_and_goes_quiet() {
+        use std::time::{Duration, Instant};
+        let start = Instant::now();
+        let mut rate = super::StreamRate::default();
+        rate.push(start, 40, 0);
+        assert_eq!(
+            rate.tokens_per_second(start),
+            Some(10),
+            "40 ASCII characters price at 10 tokens over the one-second floor"
+        );
+        rate.push(start + Duration::from_millis(500), 40, 0);
+        assert_eq!(
+            rate.tokens_per_second(start + Duration::from_millis(500)),
+            Some(20),
+            "20 tokens over half a second still divide by the floor at the start"
+        );
+        assert_eq!(
+            rate.tokens_per_second(start + Duration::from_secs(2)),
+            None,
+            "no delta for the stale span hides the rate"
+        );
+        rate.push(start + Duration::from_secs(5), 0, 12);
+        assert_eq!(
+            rate.tokens_per_second(start + Duration::from_secs(5)),
+            Some(12),
+            "a delta after the pause starts a fresh window"
+        );
+    }
+
+    /// The stat row's rate comes from the deltas as they land: it appears with
+    /// the first one, belongs only to the session streaming on screen, and
+    /// leaves when the turn settles.
+    #[test]
+    fn the_stat_rate_appears_with_the_first_delta_and_leaves_with_the_turn() {
+        let (mut state, id) = goal_state("stream-rate");
+        state
+            .begin_turn_in_with_images(&id, "hello", &[])
+            .expect("a turn");
+        assert_eq!(
+            state.tokens_per_second(),
+            None,
+            "nothing has arrived yet, so there is no rate"
+        );
+        state.apply_event(&id, super::AgentEvent::Text("a".repeat(400)));
+        assert_eq!(
+            state.tokens_per_second(),
+            Some(100),
+            "the first delta reports at once, priced from its characters"
+        );
+        state.active_id = Some("another-session".to_string());
+        assert_eq!(
+            state.tokens_per_second(),
+            None,
+            "the rate belongs to the streaming session on screen"
+        );
+        state.active_id = Some(id.clone());
+        state.apply_event(&id, super::AgentEvent::Done);
+        assert_eq!(
+            state.tokens_per_second(),
+            None,
+            "a settled turn shows no rate"
         );
     }
 
