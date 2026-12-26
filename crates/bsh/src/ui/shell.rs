@@ -2496,7 +2496,7 @@ impl Shell {
             }
         })
         .detach();
-        // The scheduler: one check every 30 seconds, so a task comes due while the
+        // The scheduler: one check every 5 seconds, so a task comes due while the
         // window is open without needing a turn of its own to hang off.
         cx.spawn(async move |this, cx| {
             loop {
@@ -2507,9 +2507,11 @@ impl Shell {
                     .update(cx, |this, cx| {
                         if !this.state.settings.global.schedules.is_empty() {
                             this.check_schedules(cx);
-                            this.check_task_schedules(cx);
-                            this.expire_task_deadlines(cx);
                         }
+                        // Durable task records live in their own store and must
+                        // fire whether or not any automation task exists.
+                        this.check_task_schedules(cx);
+                        this.expire_task_deadlines(cx);
                         // Peer work must not depend on the reader having a local
                         // schedule: an accepted delegation is claimed by this tick.
                         this.settle_observed_tasks();
@@ -2528,6 +2530,15 @@ impl Shell {
                         // A 24/7 window must not stay "running" on a dead
                         // task's stale marker; the watchdog ends it.
                         this.expire_stalled_turns(cx);
+                        // The Tasks pane caches the store records; while it is
+                        // on screen, one refresh per tick keeps a scheduled
+                        // task's countdown and its firing live.
+                        if this.right.open
+                            && this.right.tab == Some(crate::ui::right_panel::RightTab::Tasks)
+                        {
+                            this.right.tasks.borrow_mut().take();
+                            cx.notify();
+                        }
                         // A chat/workspace switch only marks the settings
                         // dirty; one write per tick replaces one per click.
                         this.state.flush_settings();
@@ -4520,6 +4531,7 @@ impl Shell {
         self.apply_schedule_requests(cx);
         let now = crate::settings::unix_now();
         let due = self.state.settings.global.due_schedules(now);
+        let mut changed = false;
         for id in due {
             let Some(task) = self
                 .state
@@ -4535,10 +4547,30 @@ impl Shell {
             if self.state.streams.contains_key(&task.session_id) {
                 continue;
             }
+            // A session that no longer exists can never take the prompt, so the
+            // task is switched off. A session merely held by another interface's
+            // turn stays due and is retried on the next tick.
+            if crate::session_access::SessionRead::new(&self.state.store)
+                .session(&task.session_id)
+                .is_none()
+            {
+                self.state.settings.global.toggle_schedule(&id);
+                changed = true;
+                continue;
+            }
+            let choice = self.state.session_choice(&task.session_id);
+            if self.state.settings.refusal_for(&choice).is_some()
+                || crate::caps::credential_error(&self.state.settings, &self.state.vault, &choice)
+                    .is_some()
+            {
+                // A turn cannot open without a model or credential, so the task
+                // stays due and fires once the reader fixes the configuration
+                // instead of being consumed with an error in its transcript.
+                continue;
+            }
             let Some((transcript, budget)) =
                 self.state.begin_turn_in(&task.session_id, &task.prompt)
             else {
-                self.state.settings.global.toggle_schedule(&id);
                 continue;
             };
             let plan = self.state.plan_mode(&task.session_id);
@@ -4546,6 +4578,12 @@ impl Shell {
             let input = crate::state::turn_input(&request, &[]);
             self.spawn_turn(task.session_id.clone(), input, transcript, budget, cx);
             self.state.settings.global.mark_schedule_ran(&id, now);
+            changed = true;
+        }
+        // A one-shot task turns itself off and a cadence task carries its last
+        // run only if this lands: an unsaved mark would fire again at launch.
+        if changed && let Err(error) = self.state.settings.save_global() {
+            log::warn!("automation task state could not be saved: {error}");
         }
         cx.notify();
     }
@@ -4558,8 +4596,15 @@ impl Shell {
         let now_ms = crate::settings::unix_now().saturating_mul(1_000);
         // Every registered workspace, not only the active one: a task stored in
         // another workspace must still fire on its own clock.
+        let mut changed = false;
         for root in self.task_roots() {
-            self.schedule_tasks_at(root, service.clone(), now_ms, cx);
+            changed |= self.schedule_tasks_at(root, service.clone(), now_ms, cx);
+        }
+        if changed {
+            // A firing moves the row between board sections; the Tasks pane
+            // must show it without waiting for a turn to end.
+            self.right.tasks.borrow_mut().take();
+            cx.notify();
         }
     }
 
@@ -4570,12 +4615,13 @@ impl Shell {
         service: Arc<crate::ui::task_runs::TaskRuns>,
         now_ms: u64,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         use crate::extension::tasks::{
             Attempt, AttemptStatus, FileTasksStore, Host, TaskStatus, TasksStore, Tier, Trigger,
         };
+        let mut changed = false;
         let Ok(tasks) = FileTasksStore.list(&root) else {
-            return;
+            return false;
         };
         let statuses: std::collections::BTreeMap<String, TaskStatus> = tasks
             .iter()
@@ -4612,16 +4658,19 @@ impl Shell {
                         waiting.status = TaskStatus::Waiting;
                         waiting.updated_ms = now_ms;
                         let _ = FileTasksStore.save(&root, &waiting);
+                        changed = true;
                     }
                     continue;
                 }
             }
             if task.tier == Tier::Delegation {
                 self.fire_scheduled_delegation(root.clone(), task, now_ms);
+                changed = true;
                 continue;
             }
             if task.tier == Tier::Job {
                 self.fire_scheduled_job(root.clone(), task, now_ms);
+                changed = true;
                 continue;
             }
             if self.state.streams.contains_key(&task.origin.session) {
@@ -4658,6 +4707,7 @@ impl Shell {
             }
             record.updated_ms = now_ms;
             let _ = FileTasksStore.save(&root, &record);
+            changed = true;
             self.watch_task_run(
                 service.clone(),
                 root.clone(),
@@ -4666,6 +4716,7 @@ impl Shell {
                 cx,
             );
         }
+        changed
     }
 
     /// Poll a scheduled run until it settles, then settle its record.

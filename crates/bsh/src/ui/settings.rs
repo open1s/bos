@@ -9486,7 +9486,7 @@ impl Shell {
         ("task.title", "", rows)
     }
 
-    fn cadence_text(&self, every_seconds: u64) -> String {
+    pub(crate) fn cadence_text(&self, every_seconds: u64) -> String {
         let lang = self.state.lang;
         if every_seconds == 0 {
             return tr(lang, "task.frequencyOnce");
@@ -9497,7 +9497,7 @@ impl Shell {
             .replacen("{unit}", &unit, 1)
     }
 
-    fn countdown_text(&self, at: u64, now: u64) -> String {
+    pub(crate) fn countdown_text(&self, at: u64, now: u64) -> String {
         let lang = self.state.lang;
         if at <= now {
             return tr(lang, "task.dueNow");

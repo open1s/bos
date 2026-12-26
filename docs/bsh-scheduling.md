@@ -62,7 +62,7 @@ save. The tools therefore validate their fields and push a
 `ScheduleRequest` onto `crate::schedule`'s queue; the shell drains it
 
 - at the end of the turn that made the request, and
-- on the 30-second scheduler tick (before it decides what is due).
+- on the scheduler tick (every 5 seconds, before it decides what is due).
 
 One `save_global()` covers the batch. `list_schedules` reports both the saved
 list and the pending requests, so a create followed by a list in the same turn
@@ -70,7 +70,7 @@ does not look like a lost write.
 
 ## Firing
 
-The shell checks every 30 seconds while the window is open. A task that is due
+The shell checks every 5 seconds while the window is open. A task that is due
 starts a turn in its own session; if that session is already streaming, the
 task is skipped for this tick rather than opening a second stream over the same
 transcript. A one-shot task marks itself off after it runs, so a restart does
@@ -78,8 +78,15 @@ not run it twice.
 
 Consequences worth stating:
 
-- **The app must be running.** The clock is the open window's, not a daemon; a
-  closed app fires nothing and catches up on the next tick after launch.
+- **The desktop window must be running.** The clock is the open desktop
+  window's, not a daemon; a closed app fires nothing and catches up on the
+  next tick after launch. The terminal frontend (`bsh tui`) has no scheduler
+  tick yet, so tasks do not fire while it is the only thing open.
+- **The Tasks pane shows them live.** Every automation task is listed in the
+  right panel's Tasks tab (and on the task board) with its cadence, its next
+  run, and its live state - due, running in its session right now, or switched
+  off. The pane refreshes on each tick while it is open, and a durable task
+  that fires moves to Running in the board at once.
 - **A task is not a job.** Deleting a task while its turn streams removes the
   next firing, not the running turn; stop that turn from the composer.
 - **A task can schedule nothing.** The scheduled turn gets the same tools as

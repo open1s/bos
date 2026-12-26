@@ -2975,11 +2975,40 @@ impl Shell {
     }
 
     /// The Tasks tab: the run graph by default, the store list on request.
+    /// The live automation rows ride under the graph so a scheduled task is
+    /// visible without switching views.
     fn tasks_pane(&self, cx: &mut Context<Self>) -> AnyElement {
         if self.graph_board {
             self.tasks_list(cx)
         } else if self.graph_tree {
-            self.task_graph_pane(cx)
+            let strip = self
+                .automation_section(self.state.lang, crate::settings::unix_now())
+                .map(|section| {
+                    div()
+                        .id("task-auto-scroll")
+                        .flex_none()
+                        .max_h(px(180.0))
+                        .min_h(px(0.0))
+                        .overflow_y_scroll()
+                        .border_t_1()
+                        .border_color(rgb(theme::border_soft()))
+                        .pb(px(6.0))
+                        .child(section)
+                });
+            div()
+                .flex()
+                .flex_col()
+                .h_full()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_h(px(0.0))
+                        .child(self.task_graph_pane(cx)),
+                )
+                .when_some(strip, |pane, strip| pane.child(strip))
+                .into_any_element()
         } else {
             self.task_graph_list(cx)
         }
@@ -3132,6 +3161,10 @@ impl Shell {
                         cx.notify();
                     })),
             );
+        }
+        let now = crate::settings::unix_now();
+        if let Some(section) = self.automation_section(lang, now) {
+            rows = rows.child(section);
         }
         div()
             .debug_selector(|| "task-graph-list-view".to_string())
@@ -4103,6 +4136,11 @@ impl Shell {
                 list = list.child(self.task_row(row, lang, cx));
             }
         }
+        let now = crate::settings::unix_now();
+        if let Some(section) = self.automation_section(lang, now) {
+            any = true;
+            list = list.child(section);
+        }
         if !any {
             return self.task_graph_list(cx);
         }
@@ -4112,6 +4150,101 @@ impl Shell {
             .h_full()
             .child(board_header)
             .child(list)
+            .into_any_element()
+    }
+
+    /// The live automation tasks under their heading, or `None` when no
+    /// automation task exists.
+    fn automation_section(&self, lang: crate::i18n::Lang, now: u64) -> Option<AnyElement> {
+        let schedules = &self.state.settings.global.schedules;
+        if schedules.is_empty() {
+            return None;
+        }
+        let mut section = div()
+            .debug_selector(|| "auto-section".to_string())
+            .flex()
+            .flex_col()
+            .child(
+                txt(lang.tr("task.title"), 11.0, theme::faint())
+                    .px(px(8.0))
+                    .pt(px(10.0))
+                    .pb(px(4.0)),
+            );
+        for task in schedules {
+            section = section.child(self.automation_row(task, now, lang));
+        }
+        Some(section.into_any_element())
+    }
+
+    /// One live automation task: its cadence, its next run, and whether the
+    /// tick has fired it into its session right now.
+    fn automation_row(
+        &self,
+        task: &crate::settings::Schedule,
+        now: u64,
+        lang: crate::i18n::Lang,
+    ) -> AnyElement {
+        let running = self.state.streams.contains_key(&task.session_id);
+        let due = self.state.settings.global.is_due(task, now);
+        let next = self.state.settings.global.next_run(task, now);
+        let (ink, state, state_key) = if running {
+            (theme::accent(), lang.tr("right.tasks.running"), "running")
+        } else if !task.enabled {
+            (theme::faint(), lang.tr("task.statusInactive"), "inactive")
+        } else if due {
+            (theme::warn(), lang.tr("task.dueNow"), "due")
+        } else {
+            (
+                theme::success(),
+                lang.tr("right.tasks.scheduled"),
+                "scheduled",
+            )
+        };
+        let cadence = self.cadence_text(task.every_seconds);
+        let meta = match next {
+            Some(at) if !running => format!(
+                "{} \u{00B7} {}: {}",
+                cadence,
+                lang.tr("task.nextRun"),
+                self.countdown_text(at, now)
+            ),
+            _ => cadence,
+        };
+        let row_id = format!("auto-row-{}", task.id);
+        let state_id = format!("auto-state-{}-{state_key}", task.id);
+        div()
+            .id(SharedString::from(row_id.clone()))
+            .debug_selector(move || row_id.clone())
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .min_h(px(40.0))
+            .px(px(8.0))
+            .rounded(px(8.0))
+            .child(
+                div()
+                    .w(px(6.0))
+                    .h(px(6.0))
+                    .flex_none()
+                    .rounded_full()
+                    .bg(rgb(ink)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .min_w_0()
+                    .flex_1()
+                    .gap(px(2.0))
+                    .child(txt(task.name.clone(), 13.0, theme::text()).truncate())
+                    .child(txt(meta, 11.0, theme::faint()).truncate()),
+            )
+            .child(
+                div()
+                    .debug_selector(move || state_id.clone())
+                    .child(txt(state, 10.0, ink)),
+            )
             .into_any_element()
     }
 
@@ -4125,7 +4258,7 @@ impl Shell {
         lang: crate::i18n::Lang,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        use crate::extension::tasks::{Host, Tier};
+        use crate::extension::tasks::{Host, TaskStatus, Tier};
         let tier = match row.tier {
             Tier::Turn => "right.tasks.tierTurn",
             Tier::Subagent => "right.tasks.tierSubagent",
@@ -4137,7 +4270,17 @@ impl Shell {
             Host::Local => lang.tr("right.tasks.local").to_string(),
             Host::Peer { node } => format!("{}: {node}", lang.tr("right.tasks.peer")),
         };
-        let meta = format!("{} \u{00B7} {}", lang.tr(tier), host);
+        let mut meta = format!("{} \u{00B7} {}", lang.tr(tier), host);
+        if row.status == TaskStatus::Scheduled
+            && let Some(at) = row.next_fire_ms
+        {
+            let now = crate::settings::unix_now();
+            meta = format!(
+                "{meta} \u{00B7} {}: {}",
+                lang.tr("task.nextRun"),
+                self.countdown_text(at / 1_000, now)
+            );
+        }
         let id = format!("task-row-{}", row.id);
         let expanded = self.right.expanded.contains(&row.id);
         let toggle = row.id.clone();

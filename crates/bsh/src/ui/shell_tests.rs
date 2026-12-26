@@ -6807,6 +6807,57 @@ fn the_tasks_tab_shows_the_workspace_board(cx: &mut TestAppContext) {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The Tasks tab lists automation tasks live: an armed task reads due now and
+/// turns Running the moment the tick fires it into its session.
+#[gpui::test]
+fn the_tasks_tab_shows_a_live_automation_task(cx: &mut TestAppContext) {
+    init_test_app(cx);
+    let (harness, cx) = cx.add_window_view(move |window, cx| {
+        let mut state = state_with_image_model("schedule-live");
+        state.settings.global.schedules.clear();
+        let session_id = state.active_id.clone().expect("an active session");
+        state
+            .settings
+            .global
+            .schedules
+            .push(crate::settings::Schedule {
+                id: String::from("task-live"),
+                name: String::from("Watch"),
+                prompt: String::from("Check the queue."),
+                session_id,
+                every_seconds: 300,
+                enabled: true,
+                last_run: 0,
+            });
+        let shell = cx.new(|cx| Shell::build_for_test(window, None, state, cx));
+        Harness { shell }
+    });
+    let shell = cx.update(|_, cx| harness.read(cx).shell.clone());
+    cx.update(|window, cx| {
+        shell.update(cx, |this, cx| {
+            this.open_right_tab(crate::ui::right_panel::RightTab::Tasks, window, cx);
+        })
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(
+        cx.debug_bounds("auto-row-task-live").is_some(),
+        "the scheduled task is listed in the Tasks tab"
+    );
+    assert!(
+        cx.debug_bounds("auto-state-task-live-due").is_some(),
+        "a task that never ran reads due now"
+    );
+
+    cx.update(|_, cx| {
+        shell.update(cx, |this, cx| this.check_schedules(cx));
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(
+        cx.debug_bounds("auto-state-task-live-running").is_some(),
+        "the triggered task reads running while its turn streams"
+    );
+}
+
 /// A due every-task fires from the tick: the record turns Running with a run
 /// id, and the run reaches the service (which refuses here because the scratch
 /// session has no model, which is the correct refusal to observe).
@@ -15312,6 +15363,194 @@ fn the_tick_switches_off_a_task_whose_session_is_gone(cx: &mut TestAppContext) {
     });
     assert!(!enabled, "a task with no session is switched off");
     assert_eq!(ran, 0, "and it is not recorded as having run");
+}
+
+/// A task that fired keeps its mark on disk: a one-shot task stays off across
+/// a relaunch instead of firing a second time.
+#[gpui::test]
+fn a_fired_task_is_saved_as_run(cx: &mut TestAppContext) {
+    init_test_app(cx);
+    let home = scratch_home("schedule-persist");
+    let (harness, cx) = cx.add_window_view({
+        let home = home.clone();
+        move |window, cx| {
+            let mut state = state_with_image_model("schedule-persist");
+            state.settings.save_root = Some(home.clone());
+            state.settings.global.schedules.clear();
+            let session_id = state.active_id.clone().expect("an active session");
+            state
+                .settings
+                .global
+                .schedules
+                .push(crate::settings::Schedule {
+                    id: String::from("task-once"),
+                    name: String::from("Once"),
+                    prompt: String::from("Report the queue."),
+                    session_id,
+                    every_seconds: 0,
+                    enabled: true,
+                    last_run: 0,
+                });
+            let shell = cx.new(|cx| Shell::build_for_test(window, None, state, cx));
+            Harness { shell }
+        }
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let shell = cx.update(|_, cx| harness.read(cx).shell.clone());
+
+    cx.update(|_, cx| {
+        shell.update(cx, |this, cx| this.check_schedules(cx));
+    });
+    let reloaded = reloaded_settings(&home);
+    let task = reloaded
+        .global
+        .schedules
+        .iter()
+        .find(|entry| entry.id == "task-once")
+        .expect("the saved task");
+    assert!(
+        !task.enabled,
+        "a one-shot task turns itself off once it fired"
+    );
+    assert!(task.last_run > 0, "and the run is persisted");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// A session with no model chosen cannot open the turn, so the task stays due
+/// and nothing is written into its transcript while the tick keeps checking.
+#[gpui::test]
+fn a_task_with_no_model_stays_due(cx: &mut TestAppContext) {
+    init_test_app(cx);
+    let (harness, cx) = cx.add_window_view(move |window, cx| {
+        let mut state = state_with_turns("schedule-no-model", 1);
+        state.settings.global.schedules.clear();
+        let session_id = state.active_id.clone().expect("an active session");
+        state
+            .settings
+            .global
+            .schedules
+            .push(crate::settings::Schedule {
+                id: String::from("task-waiting"),
+                name: String::from("Waiting"),
+                prompt: String::from("Report the queue."),
+                session_id,
+                every_seconds: 0,
+                enabled: true,
+                last_run: 0,
+            });
+        let shell = cx.new(|cx| Shell::build_for_test(window, None, state, cx));
+        Harness { shell }
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let shell = cx.update(|_, cx| harness.read(cx).shell.clone());
+
+    cx.update(|_, cx| {
+        shell.update(cx, |this, cx| {
+            this.check_schedules(cx);
+            this.check_schedules(cx);
+        });
+    });
+    let (enabled, ran, streaming, messages) = cx.update(|_, cx| {
+        let shell = shell.read(cx);
+        let id = shell.state.active_id.clone().expect("an active session");
+        let task = &shell.state.settings.global.schedules[0];
+        let messages = shell
+            .state
+            .store
+            .session(&id)
+            .map(|session| session.messages.len())
+            .unwrap_or(0);
+        (
+            task.enabled,
+            task.last_run,
+            shell.state.streams.contains_key(&id),
+            messages,
+        )
+    });
+    assert!(enabled, "the task stays armed until a model can run it");
+    assert_eq!(ran, 0, "and is not recorded as having run");
+    assert!(!streaming, "no turn was opened");
+    assert_eq!(messages, 2, "and the transcript was not touched");
+}
+
+/// The clock fires a durable scheduled task even when the reader has no
+/// automation task in the settings list.
+#[gpui::test]
+fn the_tick_fires_a_durable_task_without_automation_tasks(cx: &mut TestAppContext) {
+    init_test_app(cx);
+    let dir = std::env::temp_dir().join(format!("bsh-task-clock-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("scratch workspace");
+    let (harness, cx) = cx.add_window_view({
+        let dir = dir.clone();
+        move |window, cx| {
+            let mut state = state_with_turns("task-clock", 1);
+            state.settings.global.schedules.clear();
+            let session = state.active_id.clone().expect("session");
+            state
+                .settings
+                .global
+                .workspaces
+                .push(crate::settings::global::WorkspaceRef {
+                    id: "ws-tick".to_string(),
+                    name: "Tick".to_string(),
+                    root: dir.to_string_lossy().to_string(),
+                    created_at: 0,
+                    updated_at: 0,
+                });
+            state.settings.global.general.active_workspace = "ws-tick".to_string();
+            if let Some(session) = state.store.session_mut(&session) {
+                session.workspace = "ws-tick".to_string();
+            }
+            let shell = cx.new(|cx| Shell::build_for_test(window, None, state, cx));
+            Harness { shell }
+        }
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let session = cx.update(|_, cx| {
+        harness
+            .read(cx)
+            .shell
+            .read(cx)
+            .state
+            .active_id
+            .clone()
+            .expect("session")
+    });
+    let task = crate::extension::tasks::Task::open(
+        "task-tick",
+        "Tick",
+        "intent",
+        crate::extension::tasks::Origin { session, turn: 0 },
+        crate::extension::tasks::Trigger::Every {
+            every_seconds: 60,
+            last_run_ms: 0,
+        },
+        crate::extension::tasks::Tier::Turn,
+        1,
+    )
+    .expect("task");
+    {
+        use crate::extension::tasks::TasksStore as _;
+        crate::extension::tasks::FileTasksStore
+            .save(&dir, &task)
+            .expect("save");
+    }
+
+    cx.background_executor
+        .advance_clock(std::time::Duration::from_secs(5));
+    cx.run_until_parked();
+
+    use crate::extension::tasks::TasksStore as _;
+    let stored = crate::extension::tasks::FileTasksStore
+        .load(&dir, "task-tick")
+        .expect("load")
+        .expect("record");
+    assert!(
+        !stored.attempts.is_empty(),
+        "the tick fired the durable task with no automation task saved"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The pane draws the tasks the DRAFT holds, which is what its own Save writes.
