@@ -307,7 +307,10 @@ impl ToolRegistry {
             .name(worker_name)
             .spawn(move || {
                 let _slot = slot;
-                let result = match tokio::runtime::Builder::new_current_thread().build() {
+                let result = match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
                     Ok(rt) => rt.block_on(tool.run(&args)),
                     Err(e) => Err(ToolError::Failed(format!(
                         "Failed to create tool runtime: {e}"

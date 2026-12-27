@@ -188,6 +188,7 @@ impl Tool for McpToolAdapter {
 
         std::thread::spawn(move || {
             let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
                 .build()
                 .expect("Failed to create runtime");
             let result = rt.block_on(client.call_tool(&tool_name, args_clone));
