@@ -1,6 +1,6 @@
 //! On-demand tool discovery: one search tool that reveals schemas in place.
 
-use crate::skills::index::{Query, SearchText, SkillText, term_weights};
+use crate::skills::index::{Query, SearchText, SkillText, compact, term_weights};
 use crate::tools::{FunctionTool, ToolRegistry};
 use react::llm::LlmTool;
 use serde_json::{Value, json};
@@ -11,7 +11,7 @@ use std::sync::{Arc, RwLock};
 pub const FIND_TOOL: &str = "find_tool";
 
 /// The description both the definition and the tool carry.
-const FIND_DESCRIPTION: &str = "Find a tool you were not given directly, by what you need to do, by a regular expression, or by its exact name. Query and regex return only matching names and descriptions. Pass an exact name to get that tool's full JSON Schema for its arguments and add it to your tool list, then call it directly by name with args matching that schema. Tools already in your list are not returned. Use it before concluding a capability is missing, and before you script the work in bash: a dedicated tool may already exist.";
+const FIND_DESCRIPTION: &str = "Find a tool you were not given directly, by what you need to do or its name, by a regular expression, or by its exact name. Query and regex return only matching names and descriptions. Pass an exact name to get that tool's full JSON Schema for its arguments and add it to your tool list, then call it directly by name with args matching that schema. Tools already in your list are not returned. Use it before concluding a capability is missing, and before you script the work in bash: a dedicated tool may already exist.";
 
 /// Most matching tools one search lists with their descriptions.
 const FIND_LISTED: usize = 10;
@@ -36,11 +36,11 @@ pub fn find_tool_schema() -> Value {
         "properties": {
             "query": {
                 "type": "string",
-                "description": "What you need to do, in words; returns matching tool names and descriptions ranked by relevance."
+                "description": "What you need to do, in words, or a tool name; returns matching tool names and descriptions ranked by relevance. Use this for intent, purpose, or a name lookup."
             },
             "regex": {
                 "type": "string",
-                "description": "A case-insensitive regular expression matched against tool names and descriptions; returns only matching names and descriptions."
+                "description": "A case-insensitive regular expression matched against tool names and descriptions; returns only matching names and descriptions. Use this to match tool names or descriptions by pattern."
             },
             "name": {
                 "type": "string",
@@ -58,7 +58,7 @@ pub fn find_tool_schema() -> Value {
 pub const FIND_SKILL: &str = "find_skill";
 
 /// The description both the definition and the tool carry.
-const FIND_SKILL_DESCRIPTION: &str = "Check this before starting work a skill might cover: find a skill by what you need to do, by a regular expression, or by its exact name. Query and regex return only matching names and descriptions; read one with load_skill. Pass an exact name to get that skill's metadata.";
+const FIND_SKILL_DESCRIPTION: &str = "Check this before starting work a skill might cover: find a skill by what you need to do or its name, by a regular expression, or by its exact name. Query and regex return only matching names and descriptions; read one with load_skill. Pass an exact name to get that skill's metadata.";
 
 /// Most matching skills one search lists with their descriptions.
 const FIND_SKILL_LISTED: usize = 10;
@@ -106,11 +106,11 @@ pub fn find_skill_schema() -> Value {
         "properties": {
             "query": {
                 "type": "string",
-                "description": "What you need to do, in words; returns matching skill names and descriptions ranked by relevance."
+                "description": "What you need to do, in words, or a skill name; returns matching skill names and descriptions ranked by relevance. Use this for intent, purpose, or a name lookup."
             },
             "regex": {
                 "type": "string",
-                "description": "A case-insensitive regular expression matched against skill names and descriptions; returns only matching names and descriptions."
+                "description": "A case-insensitive regular expression matched against skill names and descriptions; returns only matching names and descriptions. Use this to match skill names or descriptions by pattern."
             },
             "name": {
                 "type": "string",
@@ -768,6 +768,7 @@ impl Candidate {
 /// One tool's lowercased searchable fields, folded once per query.
 struct ToolText {
     name: String,
+    compact_name: String,
     description: String,
     category: String,
     tags: Vec<String>,
@@ -777,6 +778,7 @@ struct ToolText {
 impl ToolText {
     fn new(name: &str, description: &str, metadata: Option<&react::tool::ToolMetadata>) -> Self {
         Self {
+            compact_name: compact(name),
             name: name.to_lowercase(),
             description: description.to_lowercase(),
             category: metadata
@@ -804,9 +806,14 @@ impl ToolText {
             return 0;
         }
         let mut total = 0f64;
-        if self.name == query.normalized() {
+        let compact_query = query.compact();
+        if self.name == query.normalized()
+            || (!compact_query.is_empty() && self.compact_name == compact_query)
+        {
             total += 120.0;
-        } else if self.name.starts_with(query.normalized()) {
+        } else if self.name.starts_with(query.normalized())
+            || (!compact_query.is_empty() && self.compact_name.starts_with(compact_query))
+        {
             total += 60.0;
         }
         for term in query.terms() {
@@ -838,6 +845,7 @@ impl ToolText {
 impl SearchText for ToolText {
     fn carries(&self, term: &str) -> bool {
         self.name.contains(term)
+            || self.compact_name.contains(term)
             || self.description.contains(term)
             || self.category.contains(term)
             || self.tags.iter().any(|tag| tag.contains(term))
@@ -971,6 +979,24 @@ mod tests {
                 .unwrap()
                 .contains("commit")
         );
+    }
+
+    #[test]
+    fn a_skill_query_finds_a_skill_by_its_name_however_it_is_spelled() {
+        let entries = skill_entries(
+            &[
+                skill("git-commit", "Write a clear commit message", false),
+                skill("docs", "Write documentation", false),
+            ],
+            None,
+        );
+        for query in ["git-commit", "git commit", "GitCommit", "gitcommit"] {
+            let result = search_skills(&entries, &json!({"query": query}));
+            assert_eq!(
+                result["skills"][0]["name"], "git-commit",
+                "{query}: {result}"
+            );
+        }
     }
 
     #[test]
@@ -1141,6 +1167,39 @@ mod tests {
         let rest = result["other_names"].as_array().unwrap();
         assert!(!rest.iter().any(|name| name == "deploy"));
         assert_eq!(result["total"], 2);
+    }
+
+    #[test]
+    fn a_query_finds_a_tool_by_its_name_however_it_is_spelled() {
+        let registry = registry_with(&[
+            ("read_file", "Read a file from the workspace"),
+            ("deploy", "Ship a build"),
+        ]);
+        let catalogue = Catalogue {
+            registry: Some(&registry),
+            live: None,
+            withheld: Withheld::default(),
+        };
+        for query in [
+            "read_file",
+            "read file",
+            "ReadFile",
+            "read-file",
+            "readfile",
+        ] {
+            let result = search(&catalogue, &json!({"query": query}));
+            let names: Vec<&str> = result["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|tool| tool["name"].as_str())
+                .collect();
+            assert_eq!(
+                names.first().copied(),
+                Some("read_file"),
+                "{query}: {result}"
+            );
+        }
     }
 
     /// A query phrased as work, not as a tool name, must still shortlist the

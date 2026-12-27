@@ -676,18 +676,30 @@ pub fn terms(text: &str) -> Vec<String> {
     out
 }
 
+/// Text with separators and case folded away, so `read_file`, `read-file`
+/// and `ReadFile` share one form.
+pub(crate) fn compact(text: &str) -> String {
+    text.chars()
+        .filter(|character| character.is_alphanumeric())
+        .collect::<String>()
+        .to_lowercase()
+}
+
 /// A query tokenised once for ranking.
 #[derive(Debug, Clone)]
 pub struct Query {
     normalized: String,
+    compact: String,
     terms: Vec<String>,
 }
 
 impl Query {
     /// Tokenise one query.
     pub fn new(query: &str) -> Self {
+        let normalized = query.trim().to_lowercase();
         Self {
-            normalized: query.trim().to_lowercase(),
+            compact: compact(&normalized),
+            normalized,
             terms: terms(query),
         }
     }
@@ -695,6 +707,12 @@ impl Query {
     /// The trimmed, lowercased query.
     pub fn normalized(&self) -> &str {
         &self.normalized
+    }
+
+    /// The query with separators removed, for matching `read_file` against
+    /// `read file` or `ReadFile`.
+    pub fn compact(&self) -> &str {
+        &self.compact
     }
 
     /// Whether the query has no words to rank by.
@@ -749,6 +767,7 @@ pub fn term_weights(query: &Query, documents: &[&dyn SearchText]) -> HashMap<Str
 /// A Skill's lowercased searchable fields, folded once per query.
 pub struct SkillText {
     name: String,
+    compact_name: String,
     description: String,
     category: String,
     tags: Vec<String>,
@@ -758,6 +777,7 @@ impl SkillText {
     /// Fold one Skill's metadata into its searchable fields.
     pub fn new(metadata: &SkillMetadata) -> Self {
         Self {
+            compact_name: compact(&metadata.name),
             name: metadata.name.to_lowercase(),
             description: metadata.description.to_lowercase(),
             category: metadata.category.as_str().to_lowercase(),
@@ -771,9 +791,13 @@ impl SkillText {
             return 0;
         }
         let mut score = 0f64;
-        if self.name == query.normalized() {
+        let compact = query.compact();
+        if self.name == query.normalized() || (!compact.is_empty() && self.compact_name == compact)
+        {
             score += 120.0;
-        } else if self.name.starts_with(query.normalized()) {
+        } else if self.name.starts_with(query.normalized())
+            || (!compact.is_empty() && self.compact_name.starts_with(compact))
+        {
             score += 60.0;
         }
         for term in query.terms() {
@@ -800,6 +824,7 @@ impl SkillText {
 impl SearchText for SkillText {
     fn carries(&self, term: &str) -> bool {
         self.name.contains(term)
+            || self.compact_name.contains(term)
             || self.description.contains(term)
             || self.category.contains(term)
             || self.tags.iter().any(|tag| tag.contains(term))
