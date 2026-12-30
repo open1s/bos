@@ -25,7 +25,7 @@ pub struct FunctionCall {
     pub arguments: Option<String>, // JSON string
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 /// Token usage for a chat completion.
 pub struct Usage {
     /// Tokens in the prompt.
@@ -35,8 +35,66 @@ pub struct Usage {
     /// Prompt plus completion tokens.
     pub total_tokens: u32,
     /// Breakdown of prompt tokens, when reported.
-    #[serde(default)]
     pub prompt_tokens_details: Option<PromptTokensDetails>,
+}
+
+impl Usage {
+    /// Prompt tokens the provider served from its cache, when reported.
+    pub fn cached_tokens(&self) -> Option<u32> {
+        self.prompt_tokens_details
+            .as_ref()
+            .and_then(|details| details.cached_tokens)
+    }
+}
+
+impl<'de> Deserialize<'de> for Usage {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct RawUsage {
+            prompt_tokens: u32,
+            completion_tokens: u32,
+            total_tokens: u32,
+            #[serde(default)]
+            prompt_tokens_details: Option<PromptTokensDetails>,
+            #[serde(default)]
+            prompt_cache_hit_tokens: Option<u32>,
+            #[serde(default)]
+            prompt_cache_miss_tokens: Option<u32>,
+        }
+
+        let raw = RawUsage::deserialize(deserializer)?;
+        // DeepSeek's chat endpoint reports cache hits as top-level counters
+        // instead of prompt_tokens_details.cached_tokens.
+        let cached = raw
+            .prompt_tokens_details
+            .as_ref()
+            .and_then(|details| details.cached_tokens)
+            .or(raw.prompt_cache_hit_tokens)
+            .or_else(|| {
+                raw.prompt_cache_miss_tokens
+                    .map(|miss| raw.prompt_tokens.saturating_sub(miss))
+            });
+        let prompt_tokens_details = match (raw.prompt_tokens_details, cached) {
+            (Some(mut details), Some(cached)) => {
+                details.cached_tokens.get_or_insert(cached);
+                Some(details)
+            }
+            (None, Some(cached)) => Some(PromptTokensDetails {
+                audio_tokens: None,
+                cached_tokens: Some(cached),
+            }),
+            (details, None) => details,
+        };
+        Ok(Self {
+            prompt_tokens: raw.prompt_tokens,
+            completion_tokens: raw.completion_tokens,
+            total_tokens: raw.total_tokens,
+            prompt_tokens_details,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -608,6 +666,54 @@ mod tests {
                 .and_then(|d| d.cached_tokens),
             Some(16)
         );
+    }
+
+    #[test]
+    fn deepseek_top_level_cache_counters_normalize_into_prompt_details() {
+        let usage: Usage = serde_json::from_value(serde_json::json!({
+            "prompt_tokens": 100,
+            "completion_tokens": 20,
+            "total_tokens": 120,
+            "prompt_cache_hit_tokens": 64,
+            "prompt_cache_miss_tokens": 36
+        }))
+        .unwrap();
+
+        assert_eq!(usage.cached_tokens(), Some(64));
+        assert_eq!(
+            usage
+                .prompt_tokens_details
+                .as_ref()
+                .and_then(|d| d.cached_tokens),
+            Some(64)
+        );
+    }
+
+    #[test]
+    fn deepseek_cache_misses_derive_the_cached_count_when_hits_are_absent() {
+        let usage: Usage = serde_json::from_value(serde_json::json!({
+            "prompt_tokens": 100,
+            "completion_tokens": 20,
+            "total_tokens": 120,
+            "prompt_cache_miss_tokens": 36
+        }))
+        .unwrap();
+
+        assert_eq!(usage.cached_tokens(), Some(64));
+    }
+
+    #[test]
+    fn explicit_prompt_details_win_over_top_level_cache_counters() {
+        let usage: Usage = serde_json::from_value(serde_json::json!({
+            "prompt_tokens": 100,
+            "completion_tokens": 20,
+            "total_tokens": 120,
+            "prompt_tokens_details": { "cached_tokens": 16 },
+            "prompt_cache_hit_tokens": 64
+        }))
+        .unwrap();
+
+        assert_eq!(usage.cached_tokens(), Some(16));
     }
 
     #[test]

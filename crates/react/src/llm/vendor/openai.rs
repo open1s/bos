@@ -139,11 +139,7 @@ fn log_stream_result(
             started.elapsed().as_millis(),
             usage.prompt_tokens,
             usage.completion_tokens,
-            usage
-                .prompt_tokens_details
-                .as_ref()
-                .and_then(|details| details.cached_tokens)
-                .unwrap_or(0)
+            usage.cached_tokens().unwrap_or(0)
         ),
         None => info!(
             "Resp: ttft={} total={}ms usage=unreported",

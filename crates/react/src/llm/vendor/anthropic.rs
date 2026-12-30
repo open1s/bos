@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
-use super::openaicompatible::{ChatCompletionResponse, Usage};
+use super::openaicompatible::{ChatCompletionResponse, PromptTokensDetails, Usage};
 use crate::llm::types::{BinarySource, LlmMessage};
 use crate::llm::{
     Content, ContentPart, LlmClient, LlmError, LlmRequest, LlmResponse, LlmResponseResult,
@@ -475,6 +475,7 @@ impl<S: Send + Sync + ReactSession, C: Send + Sync + ReactContext> LlmClient<S, 
         let mut tool_calls: Vec<Value> = Vec::new();
         let mut usage_in = 0u32;
         let mut usage_out = 0u32;
+        let mut usage_cached = 0u32;
         while let Some(item) = stream.next().await {
             match item? {
                 StreamToken::Text(chunk) => text.push_str(&chunk),
@@ -490,6 +491,7 @@ impl<S: Send + Sync + ReactSession, C: Send + Sync + ReactContext> LlmClient<S, 
                 StreamToken::Usage(usage) => {
                     usage_in = usage.prompt_tokens;
                     usage_out = usage.completion_tokens;
+                    usage_cached = usage.cached_tokens().unwrap_or(0);
                 }
                 _ => {}
             }
@@ -549,6 +551,7 @@ impl<S: Send + Sync + ReactSession, C: Send + Sync + ReactContext> LlmClient<S, 
                 "prompt_tokens": usage_in,
                 "completion_tokens": usage_out,
                 "total_tokens": usage_in.saturating_add(usage_out),
+                "prompt_tokens_details": { "cached_tokens": usage_cached },
             },
         });
         let parsed: ChatCompletionResponse =
@@ -635,6 +638,8 @@ impl<S: Send + Sync + ReactSession, C: Send + Sync + ReactContext> LlmClient<S, 
             let mut blocks = AnthropicBlockAccumulator::default();
             let mut input_tokens = 0u32;
             let mut output_tokens = 0u32;
+            let mut cache_read_tokens = 0u32;
+            let mut cache_creation_tokens = 0u32;
             // A transport chunk may split a multi-byte character; keep the
             // incomplete tail and decode it with the next chunk.
             let mut utf8_tail: Vec<u8> = Vec::new();
@@ -663,6 +668,18 @@ impl<S: Send + Sync + ReactSession, C: Send + Sync + ReactContext> LlmClient<S, 
                                 .and_then(Value::as_u64)
                             {
                                 input_tokens = u32::try_from(n).unwrap_or(u32::MAX);
+                            }
+                            if let Some(n) = frame
+                                .pointer("/message/usage/cache_read_input_tokens")
+                                .and_then(Value::as_u64)
+                            {
+                                cache_read_tokens = u32::try_from(n).unwrap_or(u32::MAX);
+                            }
+                            if let Some(n) = frame
+                                .pointer("/message/usage/cache_creation_input_tokens")
+                                .and_then(Value::as_u64)
+                            {
+                                cache_creation_tokens = u32::try_from(n).unwrap_or(u32::MAX);
                             }
                         }
                         "content_block_start" => {
@@ -758,14 +775,39 @@ impl<S: Send + Sync + ReactSession, C: Send + Sync + ReactContext> LlmClient<S, 
                             {
                                 output_tokens = u32::try_from(n).unwrap_or(u32::MAX);
                             }
+                            if let Some(n) =
+                                frame.pointer("/usage/input_tokens").and_then(Value::as_u64)
+                            {
+                                input_tokens = u32::try_from(n).unwrap_or(u32::MAX);
+                            }
+                            if let Some(n) = frame
+                                .pointer("/usage/cache_read_input_tokens")
+                                .and_then(Value::as_u64)
+                            {
+                                cache_read_tokens = u32::try_from(n).unwrap_or(u32::MAX);
+                            }
+                            if let Some(n) = frame
+                                .pointer("/usage/cache_creation_input_tokens")
+                                .and_then(Value::as_u64)
+                            {
+                                cache_creation_tokens = u32::try_from(n).unwrap_or(u32::MAX);
+                            }
                         }
                         "message_stop" => {
+                            // Anthropic counts cache reads and writes outside
+                            // input_tokens; prompt_tokens is all billed input.
+                            let prompt_tokens = input_tokens
+                                .saturating_add(cache_read_tokens)
+                                .saturating_add(cache_creation_tokens);
                             let _ = tx
                                 .send(Ok(StreamToken::Usage(Usage {
-                                    prompt_tokens: input_tokens,
+                                    prompt_tokens,
                                     completion_tokens: output_tokens,
-                                    total_tokens: input_tokens.saturating_add(output_tokens),
-                                    prompt_tokens_details: None,
+                                    total_tokens: prompt_tokens.saturating_add(output_tokens),
+                                    prompt_tokens_details: Some(PromptTokensDetails {
+                                        audio_tokens: None,
+                                        cached_tokens: Some(cache_read_tokens),
+                                    }),
                                 })))
                                 .await;
                             let _ = tx.send(Ok(StreamToken::Done)).await;
@@ -1398,6 +1440,39 @@ mod tests {
             .expect("the block array also carries one entry");
         assert_eq!(blocks.len(), 1);
         assert_eq!(blocks[0].0, "only");
+    }
+
+    const CACHED_SSE: &str = concat!(
+        "event: message_start\n",
+        "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10,\"cache_read_input_tokens\":64,\"cache_creation_input_tokens\":6}}}\n\n",
+        "event: content_block_delta\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"answer\"}}\n\n",
+        "event: message_delta\n",
+        "data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":5}}\n\n",
+        "event: message_stop\n",
+        "data: {\"type\":\"message_stop\"}\n\n",
+    );
+
+    #[tokio::test]
+    async fn message_usage_includes_cache_reads_in_the_prompt_total() {
+        use crate::llm::{Content, LlmClient};
+        let addr = spawn_sse_mock(CACHED_SSE).await;
+        let vendor = AnthropicVendor::new(
+            Arc::new(reqwest::Client::new()),
+            format!("http://{addr}"),
+            "claude-3-5-sonnet-latest",
+            "sk-test",
+        );
+        let mut blocking = request(None);
+        blocking.input = Content::text("think");
+        let response = vendor
+            .complete(None, blocking, &mut (), &mut ())
+            .await
+            .expect("the blocking path completes");
+        let usage = response.usage().expect("usage is reported");
+        assert_eq!(usage.prompt_tokens, 80);
+        assert_eq!(usage.cached_tokens, 64);
+        assert_eq!(usage.completion_tokens, 5);
     }
 
     #[test]

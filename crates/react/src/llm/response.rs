@@ -51,13 +51,14 @@ impl LlmResponse {
     /// Token usage reported by the provider, if any.
     pub fn usage(&self) -> Option<TokenUsage> {
         match self {
-            LlmResponse::OpenAI(rsp) => rsp
-                .usage
-                .as_ref()
-                .map(|u| TokenUsage::new(u.prompt_tokens, u.completion_tokens)),
-            LlmResponse::Responses(rsp) => rsp
-                .chat_usage()
-                .map(|u| TokenUsage::new(u.prompt_tokens, u.completion_tokens)),
+            LlmResponse::OpenAI(rsp) => rsp.usage.as_ref().map(|u| {
+                TokenUsage::new(u.prompt_tokens, u.completion_tokens)
+                    .with_cached(u.cached_tokens().unwrap_or(0))
+            }),
+            LlmResponse::Responses(rsp) => rsp.chat_usage().map(|u| {
+                TokenUsage::new(u.prompt_tokens, u.completion_tokens)
+                    .with_cached(u.cached_tokens().unwrap_or(0))
+            }),
         }
     }
 }

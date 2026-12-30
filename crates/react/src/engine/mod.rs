@@ -1787,11 +1787,7 @@ impl<A: ReActApp> ReActEngine<A> {
                             yield Ok(StreamToken::ToolResult { name, output, ms });
                         }
                         Ok(StreamToken::Usage(usage)) => {
-                            let cached = usage
-                                .prompt_tokens_details
-                                .as_ref()
-                                .and_then(|d| d.cached_tokens)
-                                .unwrap_or(0);
+                            let cached = usage.cached_tokens().unwrap_or(0);
                             let token_usage = TokenUsage::new(
                                 usage.prompt_tokens,
                                 usage.completion_tokens,

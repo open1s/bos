@@ -329,6 +329,19 @@ pub struct ResponsesUsage {
     pub output_tokens_details: Option<Value>,
     /// Input plus output tokens.
     pub total_tokens: u32,
+    /// Prompt cache hits reported at the top level by some providers.
+    #[serde(default)]
+    pub prompt_cache_hit_tokens: Option<u32>,
+    /// Prompt cache misses reported at the top level by some providers.
+    #[serde(default)]
+    pub prompt_cache_miss_tokens: Option<u32>,
+}
+
+fn cached_input_tokens(details: Option<&Value>) -> Option<u32> {
+    details?
+        .get("cached_tokens")?
+        .as_u64()
+        .map(|n| u32::try_from(n).unwrap_or(u32::MAX))
 }
 
 impl ResponsesResponse {
@@ -353,11 +366,24 @@ impl ResponsesResponse {
 
     /// Map Responses API usage onto the Chat-Completions-shaped [`crate::llm::vendor::openaicompatible::Usage`].
     pub fn chat_usage(&self) -> Option<super::openaicompatible::Usage> {
-        self.usage.as_ref().map(|u| super::openaicompatible::Usage {
-            prompt_tokens: u.input_tokens,
-            completion_tokens: u.output_tokens,
-            total_tokens: u.total_tokens,
-            prompt_tokens_details: None,
+        self.usage.as_ref().map(|u| {
+            let cached = cached_input_tokens(u.input_tokens_details.as_ref())
+                .or(u.prompt_cache_hit_tokens)
+                .or_else(|| {
+                    u.prompt_cache_miss_tokens
+                        .map(|miss| u.input_tokens.saturating_sub(miss))
+                });
+            super::openaicompatible::Usage {
+                prompt_tokens: u.input_tokens,
+                completion_tokens: u.output_tokens,
+                total_tokens: u.total_tokens,
+                prompt_tokens_details: cached.map(|cached_tokens| {
+                    super::openaicompatible::PromptTokensDetails {
+                        audio_tokens: None,
+                        cached_tokens: Some(cached_tokens),
+                    }
+                }),
+            }
         })
     }
 }
@@ -1934,6 +1960,52 @@ mod tests {
         assert_eq!(usage.prompt_tokens, 10);
         assert_eq!(usage.completion_tokens, 5);
         assert_eq!(usage.total_tokens, 15);
+    }
+
+    #[test]
+    fn chat_usage_keeps_cached_tokens_from_input_details() {
+        let response: ResponsesResponse = serde_json::from_value(serde_json::json!({
+            "id": "resp_1",
+            "object": "response",
+            "created_at": 1,
+            "status": "completed",
+            "model": "deepseek-v4-flash",
+            "output": [],
+            "usage": {
+                "input_tokens": 100,
+                "input_tokens_details": { "cached_tokens": 64 },
+                "output_tokens": 5,
+                "total_tokens": 105
+            }
+        }))
+        .unwrap();
+
+        let usage = response.chat_usage().unwrap();
+        assert_eq!(usage.prompt_tokens, 100);
+        assert_eq!(usage.cached_tokens(), Some(64));
+    }
+
+    #[test]
+    fn chat_usage_accepts_deepseek_top_level_cache_counters() {
+        let response: ResponsesResponse = serde_json::from_value(serde_json::json!({
+            "id": "resp_1",
+            "object": "response",
+            "created_at": 1,
+            "status": "completed",
+            "model": "deepseek-v4-flash",
+            "output": [],
+            "usage": {
+                "input_tokens": 100,
+                "output_tokens": 5,
+                "total_tokens": 105,
+                "prompt_cache_hit_tokens": 64,
+                "prompt_cache_miss_tokens": 36
+            }
+        }))
+        .unwrap();
+
+        let usage = response.chat_usage().unwrap();
+        assert_eq!(usage.cached_tokens(), Some(64));
     }
 
     #[test]

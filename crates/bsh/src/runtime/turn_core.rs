@@ -253,11 +253,7 @@ pub(crate) async fn run_turn<O: TurnObserver>(
                     bucket.prompt_tokens += u64::from(reported.prompt_tokens);
                     bucket.completion_tokens += u64::from(reported.completion_tokens);
                     bucket.context_tokens = u64::from(reported.prompt_tokens);
-                    let cached = reported
-                        .prompt_tokens_details
-                        .as_ref()
-                        .and_then(|details| details.cached_tokens)
-                        .unwrap_or(0);
+                    let cached = reported.cached_tokens().unwrap_or(0);
                     bucket.cached_tokens += u64::from(cached);
                     observer.usage(
                         u64::from(reported.prompt_tokens),
