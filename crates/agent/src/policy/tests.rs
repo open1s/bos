@@ -32,8 +32,10 @@ fn the_baseline_compiles_and_registers_its_rule_ids() {
     let ids = set.rule_ids();
     for expected in [
         "read-inside-workspace",
+        "read-full-access",
         "read-outside-workspace",
         "write-inside-workspace",
+        "write-full-access",
         "write-outside-workspace",
         "write-forbidden-directory",
         "egress-allowlisted",
@@ -192,6 +194,55 @@ fn the_bytecode_vm_and_the_interpreter_agree() {
         let interpreter = released.check_with_interpreter(&input);
         assert_eq!(vm, interpreter, "backends disagree on {input:?}");
     }
+}
+
+#[test]
+fn full_access_permits_reads_and_writes_outside_but_never_git_or_bsh_internals() {
+    let dir = workspace();
+    let outside = dir
+        .path()
+        .parent()
+        .expect("parent")
+        .join("outside-full-access.txt");
+    let released = PolicySet::compile_baseline(
+        PolicyData::new(dir.path()).with_permission("danger-full-access"),
+    );
+
+    let read = released.check(&ask("read_file", Action::Read, &outside));
+    assert!(read.is_allowed(), "{read:?}");
+    assert_eq!(read.rule.as_deref(), Some("read-full-access"));
+
+    let write = released.check(&ask("write_file", Action::Write, &outside));
+    assert!(write.is_allowed(), "{write:?}");
+    assert_eq!(write.rule.as_deref(), Some("write-full-access"));
+
+    for forbidden in ["/tmp/outside/.git/config", "/tmp/outside/.bsh/policy.rego"] {
+        let denied = released.check(&ask("write_file", Action::Write, Path::new(forbidden)));
+        assert!(denied.is_denied(), "{forbidden}: {denied:?}");
+        assert_eq!(
+            denied.rule.as_deref(),
+            Some("write-forbidden-directory"),
+            "{forbidden}"
+        );
+    }
+
+    // A confined tier keeps the old refusal.
+    let confined =
+        PolicySet::compile_baseline(PolicyData::new(dir.path()).with_permission("workspace-write"));
+    assert_eq!(
+        confined
+            .check(&ask("read_file", Action::Read, &outside))
+            .rule
+            .as_deref(),
+        Some("read-outside-workspace")
+    );
+    assert_eq!(
+        confined
+            .check(&ask("write_file", Action::Write, &outside))
+            .rule
+            .as_deref(),
+        Some("write-outside-workspace")
+    );
 }
 
 #[test]

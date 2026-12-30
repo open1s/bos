@@ -12614,7 +12614,7 @@ verdict := {{"allow": false, "rule": "{rule}", "reason": "refused by the workspa
             .modified()
             .expect("mtime");
 
-        let built = build(&full_access(&root));
+        let built = build(&confined(&root));
         let error = built
             .agent
             .registry()
@@ -12628,7 +12628,7 @@ verdict := {{"allow": false, "rule": "{rule}", "reason": "refused by the workspa
             )
             .expect_err("the policy refuses a write outside the workspace");
         let message = error.to_string();
-        assert!(message.contains("write-outside-workspace"), "{message}");
+        assert!(message.contains("escapes the workspace"), "{message}");
         assert!(!outside.exists(), "the denied write created the file");
         let after = std::fs::metadata(parent)
             .expect("parent metadata")
@@ -12698,7 +12698,7 @@ verdict := {{"allow": false, "rule": "{rule}", "reason": "refused by the workspa
         let outside = outside_dir.join("outside-policy-read.txt");
         std::fs::write(&outside, "outside-secret").expect("outside");
 
-        let built = build(&full_access(&root));
+        let built = build(&confined(&root));
         let registry = built.agent.registry().expect("registry");
 
         let inside = registry
@@ -12716,7 +12716,7 @@ verdict := {{"allow": false, "rule": "{rule}", "reason": "refused by the workspa
             )
             .expect_err("a read outside the workspace is refused");
         let message = error.to_string();
-        assert!(message.contains("read-outside-workspace"), "{message}");
+        assert!(message.contains("escapes the workspace"), "{message}");
         assert!(
             !message.contains("outside-secret"),
             "the file was read: {message}"
@@ -12774,7 +12774,7 @@ verdict := {"allow": false, "rule": "no-secret-reads", "reason": "secrets are no
         let outside = outside_dir.join("outside.txt");
         std::fs::write(&outside, "outside-original").expect("outside");
 
-        let built = build(&full_access(&root));
+        let built = build(&confined(&root));
         let registry = built.agent.registry().expect("registry");
 
         let result = registry
@@ -12804,7 +12804,7 @@ verdict := {"allow": false, "rule": "no-secret-reads", "reason": "secrets are no
             )
             .expect_err("an edit outside the workspace is refused");
         assert!(
-            error.to_string().contains("write-outside-workspace"),
+            error.to_string().contains("escapes the workspace"),
             "{error}"
         );
         assert_eq!(
@@ -13024,9 +13024,9 @@ verdict := {"allow": false, "rule": "no-secret-reads", "reason": "secrets are no
         assert_eq!(out["content"], "[package]");
     }
 
-    /// Full access keeps the root for RESOLUTION too.
+    /// Full access keeps the root for RESOLUTION and permits outside paths.
     #[test]
-    fn full_access_still_resolves_relative_paths_inside_the_workspace() {
+    fn full_access_still_resolves_relative_paths_and_reads_outside_the_workspace() {
         let root = scratch("full-access-relative");
         std::fs::write(root.join("Cargo.toml"), "[package]").expect("file");
         let mut settings = rooted(&root);
@@ -13042,18 +13042,31 @@ verdict := {"allow": false, "rule": "no-secret-reads", "reason": "secrets are no
         assert_eq!(out["content"], "[package]");
 
         let outside = scratch("full-access-outside");
-        std::fs::write(outside.join("secret.txt"), "secret").expect("file");
-        let error = registry
+        let outside_file = outside.join("secret.txt");
+        std::fs::write(&outside_file, "secret").expect("file");
+        let out = registry
             .execute(
                 "read_file",
                 &serde_json::json!({ "offset": 1,
-                    "path": outside.join("secret.txt").to_string_lossy()
+                    "path": outside_file.to_string_lossy()
                 }),
             )
-            .expect_err("outside reads stay confined at full access");
-        assert!(
-            error.to_string().contains("read-outside-workspace"),
-            "the policy still decides outside paths at full access: {error}"
+            .expect("full access permits an outside read");
+        assert_eq!(out["content"], "secret");
+
+        let written = outside.join("created.txt");
+        registry
+            .execute(
+                "write_file",
+                &serde_json::json!({
+                    "path": written.to_string_lossy(),
+                    "content": "outside",
+                }),
+            )
+            .expect("full access permits an outside write");
+        assert_eq!(
+            std::fs::read_to_string(&written).expect("written file"),
+            "outside"
         );
     }
 
@@ -14865,7 +14878,7 @@ verdict := {"allow": false, "rule": "no-secret-reads", "reason": "secrets are no
         let root = scratch("glob-outside");
         let outside = scratch("glob-outside-elsewhere");
         std::fs::write(outside.join("secret.rs"), "secret").expect("secret");
-        let built = build(&full_access(&root));
+        let built = build(&confined(&root));
         let error = built
             .agent
             .registry()
@@ -14879,7 +14892,7 @@ verdict := {"allow": false, "rule": "no-secret-reads", "reason": "secrets are no
             )
             .expect_err("a walk outside the workspace is a read outside it");
         let message = error.to_string();
-        assert!(message.contains("read-outside-workspace"), "{message}");
+        assert!(message.contains("escapes the workspace"), "{message}");
         assert!(!message.contains("secret.rs"), "the walk leaked a name");
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&outside);
@@ -15249,7 +15262,7 @@ verdict := {"allow": false, "rule": "no-secret-reads", "reason": "secrets are no
         let root = scratch("grep-outside");
         let outside = scratch("grep-outside-elsewhere");
         std::fs::write(outside.join("secret.txt"), "needle").expect("secret");
-        let error = build(&full_access(&root))
+        let error = build(&confined(&root))
             .agent
             .registry()
             .expect("registry")
@@ -15262,7 +15275,7 @@ verdict := {"allow": false, "rule": "no-secret-reads", "reason": "secrets are no
             )
             .expect_err("a content search outside the workspace is a read outside it");
         let message = error.to_string();
-        assert!(message.contains("read-outside-workspace"), "{message}");
+        assert!(message.contains("escapes the workspace"), "{message}");
         assert!(!message.contains("needle"), "the search leaked a match");
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&outside);

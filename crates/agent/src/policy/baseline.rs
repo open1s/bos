@@ -26,18 +26,25 @@ verdict := {"allow": true, "rule": "capability-granted"} if {
 } else := {"allow": true, "rule": "read-inside-workspace"} if {
     input.action == "read"
     inside_path(input.target.path)
+# rule: read-full-access
+} else := {"allow": true, "rule": "read-full-access"} if {
+    input.action == "read"
+    data.permission == "danger-full-access"
 # rule: read-outside-workspace
 } else := {"allow": false, "rule": "read-outside-workspace", "reason": "reads are confined to the workspace"} if {
     input.action == "read"
 # rule: write-forbidden-directory
 } else := {"allow": false, "rule": "write-forbidden-directory", "reason": "writes into .bsh or .git internals are forbidden"} if {
     input.action == "write"
-    inside_path(input.target.path)
     forbidden_path(input.target.path)
 # rule: write-inside-workspace
 } else := {"allow": true, "rule": "write-inside-workspace"} if {
     input.action == "write"
     inside_path(input.target.path)
+# rule: write-full-access
+} else := {"allow": true, "rule": "write-full-access"} if {
+    input.action == "write"
+    data.permission == "danger-full-access"
 # rule: write-outside-workspace
 } else := {"allow": false, "rule": "write-outside-workspace", "reason": "writes are confined to the workspace"} if {
     input.action == "write"

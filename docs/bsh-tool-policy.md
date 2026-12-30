@@ -669,9 +669,12 @@ A broken policy can never silently widen a write or an egress.
 
 In plain English:
 
-- **Reads** are allowed inside the workspace root and refused outside it.
-- **Writes** are allowed under the root, except anywhere below a `.bsh` or
-  `.git` directory. A write outside the root is refused.
+- **Reads** are allowed inside the workspace root, and outside it while
+  `data.permission` is `danger-full-access`. A confined permission refuses an
+  outside read.
+- **Writes** are allowed under the root, and outside it while
+  `data.permission` is `danger-full-access`. Writes anywhere below a `.bsh` or
+  `.git` directory are refused at every permission, including full access.
 - **Egress** is tri-state. An absent allowlist file
   (`data.egress_unrestricted`) allows any address, hostname and port. A present
   file allows only what it names: the resolved address in
@@ -679,9 +682,10 @@ In plain English:
   `data.egress_hosts`, at a port in `data.egress_ports` when that list is
   non-empty. A present file that declares no rule denies all egress.
 - **Spawn** is allowed for `bash` with the workspace root as its working
-  directory, and for `kill_job` (stopping a job the session owns) and
-  `spawn_agent` (delegating to a child agent). A workspace policy may narrow
-  those; running any other tool as a process is refused.
+  directory, and at full access for `bash` anywhere. It is also allowed for
+  `kill_job` (stopping a job the session owns) and `spawn_agent` (delegating to
+  a child agent). A workspace policy may narrow those; running any other tool as
+  a process is refused.
 - **Capability** questions allow `run_in_background`, `poll_job`,
   `list_jobs`, `kill_job` and `spawn_agent` only while `data.permission` is not
   `read-only`.
@@ -699,8 +703,8 @@ In plain English:
         contains(concat("", [input.target.path, "/"]), "/.env")
     } else := {"allow": true, "rule": "workspace-allow"}
 
-The baseline still applies, so the `.env` file outside the workspace stays
-denied and an ordinary read still passes.
+The baseline still applies, so under a confined permission the `.env` file
+outside the workspace stays denied and an ordinary read still passes.
 
 ### Deny egress to one address
 

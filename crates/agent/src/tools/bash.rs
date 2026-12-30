@@ -1195,16 +1195,19 @@ mod tests {
             "the release says why: {result}"
         );
 
-        let error = tool
+        let result = tool
             .run(&serde_json::json!({
                 "command": format!("echo hi > {}", outside.display())
             }))
-            .expect_err("the write policy still confines full access");
-        assert!(
-            error.to_string().contains("write-outside-workspace"),
-            "{error}"
+            .expect("full access permits an outside write");
+        assert_eq!(result["exit_code"], serde_json::json!(0), "{result}");
+        assert_eq!(
+            std::fs::read_to_string(&outside)
+                .expect("outside file")
+                .trim(),
+            "hi"
         );
-        assert!(!outside.exists(), "the refused write created the file");
+        let _ = std::fs::remove_file(&outside);
     }
 
     /// A redirect outside the workspace is detected before a process exists,
