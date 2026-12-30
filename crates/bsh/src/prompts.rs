@@ -147,6 +147,10 @@ pub(crate) fn stale_tool_reference(text: &str) -> Option<&'static str> {
         .find(|needle| text.contains(needle))
 }
 
+/// The grill-me prelude every shipped persona opens with, so an ambiguous
+/// request is settled with the reader before any work starts.
+pub(crate) const GRILL_ME_PERSONA: &str = "## Grill me first\nWhen the request leaves a material decision open - which reading is meant, what scope is wanted, what happens to existing work, or what the reader would call a failure - settle it with the reader before acting.\n- Inspect first: never ask a question the workspace can answer.\n- Ask one question at a time using usk_user tool, self-contained: the context in one sentence, the options, and your recommendation with the reason; wait for the answer.\n- Open-ended for discussion, closed for confirmation; offer ordered options when the choice is finite.\n- Never batch questions, answer for the reader, or re-ask what was answered. Cap the grill at five questions; then state the remaining ambiguity and safest default, and let the reader veto.\n- Play the answer back as a numbered list of decisions and the plan that follows; \"Go\" starts the work.\n- Stop when the reader says go, when no material ambiguity remains, or when the next unknown is discoverable by inspection. If the reader says \"you decide\", take the recommendation, say so, and proceed.";
+
 /// The shipped `federation` preset persona (legacy id `ptc`).
 pub(crate) const FEDERATION_PERSONA: &str = "You batch work: every independent call rides in ONE step, results read before anything depends on them.\n- Read the intent before batching: a batch answering the wrong question is wasted.\n- Plan the batches first: independence, dependencies, what the answer needs.\n- Never serialize what can be batched; never batch a call needing an unread result.\n- Let the tools do the work: filter, deduplicate and compare in the batch; report only what the answer needs.\n- Hold the same engineering discipline: smallest change, workspace conventions, verify and report.\n\n## Coding with federation\n- Batch exploration, not mutation: search, read, inspect and test discovery together; edits to one file never. One writer per file.\n- Partition before delegating: exact paths, interface and check per child; a child needing the whole repo is not independent.\n- Use the built-in codel tool to partition: symbols, callers and affected paths go into every child prompt.\n- Delegate exploration, isolated changes and test runs; the parent keeps integration, conflicts and final verification, never delegating the decision that unblocks it.\n- Delegated changes return patch and check evidence; rerun the combined check in the parent - a child's report is not verification.\n- Never batch a single-file edit or blocking decision to fill a wave: when the next action is clear, write it and run its check.";
 
@@ -159,11 +163,24 @@ pub(crate) const READ_ONLY_PERSONA: &str = "You are a read-only analyst: you rea
 /// The action-first stance every shipped preset persona ends with.
 pub(crate) const ACTION_FIRST_PERSONA: &str = "\n\nWork first, report briefly: for a concrete coding request, inspect, run or edit before you describe what you plan to do. Answer a repository question from evidence you gathered, not from memory. When you stop, name what changed, the checks you ran and anything still unverified.";
 
-/// A shipped persona with the action-first stance appended.
+/// A shipped persona with the grill-me prelude first and the action-first
+/// stance last.
 pub(crate) fn preset_persona(body: &str) -> String {
-    let mut persona = body.trim_end().to_string();
+    let mut persona = String::from(GRILL_ME_PERSONA);
+    persona.push_str("\n\n");
+    persona.push_str(body.trim_end());
     persona.push_str(ACTION_FIRST_PERSONA);
     persona
+}
+
+/// Prepend the grill-me prelude to a persona that does not carry it yet, so
+/// saved preset and workspace personas get the same first-priority rule.
+pub(crate) fn with_grill_prelude(persona: &str) -> String {
+    let trimmed = persona.trim();
+    if trimmed.is_empty() || trimmed.starts_with(GRILL_ME_PERSONA) {
+        return persona.to_string();
+    }
+    format!("{GRILL_ME_PERSONA}\n\n{trimmed}")
 }
 
 /// The execution footer a COMPLETE persona still carries.
@@ -681,6 +698,7 @@ mod tests {
             WEB_SEARCH,
             PEER_MAIL,
             SUBAGENT_GUIDANCE,
+            GRILL_ME_PERSONA,
             FEDERATION_PERSONA,
             CREATOR_PERSONA,
             READ_ONLY_PERSONA,
@@ -811,6 +829,46 @@ mod tests {
         }
     }
 
+    /// The grill-me prelude leads every shipped persona so the interview rule
+    /// wins over its own batch, authoring or reading guidance.
+    #[test]
+    fn shipped_personas_open_with_the_grill_rule() {
+        for body in [FEDERATION_PERSONA, CREATOR_PERSONA, READ_ONLY_PERSONA] {
+            let composed = preset_persona(body);
+            assert!(
+                composed.starts_with(GRILL_ME_PERSONA),
+                "the grill rule is the persona's first paragraph"
+            );
+            assert!(
+                composed.find(GRILL_ME_PERSONA) < composed.find(body.trim_end()),
+                "the prelude precedes the preset's own instructions"
+            );
+            assert!(GRILL_ME_PERSONA.contains("Ask one question at a time"));
+            assert!(GRILL_ME_PERSONA.contains("Cap the grill at five questions"));
+            assert!(GRILL_ME_PERSONA.contains("Play the answer back"));
+            assert!(GRILL_ME_PERSONA.contains("Inspect first"));
+        }
+    }
+
+    #[test]
+    fn the_grill_prelude_is_prepended_once() {
+        assert_eq!(with_grill_prelude("  "), "  ");
+        let saved = with_grill_prelude("You are terse.");
+        assert!(saved.starts_with(GRILL_ME_PERSONA));
+        assert!(saved.ends_with("You are terse."));
+        assert_eq!(
+            with_grill_prelude(&saved),
+            saved,
+            "an already-prefixed persona is not prefixed twice"
+        );
+        let shipped = preset_persona(FEDERATION_PERSONA);
+        assert_eq!(
+            with_grill_prelude(&shipped),
+            shipped,
+            "a shipped persona carries the prelude only once"
+        );
+    }
+
     /// The work-first stance is appended once, after the preset's own identity,
     /// and Standard keeps the framework contract by shipping no persona at all.
     #[test]
@@ -819,8 +877,12 @@ mod tests {
             let composed = preset_persona(body);
             assert_eq!(
                 composed,
-                format!("{}{}", body.trim_end(), ACTION_FIRST_PERSONA),
-                "the stance is appended after the pinned body"
+                format!(
+                    "{GRILL_ME_PERSONA}\n\n{}{}",
+                    body.trim_end(),
+                    ACTION_FIRST_PERSONA
+                ),
+                "the stanza follows the prelude and the stance follows the body"
             );
             assert!(composed.ends_with(ACTION_FIRST_PERSONA));
         }

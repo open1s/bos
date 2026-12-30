@@ -76,6 +76,14 @@ A subagent child inherits the parent's layers, drops the delegation tail
 gains a prefix that names its reporting contract: the parent cannot see the
 child's transcript, so the result must carry the evidence the parent needs.
 
+Every shipped preset persona opens with `GRILL_ME_PERSONA` (the `grill-me`
+interview logic: inspect first, one question at a time with options and a
+recommendation, cap five, play the answer back) before the preset's own
+instructions, so the prelude outranks batching, authoring or reading guidance
+inside the persona. The build applies the same prelude once to any saved
+preset or workspace persona that does not carry it yet, in both the slot and
+`complete` modes.
+
 A `complete: true` persona replaces layers 1-5 with the persona text plus one
 compact harness execution footer (`COMPLETE_PERSONA_CONTRACT`). It is the
 reader's explicit switch - General's persona row and the composer's permission

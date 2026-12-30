@@ -683,8 +683,8 @@ fn build_agent_for_session_inner(
             "persona complete: session {session} sends the persona plus the harness execution footer; the identity, workflow and tool guidance are omitted"
         );
     }
-    let mut system_prompt =
-        agent::prompts::compose_system_prompt_with(eff.llm_system_prompt(), persona_complete);
+    let persona = crate::prompts::with_grill_prelude(eff.llm_system_prompt());
+    let mut system_prompt = agent::prompts::compose_system_prompt_with(&persona, persona_complete);
     if persona_complete {
         system_prompt.push_str(
             "
@@ -10065,7 +10065,11 @@ mod tests {
         let built = build(&settings);
         let prompt = &built.agent.config().system_prompt;
         assert!(
-            prompt.starts_with("You are a helpful software engineer assistant."),
+            prompt.starts_with(crate::prompts::GRILL_ME_PERSONA),
+            "the grill rule opens the persona even in complete mode"
+        );
+        assert!(
+            prompt.contains("You are a helpful software engineer assistant."),
             "the persona is the text: {prompt}"
         );
         assert!(
@@ -10120,7 +10124,11 @@ mod tests {
         let built = build(&settings);
         let prompt = &built.agent.config().system_prompt;
         assert!(
-            prompt.starts_with("You are terse."),
+            prompt.starts_with(crate::prompts::GRILL_ME_PERSONA),
+            "the grill rule opens a saved preset persona too"
+        );
+        assert!(
+            prompt.contains("You are terse."),
             "the preset persona is the text: {prompt}"
         );
         assert!(
