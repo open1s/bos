@@ -175,6 +175,16 @@ pub(crate) const ROLE_OVERHEAD: u64 = 4;
 /// The heuristic price of one attached image.
 pub(crate) const IMAGE_TOKENS: u64 = 1_500;
 
+/// `part` of `whole`, expressed against `used` and rounded down, without
+/// overflowing on the way. Zero when there is nothing to share.
+fn share_of(part: u64, whole: u64, used: u64) -> u64 {
+    if whole == 0 {
+        return 0;
+    }
+    let shared = u128::from(part) * u128::from(used) / u128::from(whole);
+    u64::try_from(shared).unwrap_or(u64::MAX)
+}
+
 /// The heuristic price of one present content block.
 pub(crate) fn price_block(chars: usize) -> u64 {
     chars.div_ceil(CHARS_PER_TOKEN) as u64 + BLOCK_OVERHEAD
@@ -222,6 +232,34 @@ impl ContextBreakdown {
             system: price_system_prompt(system_chars),
             tools: price_tools(tools_json_chars),
             messages: messages.iter().map(ChatMessage::priced_tokens).sum(),
+        }
+    }
+
+    /// The same reading, fitted to the prompt the provider billed.
+    ///
+    /// The heuristic prices the stored rows, but the request that was billed
+    /// can carry far less than they hold: a mid-turn compaction folds the
+    /// history the host still stores whole, and the provider counts with its
+    /// own tokenizer. The system prompt and the tool schemas are priced on
+    /// their own text, so the transcript takes whatever the reading leaves
+    /// over - it is the bucket that compaction shrinks. The three buckets add
+    /// up to `used` by construction, which is what the legend promises.
+    pub(crate) fn fitted_to(&self, used: u64) -> Self {
+        let priced = self.system + self.tools;
+        if priced >= used {
+            // Nothing is left for the transcript: the two priced buckets share
+            // the reading in their own proportions.
+            let system = share_of(self.system, priced, used);
+            return Self {
+                system,
+                tools: used - system,
+                messages: 0,
+            };
+        }
+        Self {
+            system: self.system,
+            tools: self.tools,
+            messages: used - priced,
         }
     }
 
@@ -947,6 +985,55 @@ mod tests {
         assert_eq!(breakdown.bucket(2), breakdown.messages);
         assert!(!breakdown.is_empty());
         assert!(ContextBreakdown::default().is_empty());
+    }
+
+    /// Reasoning is kept for the transcript but never sent back, so charging
+    /// it would make every request look larger than it is.
+    #[test]
+    fn the_fitted_breakdown_adds_up_to_the_reading_the_provider_billed() {
+        // What a mid-turn compaction does to the meter: the stored rows still
+        // price 784K of messages while the provider billed 44.1K.
+        let priced = ContextBreakdown {
+            system: 419,
+            tools: 8_200,
+            messages: 784_000,
+        };
+        let fitted = priced.fitted_to(44_100);
+        assert_eq!(fitted.total(), 44_100, "the legend adds up to the reading");
+        assert_eq!(
+            fitted.system, 419,
+            "the system prompt is priced on its own text"
+        );
+        assert_eq!(fitted.tools, 8_200, "so are the tool schemas");
+        assert_eq!(
+            fitted.messages, 35_481,
+            "the transcript takes whatever the reading leaves"
+        );
+
+        // A reading smaller than the two priced buckets: they share it, and
+        // the transcript is empty rather than negative.
+        let tight = priced.fitted_to(4_000);
+        assert_eq!(tight.total(), 4_000);
+        assert_eq!(tight.messages, 0);
+        assert_eq!(tight.system + tight.tools, 4_000);
+
+        // A reading larger than what the rows price leaves room for them to be
+        // right: nothing is scaled away.
+        let loose = ContextBreakdown {
+            system: 6,
+            tools: 0,
+            messages: 34,
+        }
+        .fitted_to(1_000);
+        assert_eq!(
+            loose,
+            ContextBreakdown {
+                system: 6,
+                tools: 0,
+                messages: 994
+            }
+        );
+        assert_eq!(loose.total(), 1_000);
     }
 
     /// Reasoning is kept for the transcript but never sent back, so charging

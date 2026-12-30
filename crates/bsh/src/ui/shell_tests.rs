@@ -16221,9 +16221,15 @@ fn the_context_meter_opens_the_measured_breakdown_panel(cx: &mut TestAppContext)
             "the reference's own row {selector} draws"
         );
     }
+    let bar = cx
+        .debug_bounds("context-meter-bar")
+        .expect("the stacked bar draws with the legend");
+    let fill = cx
+        .debug_bounds("context-meter-fill")
+        .expect("the fill carries the reading's own share of the track");
     assert!(
-        cx.debug_bounds("context-meter-bar").is_some(),
-        "the stacked bar draws with the legend"
+        fill.size.width < bar.size.width,
+        "a 13% reading fills 13% of the bar, not all of it: {fill:?} of {bar:?}"
     );
     cx.simulate_click(trigger.center(), Modifiers::default());
     cx.update(|window, cx| window.draw(cx).clear(cx));

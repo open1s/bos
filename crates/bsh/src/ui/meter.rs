@@ -175,8 +175,18 @@ impl Shell {
         );
 
         // The bar: the reading split across the buckets, or one segment of the
-        // reading alone while nothing else is priced.
-        let split = breakdown.unwrap_or_default();
+        // reading alone while nothing else is priced. The buckets are fitted to
+        // the reading, so the legend adds up to the figure the header prints
+        // even where the provider billed a fraction of what the stored
+        // transcript prices.
+        let split = breakdown.map_or_else(
+            || ContextBreakdown {
+                system: used,
+                tools: 0,
+                messages: 0,
+            },
+            |breakdown| breakdown.fitted_to(used),
+        );
         let total = split.total();
         let shares: Vec<(u32, f32)> = if total == 0 {
             vec![(theme::METER_SYSTEM, percent.min(100) as f32)]
@@ -192,19 +202,17 @@ impl Shell {
                 .filter(|(_, share)| *share > 0.0)
                 .collect()
         };
-        let mut bar = div()
-            .debug_selector(|| "context-meter-bar".to_string())
+        // The segments fill the reading's share of the track, not the whole
+        // bar: a 4% context must leave 96% of the track empty.
+        let mut fill = div()
+            .debug_selector(|| "context-meter-fill".to_string())
             .flex()
-            .w_full()
-            .h(px(theme::METER_BAR_H))
-            .mt(px(theme::METER_BAR_TOP))
-            .mb(px(theme::METER_BAR_BOTTOM))
             .gap(px(theme::METER_SEG_GAP))
-            .rounded(px(999.0))
-            .bg(rgb(theme::hover()))
+            .h_full()
+            .w(relative(percent.min(100) as f32 / 100.0))
             .overflow_hidden();
         for (tint, share) in shares {
-            bar = bar.child(
+            fill = fill.child(
                 div()
                     .flex_grow(share)
                     .flex_basis(px(0.0))
@@ -215,6 +223,17 @@ impl Shell {
                     .bg(rgb(tint)),
             );
         }
+        let bar = div()
+            .debug_selector(|| "context-meter-bar".to_string())
+            .flex()
+            .w_full()
+            .h(px(theme::METER_BAR_H))
+            .mt(px(theme::METER_BAR_TOP))
+            .mb(px(theme::METER_BAR_BOTTOM))
+            .rounded(px(999.0))
+            .bg(rgb(theme::hover()))
+            .overflow_hidden()
+            .child(fill);
 
         // The legend is drawn only when a breakdown exists, like the reference.
         let mut rows = div()
