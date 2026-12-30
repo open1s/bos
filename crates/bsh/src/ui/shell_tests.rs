@@ -39687,6 +39687,68 @@ fn a_long_message_still_selects(cx: &mut TestAppContext) {
     );
 }
 
+/// One message whose timeline holds a single Thinking row still pages: a long
+/// thought is cut into body pages with the same controls, because the timeline
+/// pager only counted rows and a model that streams one long thought with no
+/// tool calls between never reached a second one.
+#[gpui::test]
+fn a_single_long_thought_pages_its_body(cx: &mut TestAppContext) {
+    init_test_app(cx);
+    let (_harness, cx) = cx.add_window_view(move |window, cx| {
+        let mut state = state_with_turns("long-thought", 1);
+        let id = state.active_id.clone().expect("an active session");
+        if let Some(session) = state.store.session_mut(&id) {
+            let thought: String = (0..1_000)
+                .map(|i| format!("line {i} of one long thought without a tool call\n"))
+                .collect();
+            let mut reply = ChatMessage::assistant();
+            reply.parts = vec![crate::model::TurnPart::Thinking(thought.len())];
+            reply.reasoning = thought;
+            session.messages[1] = reply;
+        }
+        let shell = cx.new(|cx| Shell::build_for_test(window, None, state, cx));
+        Harness { shell }
+    });
+    draw_until(cx, "the thought row renders", DRAW_UNTIL_MAX, |cx| {
+        cx.debug_bounds("think-row-1").is_some()
+    });
+    assert!(
+        cx.debug_bounds("timeline-first-1").is_none(),
+        "one timeline row does not make a timeline page"
+    );
+    let row = cx.debug_bounds("think-row-1").expect("the disclosure row");
+    cx.simulate_click(row.center(), Modifiers::default());
+    draw_until(
+        cx,
+        "the thought body and its pager render",
+        DRAW_UNTIL_MAX,
+        |cx| {
+            cx.debug_bounds("think-body-1").is_some()
+                && cx.debug_bounds("segment-0-first-1").is_some()
+        },
+    );
+    let next = cx
+        .debug_bounds("segment-0-next-1")
+        .expect("the next-page control");
+    cx.simulate_click(next.center(), Modifiers::default());
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let page = cx.update(|_, cx| {
+        _harness
+            .read(cx)
+            .shell
+            .read(cx)
+            .segment_page
+            .borrow()
+            .get(&(1, 0))
+            .copied()
+    });
+    assert_eq!(
+        page,
+        Some(1),
+        "the next control turns the thought's own body page"
+    );
+}
+
 /// The window's own buttons belong to the host on macOS: AppKit draws them over
 /// the strip, so the shell must not stack a second set in the same corner.
 #[cfg(target_os = "macos")]

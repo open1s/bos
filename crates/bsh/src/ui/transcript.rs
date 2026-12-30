@@ -134,8 +134,11 @@ fn single_fit(width: u32, height: u32) -> (f32, f32) {
     )
 }
 
-/// How much of a STREAMING reasoning body the pane paints.
-const THINK_STREAM_WINDOW: usize = 4 * 1024;
+/// The most bytes of one segment body (a thought or an answer) one page
+/// paints. A longer segment is cut on line boundaries and paged: the transcript
+/// pages its rows, and this pages the text inside one row, so a single long
+/// thought cannot lay out unbounded height.
+const SEGMENT_PAGE_BYTES: usize = 4 * 1024;
 
 /// Steps an open process group draws before its first "show more" page.
 const PROCESS_STEP_PAGE: usize = 12;
@@ -149,6 +152,29 @@ const TIMELINE_ROW_PAGE: usize = 12;
 /// back to the first page when it settles.
 const FOLLOW_END: usize = usize::MAX;
 
+/// Which pager a page bar drives: the message's timeline rows, its open
+/// process group, or one segment body inside it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PagePane {
+    /// The message's timeline rows.
+    Timeline,
+    /// The message's tool process group.
+    Process,
+    /// One segment body inside the message's timeline, by part index.
+    Segment(usize),
+}
+
+impl PagePane {
+    /// The selector prefix that keeps one pane's page buttons apart.
+    fn prefix(self) -> String {
+        match self {
+            Self::Timeline => "timeline".to_string(),
+            Self::Process => "process".to_string(),
+            Self::Segment(part) => format!("segment-{part}"),
+        }
+    }
+}
+
 /// One drawn row of a message's timeline, planned before any element is built.
 enum TimelineSlot {
     Thinking {
@@ -161,32 +187,59 @@ enum TimelineSlot {
         part: usize,
         start: usize,
         end: usize,
+        live: bool,
     },
     Group,
     Tool(usize),
 }
 
-/// The text a live reasoning body paints: the newest window of the thought.
-pub(crate) fn think_stream_tail(text: &str) -> Option<std::borrow::Cow<'_, str>> {
-    if text.len() <= THINK_STREAM_WINDOW {
-        return None;
+/// The byte ranges of one segment body's pages, each at most `budget` bytes.
+///
+/// Greedy from the start, so appending to a live segment extends its last page
+/// without moving the earlier ones; a cut lands on a line boundary, or on a
+/// character boundary when a single line is longer than the budget.
+fn segment_pages(text: &str, budget: usize) -> Vec<std::ops::Range<usize>> {
+    let mut pages = Vec::new();
+    let mut start = 0;
+    let budget = budget.max(1);
+    while start < text.len() {
+        let mut end = (start + budget).min(text.len());
+        if end < text.len() {
+            // The budget may land inside a multi-byte character.
+            let mut scan = end;
+            while scan > start && !text.is_char_boundary(scan) {
+                scan -= 1;
+            }
+            match text[start..scan].rfind('\n') {
+                Some(at) => end = start + at + 1,
+                None => {
+                    end = scan;
+                    // A budget under one character still has to make progress.
+                    if end == start {
+                        end = start + text[start..].chars().next().map_or(1, char::len_utf8);
+                    }
+                }
+            }
+        }
+        pages.push(start..end);
+        start = end;
     }
-    let step = THINK_STREAM_WINDOW / 2;
-    let mut start = ((text.len() - THINK_STREAM_WINDOW) / step) * step;
-    // The cut is a byte index, and a reasoning body is usually not ASCII.
-    while start > 0 && !text.is_char_boundary(start) {
-        start -= 1;
-    }
-    if let Some(newline) = text[start..].find('\n') {
-        start += newline + 1;
-    }
-    let inside_fence = text[..start].matches("```").count() % 2 == 1;
-    let tail = &text[start..];
-    Some(if inside_fence {
-        std::borrow::Cow::Owned(format!("```\n{tail}"))
+    pages
+}
+
+/// The text one page of a segment body paints: the page's slice, reopened with
+/// a fence when the cut lands inside a code block so the opaque region stays
+/// one block instead of turning the page's prose into code.
+fn segment_page_text<'a>(
+    text: &'a str,
+    page: &std::ops::Range<usize>,
+) -> std::borrow::Cow<'a, str> {
+    let slice = &text[page.clone()];
+    if text[..page.start].matches("```").count() % 2 == 1 {
+        std::borrow::Cow::Owned(format!("```\n{slice}"))
     } else {
-        std::borrow::Cow::Borrowed(tail)
-    })
+        std::borrow::Cow::Borrowed(slice)
+    }
 }
 
 /// Whether a message's timeline still describes its text.
@@ -3001,7 +3054,7 @@ impl Shell {
             body = body.child(self.tool_row(index, tool_index, tool, chrome, cx));
         }
         if pages > 1 {
-            body = body.child(self.page_bar(index, page, pages, false, cx));
+            body = body.child(self.page_bar(index, page, pages, PagePane::Process, cx));
         }
         div()
             .w_full()
@@ -3859,7 +3912,12 @@ impl Shell {
                     if start == end {
                         continue;
                     }
-                    slots.push(TimelineSlot::Content { part, start, end });
+                    slots.push(TimelineSlot::Content {
+                        part,
+                        start,
+                        end,
+                        live: turn.writing && part + 1 == message.parts.len(),
+                    });
                 }
                 TurnPart::Tool(tool_index) => {
                     if message.tools.get(tool_index).is_none() {
@@ -3907,7 +3965,35 @@ impl Shell {
                         cx,
                     ));
                 }
-                TimelineSlot::Content { part, start, end } => {
+                TimelineSlot::Content {
+                    part,
+                    start,
+                    end,
+                    live,
+                } => {
+                    let (painted, page, pages) =
+                        self.segment_body_page(index, *part, &message.text[*start..*end], *live);
+                    let mut body =
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(self.body_view(
+                                BodySlot::Segment(BODY, index, *part),
+                                &painted,
+                                chrome,
+                                cx,
+                            ));
+                    if pages > 1 {
+                        body = body.child(self.page_bar(
+                            index,
+                            page,
+                            pages,
+                            PagePane::Segment(*part),
+                            cx,
+                        ));
+                    }
                     column = column.child(
                         div()
                             .debug_selector({
@@ -3915,12 +4001,7 @@ impl Shell {
                                 move || selector.clone()
                             })
                             .w_full()
-                            .child(self.body_view(
-                                BodySlot::Segment(BODY, index, *part),
-                                &message.text[*start..*end],
-                                chrome,
-                                cx,
-                            )),
+                            .child(body),
                     );
                 }
                 TimelineSlot::Group => {
@@ -3940,7 +4021,7 @@ impl Shell {
             }
         }
         if pages > 1 {
-            column = column.child(self.page_bar(index, page, pages, true, cx));
+            column = column.child(self.page_bar(index, page, pages, PagePane::Timeline, cx));
         }
         // The running line, while the turn works and no text has landed yet.
         if message.text.is_empty() && message.error.is_none() && turn.writing && !turn.settled {
@@ -3949,16 +4030,52 @@ impl Shell {
         column
     }
 
+    /// The body page one segment shows: the reader's page, the end while the
+    /// turn still writes the segment, or the first page otherwise.
+    fn segment_showing_page(&self, index: usize, part: usize, pages: usize, live: bool) -> usize {
+        let key = (index, part);
+        let stored = self.segment_page.borrow().get(&key).copied();
+        match stored {
+            Some(FOLLOW_END) => pages - 1,
+            Some(page) => page.min(pages - 1),
+            None if live => {
+                self.segment_page.borrow_mut().insert(key, FOLLOW_END);
+                pages - 1
+            }
+            None => 0,
+        }
+    }
+
+    /// The text one segment body paints for its page, the page it is on and
+    /// how many pages the segment holds.
+    fn segment_body_page<'a>(
+        &self,
+        index: usize,
+        part: usize,
+        text: &'a str,
+        live: bool,
+    ) -> (std::borrow::Cow<'a, str>, usize, usize) {
+        let ranges = segment_pages(text, SEGMENT_PAGE_BYTES);
+        let pages = ranges.len().max(1);
+        let page = self.segment_showing_page(index, part, pages, live);
+        let painted = match ranges.get(page) {
+            Some(range) => segment_page_text(text, range),
+            None => std::borrow::Cow::Borrowed(text),
+        };
+        (painted, page, pages)
+    }
+
     /// First / previous / next / last, with the page the reader is on.
     fn page_bar(
         &self,
         index: usize,
         page: usize,
         pages: usize,
-        timeline: bool,
+        pane: PagePane,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let lang = self.state.lang;
+        let prefix = pane.prefix();
         div()
             .flex()
             .flex_row()
@@ -3967,48 +4084,36 @@ impl Shell {
             .h(px(24.0))
             .px(px(8.0))
             .child(self.page_button(
-                format!(
-                    "{}-first-{index}",
-                    if timeline { "timeline" } else { "process" }
-                ),
+                format!("{prefix}-first-{index}"),
                 lang.tr("transcript.pageFirst"),
                 0,
                 index,
-                timeline,
+                pane,
                 cx,
             ))
             .child(self.page_button(
-                format!(
-                    "{}-prev-{index}",
-                    if timeline { "timeline" } else { "process" }
-                ),
+                format!("{prefix}-prev-{index}"),
                 lang.tr("transcript.pagePrev"),
                 page.saturating_sub(1),
                 index,
-                timeline,
+                pane,
                 cx,
             ))
             .child(txt(format!("{}/{}", page + 1, pages), 10.5, theme::faint()))
             .child(self.page_button(
-                format!(
-                    "{}-next-{index}",
-                    if timeline { "timeline" } else { "process" }
-                ),
+                format!("{prefix}-next-{index}"),
                 lang.tr("transcript.pageNext"),
                 (page + 1).min(pages - 1),
                 index,
-                timeline,
+                pane,
                 cx,
             ))
             .child(self.page_button(
-                format!(
-                    "{}-last-{index}",
-                    if timeline { "timeline" } else { "process" }
-                ),
+                format!("{prefix}-last-{index}"),
                 lang.tr("transcript.pageLast"),
                 FOLLOW_END,
                 index,
-                timeline,
+                pane,
                 cx,
             ))
             .into_any_element()
@@ -4020,7 +4125,7 @@ impl Shell {
         label: String,
         page: usize,
         index: usize,
-        timeline: bool,
+        pane: PagePane,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let selector = id.clone();
@@ -4036,10 +4141,16 @@ impl Shell {
             .hover(|style| style.bg(rgb(theme::hover())))
             .child(txt(label, 10.5, theme::muted()))
             .on_click(cx.listener(move |this, _event, _window, cx| {
-                if timeline {
-                    this.timeline_page.borrow_mut().insert(index, page);
-                } else {
-                    this.process_page.borrow_mut().insert(index, page);
+                match pane {
+                    PagePane::Timeline => {
+                        this.timeline_page.borrow_mut().insert(index, page);
+                    }
+                    PagePane::Process => {
+                        this.process_page.borrow_mut().insert(index, page);
+                    }
+                    PagePane::Segment(part) => {
+                        this.segment_page.borrow_mut().insert((index, part), page);
+                    }
                 }
                 cx.notify();
             }))
@@ -4410,34 +4521,33 @@ impl Shell {
                 cx.notify();
             })));
         if open {
-            root = root.child(
-                div()
-                    .debug_selector({
-                        let selector = think_selector("think-body", index, part);
-                        move || selector.clone()
-                    })
-                    .min_w_0()
-                    .pt(px(4.0))
-                    .pb(px(4.0))
-                    .pl(px(22.0 + theme::delta_at(content)))
-                    .child(
-                        {
-                            // A live thought paints its newest window; a
-                            // settled one paints its complete text.
-                            let window = if live { think_stream_tail(text) } else { None };
-                            let painted = window.as_deref().unwrap_or(text);
-                            let body =
-                                self.body_state(BodySlot::Segment(THINK, index, part), painted, cx);
-                            TextView::new(&body)
-                        }
+            let (painted, page, pages) = self.segment_body_page(index, part, text, live);
+            let body = self.body_state(BodySlot::Segment(THINK, index, part), &painted, cx);
+            let mut column = div()
+                .debug_selector({
+                    let selector = think_selector("think-body", index, part);
+                    move || selector.clone()
+                })
+                .min_w_0()
+                .pt(px(4.0))
+                .pb(px(4.0))
+                .pl(px(22.0 + theme::delta_at(content)))
+                .flex()
+                .flex_col()
+                .child(
+                    TextView::new(&body)
                         .on_link_click(open_link)
                         .selectable(true)
                         .style(chrome.style.clone())
                         .line_height(px(theme::summary_line_at(content)))
                         .text_size(px(small))
                         .text_color(rgb(theme::muted())),
-                    ),
-            );
+                );
+            if pages > 1 {
+                column =
+                    column.child(self.page_bar(index, page, pages, PagePane::Segment(part), cx));
+            }
+            root = root.child(column);
         }
         root
     }
@@ -5257,8 +5367,8 @@ fn inject_kind_key(kind: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::{
-        code_lang, output_body, process_summary, single_fit, think_stream_tail, think_summary_live,
-        timeline_is_consistent, tool_input_text, turn_changes,
+        code_lang, output_body, process_summary, segment_page_text, segment_pages, single_fit,
+        think_summary_live, timeline_is_consistent, tool_input_text, turn_changes,
     };
     use crate::i18n::Lang;
     use crate::model::{ChatMessage, ToolEvent, TurnPart};
@@ -5321,50 +5431,85 @@ mod tests {
             "no timeline, no claim"
         );
     }
-    /// A body that already fits is painted whole: the cap never cuts a short
-    /// thought.
+    /// A body that already fits is one page: a short thought is never cut.
     #[test]
-    fn a_short_reasoning_body_is_painted_whole() {
-        assert!(think_stream_tail("weigh the options").is_none());
-        let just_fits = "x".repeat(super::THINK_STREAM_WINDOW);
-        assert!(think_stream_tail(&just_fits).is_none());
+    fn a_short_segment_is_one_page() {
+        let pages = segment_pages("weigh the options", super::SEGMENT_PAGE_BYTES);
+        assert_eq!(pages.len(), 1, "a short thought fits one page");
+        assert_eq!(pages[0], 0.."weigh the options".len());
+        let just_fits = "x".repeat(super::SEGMENT_PAGE_BYTES);
+        assert_eq!(
+            segment_pages(&just_fits, super::SEGMENT_PAGE_BYTES),
+            vec![0..just_fits.len()],
+            "a body that fits the budget is not cut"
+        );
     }
 
-    /// A long body paints a bounded tail, and the tail is the END of the
-    /// thought: the newest text is what a following reader is looking at.
+    /// A long segment is cut into bounded pages that cover every byte, so a
+    /// single thought longer than a page still pages instead of laying out
+    /// unbounded height.
     #[test]
-    fn a_long_reasoning_body_paints_a_bounded_tail() {
+    fn a_long_segment_is_cut_into_bounded_pages() {
         let body: String = (0..40_000)
             .map(|i| format!("line {i} of a long thought\n"))
             .collect();
-        let tail = think_stream_tail(&body).expect("the body is windowed");
+        let pages = segment_pages(&body, super::SEGMENT_PAGE_BYTES);
+        assert!(pages.len() > 1, "a long thought pages: {}", pages.len());
+        let mut at = 0;
+        for page in &pages {
+            assert_eq!(page.start, at, "pages are contiguous");
+            assert!(
+                page.end - page.start <= super::SEGMENT_PAGE_BYTES,
+                "a page is bounded: {} bytes",
+                page.end - page.start
+            );
+            assert!(body[page.clone()].ends_with('\n'), "a page ends a line");
+            at = page.end;
+        }
+        assert_eq!(at, body.len(), "the pages cover the whole body");
+        let last = pages.last().expect("a page");
         assert!(
-            tail.len() <= super::THINK_STREAM_WINDOW * 2,
-            "the window is bounded: {} bytes",
-            tail.len()
-        );
-        assert!(
-            body.ends_with(tail.as_ref()),
-            "the window is the END of the body"
+            body.ends_with(&body[last.clone()]),
+            "the last page is the END of the thought"
         );
     }
 
-    /// The cut lands on a line boundary, so the window does not open with half
-    /// of a marker or half of a multi-byte character.
+    /// The cut lands on a line boundary, so a page does not open with half of
+    /// a marker or half of a multi-byte character.
     #[test]
     fn the_cut_lands_on_a_character_and_line_boundary() {
         let body = "列车进站，车门打开。车厢里坐着一个女孩。\n".repeat(4_000);
-        let tail = think_stream_tail(&body).expect("the body is windowed");
-        let head: String = tail.chars().take(8).collect();
-        assert!(
-            tail.starts_with("列车进站"),
-            "the window starts at a line: {head:?}"
-        );
+        let pages = segment_pages(&body, super::SEGMENT_PAGE_BYTES);
+        assert!(pages.len() > 1, "the body is windowed");
+        for page in pages.iter().skip(1) {
+            let head: String = body[page.clone()].chars().take(8).collect();
+            assert!(
+                head.starts_with("列车进站"),
+                "the page starts at a line: {head:?}"
+            );
+        }
     }
 
-    /// A cut inside a code fence keeps the opaque region opaque: the window
+    /// A single line longer than a page is cut on a character boundary, so a
+    /// minified one-line thought still pages instead of becoming one huge page.
+    #[test]
+    fn a_long_line_is_cut_on_a_character_boundary() {
+        let body = "思".repeat(6_000);
+        let pages = segment_pages(&body, 1_000);
+        assert!(pages.len() >= 6, "the line pages: {}", pages.len());
+        for page in &pages {
+            assert!(page.end - page.start <= 1_000, "a page is bounded");
+            assert!(
+                body.is_char_boundary(page.start) && body.is_char_boundary(page.end),
+                "a cut never splits a character"
+            );
+        }
+        assert_eq!(pages.last().expect("a page").end, body.len());
+    }
+
+    /// A cut inside a code fence keeps the opaque region opaque: the page
     /// opens with an opener, because otherwise the closing fence would swallow
-    /// the rest of the thought.
+    /// the page's prose.
     #[test]
     fn a_cut_inside_a_code_fence_keeps_the_code_block() {
         let prose = "thinking about the shape\n".repeat(300);
@@ -5372,11 +5517,16 @@ mod tests {
             "{prose}```rust\n{}",
             "let total = rows.sum();\n".repeat(900)
         );
-        let tail = think_stream_tail(&body).expect("the body is windowed");
+        let pages = segment_pages(&body, super::SEGMENT_PAGE_BYTES);
+        let inside = pages
+            .iter()
+            .find(|page| page.start >= prose.len())
+            .expect("a page opens inside the fence");
+        let painted = segment_page_text(&body, inside);
         assert!(
-            tail.starts_with("```\n"),
-            "the window opens with a fence: {:?}",
-            &tail[..12]
+            painted.starts_with("```\n"),
+            "the page opens with a fence: {:?}",
+            &painted[..12.min(painted.len())]
         );
     }
 
@@ -5399,19 +5549,23 @@ mod tests {
         );
     }
 
+    /// Between two lengths inside one page, the later text EXTENDS the earlier
+    /// one: pages are cut greedily from the start, so a growing live segment
+    /// only extends its last page and never moves the earlier ones.
     #[test]
-    fn the_window_extends_within_a_step_and_slides_between_steps() {
-        let body: String = (0..30_000).map(|i| format!("word{i} ")).collect();
-        let early = think_stream_tail(&body[..20_000]).expect("windowed");
-        let later = think_stream_tail(&body[..20_100]).expect("windowed");
+    fn the_pages_extend_while_the_thought_grows() {
+        let body: String = (0..12_000).map(|i| format!("word{i} and more\n")).collect();
+        let early = segment_pages(&body[..8_000], super::SEGMENT_PAGE_BYTES);
+        let later = segment_pages(&body[..8_100], super::SEGMENT_PAGE_BYTES);
+        let shared = early.len().min(later.len()) - 1;
         assert!(
-            later.as_ref().starts_with(early.as_ref()),
-            "a delta inside one step extends the painted text"
+            early[..shared] == later[..shared],
+            "pages before the last one do not move as text appends"
         );
-        let slid = think_stream_tail(&body[..24_000]).expect("windowed");
+        let grew = &body[later[early.len() - 1].clone()];
         assert!(
-            !slid.as_ref().starts_with(early.as_ref()),
-            "a step boundary slides the window"
+            grew.starts_with(&body[early[early.len() - 1].clone()]),
+            "the last page extends with the new delta"
         );
     }
 

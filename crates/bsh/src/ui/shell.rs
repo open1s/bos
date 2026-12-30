@@ -646,6 +646,10 @@ pub(crate) struct Shell {
     /// Extra timeline rows an open turn shows beyond the first page (per
     /// message), for the same reason `process_page` exists.
     pub(crate) timeline_page: std::cell::RefCell<std::collections::HashMap<usize, usize>>,
+    /// The body page an open segment (a thought or an answer) shows, by
+    /// (message row, part index): one segment can be longer than a page even
+    /// when the message's timeline holds a single row.
+    pub(crate) segment_page: std::cell::RefCell<std::collections::HashMap<(usize, usize), usize>>,
     /// When the task-resume scan last ran; it parses task files on the UI thread.
     task_resume_checked: Option<std::time::Instant>,
     /// The compaction markers the reader has expanded, by record index.
@@ -2174,6 +2178,7 @@ impl Shell {
             process_open: std::collections::HashSet::new(),
             process_page: std::cell::RefCell::new(std::collections::HashMap::new()),
             timeline_page: std::cell::RefCell::new(std::collections::HashMap::new()),
+            segment_page: std::cell::RefCell::new(std::collections::HashMap::new()),
             task_resume_checked: None,
             compaction_open: std::collections::HashSet::new(),
             chat_last_offset: 0.0,
@@ -7471,6 +7476,7 @@ impl Render for Shell {
             self.process_open.clear();
             self.process_page.borrow_mut().clear();
             self.timeline_page.borrow_mut().clear();
+            self.segment_page.borrow_mut().clear();
             self.image_lightbox = None;
             self.compaction_open.clear();
             self.audit_turn_open.clear();
