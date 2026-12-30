@@ -1,5 +1,35 @@
 # Changelog
 
+## v4.1.55 (2026-12-30)
+
+Extensions can now generate media: a capability provider declares text, image,
+video or audio capability, and the host hands the result back as an artifact.
+Full access reaches outside the workspace, and prompt-cache reads show up in
+the context meter.
+
+- **Capability providers (Ferris FCP).** A manifest 2.0 package may declare
+  `capability-provider`; each descriptor becomes an agent tool when the
+  extension is installed and granted. Generated media lands in the host
+  Artifact Service - opaque ids, SHA-256 integrity, quota, per-read
+  authorization, revocation and GC - so image and video bytes never pass
+  through the model context. Providers can be wasm or process extensions, the
+  author SDKs are `sdk/python/ferris_capability.py` and
+  `sdk/typescript/ferris_capability.mjs`, and federation transfers delegated
+  media as artifacts. See `docs/ferris-capability-provider.md`.
+- **NVIDIA NIM example.** `examples/extensions/nvidia-nim` is a complete
+  provider over the NIM media endpoints (Cosmos3 text2image and video) with a
+  config schema, manifest and tests.
+- **Prompt-cache accounting.** The OpenAI-compatible, Responses and Anthropic
+  paths report the cached share of a prompt, so the context meter and the
+  auto-compaction pressure see cache hits instead of only billed input.
+- **Context meter breakdown.** The legend is fitted to the reading the provider
+  billed - the system prompt and tool schemas on their own text, the transcript
+  takes the remainder - so the three buckets add up to the figure the header
+  prints, and the bar fills only the reading's share of the track.
+- **Full access outside the workspace.** `danger-full-access` reaches the
+  baseline policy as `read-full-access` and `write-full-access`; `.git` and
+  `.bsh` internals stay write-protected wherever they are.
+
 ## v4.1.54 (2026-12-25)
 
 Model-facing tool names are unified to verb-first, self-describing names across
