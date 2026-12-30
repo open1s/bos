@@ -21,6 +21,7 @@ use ferris_sdk::events::{EventBus, ExtensionEvent, lifecycle_event, topics};
 use ferris_sdk::host_runtime::builtin::{BuiltinRuntime, ClosureExtension};
 use ferris_sdk::host_runtime::declarative::DeclarativeContributions;
 use ferris_sdk::host_runtime::editor::{EditorDiff, EditorOpen};
+use ferris_sdk::host_runtime::quick_input::QuickInputUpdate;
 use ferris_sdk::host_runtime::{CallContext, LazyRuntime, Runtime, ToolDescriptor, empty_schema};
 use ferris_sdk::lifecycle::{Health, LifecycleManager};
 use ferris_sdk::package::{ExtensionStore, Package, write_atomic};
@@ -2562,6 +2563,9 @@ impl ExtensionHost {
                                 );
                                 push_editor_open(open);
                             }
+                            for update in runtime.take_quick_inputs() {
+                                push_quick_input(update);
+                            }
                             match runtime.pump().await {
                                 Ok(()) => {
                                     failures.remove(id);
@@ -4547,6 +4551,36 @@ pub(crate) fn push_editor_open(open: EditorOpen) {
 /// Take the extension file opens queued since the last tick.
 pub(crate) fn take_editor_opens() -> Vec<EditorOpen> {
     match editor_open_slot().lock() {
+        Ok(mut queue) => std::mem::take(&mut *queue),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// Quick pick and input box changes extensions asked the workbench to apply,
+/// waiting for the shell to draw them.
+static QUICK_INPUTS: OnceLock<Mutex<Vec<QuickInputUpdate>>> = OnceLock::new();
+
+/// How many undrawn quick-input changes are kept before the oldest is dropped.
+const QUICK_INPUT_BACKLOG: usize = 32;
+
+fn quick_input_slot() -> &'static Mutex<Vec<QuickInputUpdate>> {
+    QUICK_INPUTS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// Queue one quick-input change for the shell.
+pub(crate) fn push_quick_input(update: QuickInputUpdate) {
+    let Ok(mut queue) = quick_input_slot().lock() else {
+        return;
+    };
+    if queue.len() >= QUICK_INPUT_BACKLOG {
+        queue.remove(0);
+    }
+    queue.push(update);
+}
+
+/// Take the quick-input changes queued since the last tick.
+pub(crate) fn take_quick_inputs() -> Vec<QuickInputUpdate> {
+    match quick_input_slot().lock() {
         Ok(mut queue) => std::mem::take(&mut *queue),
         Err(_) => Vec::new(),
     }

@@ -91,6 +91,12 @@ struct Inner {
     /// Files the extension asked the workbench to open, drained alongside
     /// diffs for the same reason.
     editor_opens: Arc<Mutex<Vec<crate::editor::EditorOpen>>>,
+    /// Quick pick and input box interactions the extension asked the workbench
+    /// to show, drained alongside diffs for the same reason.
+    quick: crate::quick_input::QuickInputBridge,
+    /// Whether a quick-input interaction still awaits the workbench's answer;
+    /// the relay keeps pumping the host while one does.
+    quick_active: Arc<AtomicBool>,
     stopped: AtomicBool,
     /// Whether a relay thread is pumping the host for open webview pages.
     relay: AtomicBool,
@@ -176,6 +182,8 @@ impl VscodeRuntime {
             webviews,
             editor_diffs: Arc::new(Mutex::new(Vec::new())),
             editor_opens: Arc::new(Mutex::new(Vec::new())),
+            quick: crate::quick_input::QuickInputBridge::default(),
+            quick_active: Arc::new(AtomicBool::new(false)),
             stopped: AtomicBool::new(false),
             relay: AtomicBool::new(false),
         });
@@ -264,17 +272,21 @@ impl VscodeRuntime {
             *guard = None;
         }
         drop(guard);
-        self.ensure_webview_relay();
+        self.ensure_relay();
         result.map_err(|error| self.runtime_error(error))
     }
 
-    /// Keep pumping the extension host while a webview page is open.
+    /// Keep pumping the extension host while a webview page is open or a
+    /// quick pick or input box awaits the reader.
     ///
     /// The extension answers webview messages through `MainThreadWebviews.$postMessage` and every other
     /// host request, and between tool calls nothing else reads the socket. Without this relay those
-    /// requests sit in the channel and the page never leaves its loading state.
-    fn ensure_webview_relay(&self) {
-        if !self.inner.webviews.has_pages() || self.inner.stopped.load(Ordering::SeqCst) {
+    /// requests sit in the channel and the page never leaves its loading state, and a picker never
+    /// sees the rows or the keyboard input that follows it.
+    fn ensure_relay(&self) {
+        let needed =
+            |inner: &Inner| inner.webviews.has_pages() || inner.quick_active.load(Ordering::SeqCst);
+        if !needed(&self.inner) || self.inner.stopped.load(Ordering::SeqCst) {
             return;
         }
         if self.inner.relay.swap(true, Ordering::SeqCst) {
@@ -290,7 +302,8 @@ impl VscodeRuntime {
                         if inner.stopped.load(Ordering::SeqCst) {
                             break;
                         }
-                        if !inner.webviews.has_pages() {
+                        if !inner.webviews.has_pages() && !inner.quick_active.load(Ordering::SeqCst)
+                        {
                             idle = true;
                             break;
                         }
@@ -314,10 +327,7 @@ impl VscodeRuntime {
                     inner.relay.store(false, Ordering::SeqCst);
                     // A page can open between the empty check and clearing the flag;
                     // take the relay back so no open page is left without a pump.
-                    if !idle
-                        || !inner.webviews.has_pages()
-                        || inner.relay.swap(true, Ordering::SeqCst)
-                    {
+                    if !idle || !needed(&inner) || inner.relay.swap(true, Ordering::SeqCst) {
                         break;
                     }
                 }
@@ -506,7 +516,7 @@ impl Runtime for VscodeRuntime {
             self.inner.webviews.dispose(&handle);
             return Err(self.runtime_error(error));
         }
-        self.ensure_webview_relay();
+        self.ensure_relay();
         self.inner
             .webviews
             .surfaces()
@@ -531,6 +541,10 @@ impl Runtime for VscodeRuntime {
             Ok(mut queued) => std::mem::take(&mut *queued),
             Err(_) => Vec::new(),
         }
+    }
+
+    fn take_quick_inputs(&self) -> Vec<crate::quick_input::QuickInputUpdate> {
+        self.inner.quick.take_updates()
     }
 }
 
@@ -1697,6 +1711,18 @@ impl CallFailure {
     }
 }
 
+/// What the session answers to one host request.
+enum HostOutcome {
+    /// The reply travels on the next frame.
+    Reply(Result<Reply, Value>),
+    /// The reader answers later; the reply is sent then.
+    Deferred,
+}
+
+/// How long a pump waits for the host while a quick input is open, so an
+/// answer queued by the workbench is read promptly.
+const QUICK_POLL_INTERVAL: Duration = Duration::from_millis(20);
+
 struct Session {
     host: ExtensionHost,
     next_request: u32,
@@ -1724,6 +1750,9 @@ struct Session {
     webviews: crate::webview::WebviewHost,
     editor_diffs: Arc<Mutex<Vec<crate::editor::EditorDiff>>>,
     editor_opens: Arc<Mutex<Vec<crate::editor::EditorOpen>>>,
+    quick: crate::quick_input::QuickInputs,
+    /// Our `$validateInput` request id → the interaction it validates.
+    validation_requests: HashMap<u32, u64>,
 }
 
 impl Session {
@@ -1768,6 +1797,11 @@ impl Session {
             webviews: inner.webviews.clone(),
             editor_diffs: Arc::clone(&inner.editor_diffs),
             editor_opens: Arc::clone(&inner.editor_opens),
+            quick: crate::quick_input::QuickInputs::new(
+                inner.quick.clone(),
+                Arc::clone(&inner.quick_active),
+            ),
+            validation_requests: HashMap::new(),
         };
         session.start_workbench()?;
         session.activate_extension()?;
@@ -2041,6 +2075,14 @@ impl Session {
     }
 
     fn pump(&mut self, timeout: Duration) -> Result<bool, String> {
+        self.drain_quick_answers();
+        // A quick input is answered on another thread, so wait no longer than
+        // the next answer could take to arrive.
+        let timeout = if self.quick.is_active() {
+            timeout.min(QUICK_POLL_INTERVAL)
+        } else {
+            timeout
+        };
         let Some(incoming) = self.host.recv_timeout(timeout) else {
             return Ok(true);
         };
@@ -2057,34 +2099,41 @@ impl Session {
                 ..
             } => {
                 self.host.send(rpc::encode(&Message::Acknowledged { req }));
-                let outcome = self.handle_host_request(rpc_id, &method, &args);
-                push_log(
-                    &self.log,
-                    format!("handled {} {} -> {}", rpc_id, method, outcome.is_ok()),
-                );
+                let outcome = self.handle_host_request(req, rpc_id, &method, &args);
                 match outcome {
-                    Ok(reply) => self
-                        .host
-                        .send(rpc::encode(&Message::ReplyOk { req, value: reply })),
-                    Err(error) => self.host.send(rpc::encode(&Message::ReplyErr {
-                        req,
-                        error: Some(error),
-                    })),
+                    HostOutcome::Reply(Ok(reply)) => {
+                        self.host
+                            .send(rpc::encode(&Message::ReplyOk { req, value: reply }));
+                    }
+                    HostOutcome::Reply(Err(error)) => {
+                        self.host.send(rpc::encode(&Message::ReplyErr {
+                            req,
+                            error: Some(error),
+                        }));
+                    }
+                    HostOutcome::Deferred => {
+                        push_log(&self.log, format!("deferred host req {req}"));
+                    }
                 }
-                push_log(&self.log, format!("replied host req {req}"));
             }
             Message::ReplyOk { req, value } => {
                 push_log(&self.log, format!("received reply {req}"));
-                if !self.unawaited.remove(&req) {
+                if let Some(id) = self.validation_requests.remove(&req) {
+                    let effects = self.quick.apply_validation(id, &reply_value(value));
+                    self.execute_quick_effects(effects);
+                } else if !self.unawaited.remove(&req) {
                     self.results.insert(req, Ok(value));
                 }
             }
             Message::ReplyErr { req, error } => {
-                if !self.unawaited.remove(&req) {
-                    self.results.insert(req, Err(error));
-                } else {
+                if let Some(id) = self.validation_requests.remove(&req) {
+                    let effects = self.quick.apply_validation(id, &Value::Null);
+                    self.execute_quick_effects(effects);
+                } else if self.unawaited.remove(&req) {
                     let text = error.as_ref().map(error_text).unwrap_or_default();
                     push_log(&self.log, format!("unawaited request {req} failed: {text}"));
+                } else {
+                    self.results.insert(req, Err(error));
                 }
             }
             Message::Acknowledged { .. } | Message::Cancel { .. } => {}
@@ -2092,12 +2141,50 @@ impl Session {
         Ok(true)
     }
 
+    /// Apply the quick-input answers the reader gave since the last pump.
+    fn drain_quick_answers(&mut self) {
+        for (id, action) in self.quick.take_answers() {
+            let effects = self.quick.apply_answer(id, action);
+            self.execute_quick_effects(effects);
+        }
+    }
+
+    /// Carry out what one quick-input transition asks of the host and the
+    /// workbench.
+    fn execute_quick_effects(&mut self, effects: Vec<crate::quick_input::QuickInputEffect>) {
+        use crate::quick_input::QuickInputEffect;
+        for effect in effects {
+            match effect {
+                QuickInputEffect::Publish(update) => self.quick.publish(update),
+                QuickInputEffect::Reply { req, value } => {
+                    self.host.send(rpc::encode(&Message::ReplyOk {
+                        req,
+                        value: Reply::Json(value),
+                    }));
+                }
+                QuickInputEffect::Notify { method, args } => {
+                    self.notify("ExtHostQuickOpen", method, args);
+                }
+                QuickInputEffect::Validate { id, value } => {
+                    let req = self.send_request(
+                        "ExtHostQuickOpen",
+                        "$validateInput",
+                        vec![Arg::Json(json!(value))],
+                        false,
+                    );
+                    self.validation_requests.insert(req, id);
+                }
+            }
+        }
+    }
+
     fn handle_host_request(
         &mut self,
+        req: u32,
         rpc_id: u8,
         method: &str,
         args: &[Arg],
-    ) -> Result<Reply, Value> {
+    ) -> HostOutcome {
         if let Ok(mut seen) = self.seen.lock() {
             seen.insert((rpc_id, method.to_string()));
         }
@@ -2108,18 +2195,21 @@ impl Session {
                 args.iter().take(2).collect::<Vec<_>>()
             ),
         );
+        if rpc_id == surface::MAIN_THREAD_QUICK_OPEN {
+            return self.handle_quick_open(req, method, args);
+        }
         let arg = |index: usize| match args.get(index) {
             Some(Arg::Json(value)) => value.clone(),
             _ => Value::Null,
         };
         if let Some(outcome) = self.handle_workspace_rpc(rpc_id, method, args) {
-            return outcome;
+            return HostOutcome::Reply(outcome);
         }
         if let Some(outcome) = self.handle_webview_rpc(rpc_id, method, args) {
-            return outcome;
+            return HostOutcome::Reply(outcome);
         }
         if let Some(outcome) = self.handle_surface_rpc(rpc_id, method, args) {
-            return outcome;
+            return HostOutcome::Reply(outcome);
         }
         match rpc_id {
             PROXY_MAIN_THREAD_COMMANDS => match method {
@@ -2134,7 +2224,9 @@ impl Session {
                     }
                 }
                 "$getCommands" => {
-                    return Ok(Reply::Json(json!(self.commands.iter().collect::<Vec<_>>())));
+                    return HostOutcome::Reply(Ok(Reply::Json(json!(
+                        self.commands.iter().collect::<Vec<_>>()
+                    ))));
                 }
                 "$fireCommandActivationEvent" => {
                     push_log(
@@ -2145,8 +2237,10 @@ impl Session {
                         ),
                     );
                 }
-                "$executeCommand" => return self.execute_workbench_command(&arg(0), &arg(1)),
-                _ => return self.unanswered(rpc_id, method),
+                "$executeCommand" => {
+                    return HostOutcome::Reply(self.execute_workbench_command(&arg(0), &arg(1)));
+                }
+                _ => return HostOutcome::Reply(self.unanswered(rpc_id, method)),
             },
             PROXY_MAIN_THREAD_CONSOLE => match method {
                 "$logExtensionHostMessage" => {
@@ -2165,7 +2259,7 @@ impl Session {
                     };
                     push_log(&self.log, format!("[host {severity}] {text}"));
                 }
-                _ => return self.unanswered(rpc_id, method),
+                _ => return HostOutcome::Reply(self.unanswered(rpc_id, method)),
             },
             PROXY_MAIN_THREAD_ERRORS => match method {
                 "$onUnexpectedError" => {
@@ -2174,7 +2268,7 @@ impl Session {
                         format!("[unexpected error] {}", error_text(&arg(0))),
                     );
                 }
-                _ => return self.unanswered(rpc_id, method),
+                _ => return HostOutcome::Reply(self.unanswered(rpc_id, method)),
             },
             PROXY_MAIN_THREAD_LOGGER => {
                 let file = arg(0)["path"].as_str().unwrap_or_default().to_string();
@@ -2191,23 +2285,23 @@ impl Session {
                         | "$setValue"
                         | "$registerExtensionStorageKeysToSync"
                 ) {
-                    return self.unanswered(rpc_id, method);
+                    return HostOutcome::Reply(self.unanswered(rpc_id, method));
                 }
                 let reply = self.storage.serve(method, args);
                 if method == "$setValue" {
                     self.storage.save(&self.data_root);
                 }
-                return Ok(reply);
+                return HostOutcome::Reply(Ok(reply));
             }
             PROXY_MAIN_THREAD_EXTENSION_SERVICE => match method {
                 "$getExtension" => {
                     let id = arg(0).as_str().unwrap_or_default().to_lowercase();
                     if let Some(description) = self.extensions.get(&id) {
-                        return Ok(Reply::Json(description.clone()));
+                        return HostOutcome::Reply(Ok(Reply::Json(description.clone())));
                     }
-                    return Ok(Reply::Empty);
+                    return HostOutcome::Reply(Ok(Reply::Empty));
                 }
-                "$asBrowserUri" => return Ok(Reply::Json(arg(0))),
+                "$asBrowserUri" => return HostOutcome::Reply(Ok(Reply::Json(arg(0)))),
                 "$onWillActivateExtension" => {
                     if let Some(id) = arg(0)["value"].as_str() {
                         self.commands.insert(format!("activated:{id}"));
@@ -2258,13 +2352,13 @@ impl Session {
                         ),
                     );
                 }
-                _ => return self.unanswered(rpc_id, method),
+                _ => return HostOutcome::Reply(self.unanswered(rpc_id, method)),
             },
             7 => {
                 if method == "$getTools" {
-                    return Ok(Reply::Json(json!([])));
+                    return HostOutcome::Reply(Ok(Reply::Json(json!([]))));
                 }
-                return self.unanswered(rpc_id, method);
+                return HostOutcome::Reply(self.unanswered(rpc_id, method));
             }
             PROXY_MAIN_THREAD_AUTHENTICATION => match method {
                 "$getAccounts" => {
@@ -2276,9 +2370,9 @@ impl Session {
                         }]),
                         None => json!([]),
                     };
-                    return Ok(Reply::Json(accounts));
+                    return HostOutcome::Reply(Ok(Reply::Json(accounts)));
                 }
-                "$ensureProvider" => return Ok(Reply::Empty),
+                "$ensureProvider" => return HostOutcome::Reply(Ok(Reply::Empty)),
                 "$getSession" => {
                     let provider = arg(0).as_str().unwrap_or_default().to_lowercase();
                     if provider == "github"
@@ -2291,7 +2385,7 @@ impl Session {
                                 session["account"]["label"]
                             ),
                         );
-                        return Ok(Reply::Json(session));
+                        return HostOutcome::Reply(Ok(Reply::Json(session)));
                     }
                     push_log(
                         &self.log,
@@ -2299,19 +2393,19 @@ impl Session {
                             "authentication provider '{provider}' has no session (gh is not signed in)"
                         ),
                     );
-                    return Ok(Reply::Empty);
+                    return HostOutcome::Reply(Ok(Reply::Empty));
                 }
-                _ => return self.unanswered(rpc_id, method),
+                _ => return HostOutcome::Reply(self.unanswered(rpc_id, method)),
             },
             3 => {
                 if method == "$selectChatModels" {
-                    return Ok(Reply::Json(json!([])));
+                    return HostOutcome::Reply(Ok(Reply::Json(json!([]))));
                 }
-                return self.unanswered(rpc_id, method);
+                return HostOutcome::Reply(self.unanswered(rpc_id, method));
             }
-            _ => return self.unanswered(rpc_id, method),
+            _ => return HostOutcome::Reply(self.unanswered(rpc_id, method)),
         }
-        Ok(Reply::Empty)
+        HostOutcome::Reply(Ok(Reply::Empty))
     }
 
     fn is_alive(&mut self) -> bool {
@@ -2319,6 +2413,7 @@ impl Session {
     }
 
     fn stop(&mut self) {
+        self.quick.clear();
         self.host.terminate();
         let _ = self.host.owner.kill(Duration::from_millis(500));
         let _ = self.host.child.kill();
@@ -2442,6 +2537,7 @@ fn proxy_id(name: &str) -> u8 {
         "ExtHostFileSystemInfo" => 104,
         "ExtHostFileSystemEventService" => 105,
         "ExtHostLanguages" => 106,
+        "ExtHostQuickOpen" => 108,
         "ExtHostStatusBar" => 111,
         "ExtHostExtensionService" => 113,
         "ExtHostTerminalService" => 115,
@@ -3345,5 +3441,200 @@ mod tests {
                 }
             );
         });
+    }
+
+    /// Real-extension check: the quick pick and input box requests reach the
+    /// workbench as prompts, and the reader's answer resolves the extension's
+    /// promise — `showInputBox` through its reply (with validation first), and
+    /// `createQuickPick` through the `ExtHostQuickOpen` notifications the
+    /// extension listens on.
+    #[test]
+    fn a_real_extension_quick_input_round_trips_through_the_workbench() {
+        if !host_available() || crate::bridge::find_interpreter().is_none() {
+            eprintln!("skipping VS Code quick-input test: no extension host is installed");
+            return;
+        }
+        let base = std::env::temp_dir().join(format!("ferris-quick-input-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("extension");
+        let workspace = base.join("workspace");
+        std::fs::create_dir_all(&root).expect("extension directory");
+        std::fs::create_dir_all(&workspace).expect("workspace directory");
+        std::fs::write(
+            root.join("package.json"),
+            r#"{
+                "publisher": "example",
+                "name": "quick-input",
+                "version": "1.0.0",
+                "displayName": "Quick Input",
+                "main": "./extension.js",
+                "engines": { "vscode": "^1.86.0" },
+                "activationEvents": ["onStartupFinished"],
+                "contributes": {
+                    "commands": [
+                        { "command": "example.pickName", "title": "Pick Name" },
+                        { "command": "example.pickBranch", "title": "Pick Branch" }
+                    ]
+                }
+            }"#,
+        )
+        .expect("package.json");
+        std::fs::write(
+            root.join("extension.js"),
+            r#"
+const vscode = require('vscode');
+
+exports.activate = function (context) {
+    context.subscriptions.push(
+        vscode.commands.registerCommand('example.pickName', async () => {
+            const name = await vscode.window.showInputBox({
+                prompt: 'Enter a name',
+                placeHolder: 'name',
+                validateInput: (value) => value.length >= 3 ? undefined : 'Too short',
+            });
+            return { name: name === undefined ? null : name };
+        }),
+        vscode.commands.registerCommand('example.pickBranch', () => new Promise((resolve) => {
+            const pick = vscode.window.createQuickPick();
+            const base = [{ label: 'main' }, { label: 'feature' }];
+            const seen = [];
+            pick.placeholder = 'Select existing branch or enter name for a new branch.';
+            pick.items = base;
+            pick.onDidChangeValue((value) => {
+                seen.push(value);
+                pick.items = [{ label: value }, ...base];
+            });
+            pick.onDidAccept(() => {
+                const chosen = pick.activeItems[0] ? pick.activeItems[0].label : pick.value;
+                resolve({ chosen, seen });
+                pick.hide();
+            });
+            pick.onDidHide(() => pick.dispose());
+            pick.show();
+        })),
+    );
+};
+exports.deactivate = function () {};
+"#,
+        )
+        .expect("extension.js");
+        let manifest = ferris_core::vscode_package::load_vscode_manifest(&root).expect("manifest");
+        let data_root = base.join("data");
+        let runtime =
+            VscodeRuntime::new(&manifest, &root, &data_root, Some(workspace)).expect("runtime");
+        let tokio = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio");
+        tokio.block_on(async {
+            runtime.activate().await.expect("activate");
+        });
+
+        let take_show = |runtime: &VscodeRuntime| {
+            runtime
+                .take_quick_inputs()
+                .into_iter()
+                .rev()
+                .find_map(|update| match update {
+                    crate::quick_input::QuickInputUpdate::Show(prompt) => Some(prompt),
+                    crate::quick_input::QuickInputUpdate::Hide { .. } => None,
+                })
+        };
+        let wait_for =
+            |runtime: &VscodeRuntime,
+             accept: &dyn Fn(&crate::quick_input::QuickInputViewKind) -> bool| {
+                let deadline = Instant::now() + Duration::from_secs(20);
+                while Instant::now() < deadline {
+                    if let Some(prompt) = take_show(runtime)
+                        && accept(&prompt.view)
+                    {
+                        return prompt;
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                panic!(
+                    "no matching quick input arrived\n{}",
+                    log_tail(&runtime.inner.log)
+                );
+            };
+        let run_command = |runtime: &VscodeRuntime, command: &'static str| {
+            let runtime = VscodeRuntime {
+                inner: Arc::clone(&runtime.inner),
+            };
+            std::thread::spawn(move || {
+                runtime.call_session(|session| {
+                    session.invoke_command(command, Vec::new(), Duration::from_secs(30))
+                })
+            })
+        };
+
+        // showInputBox: a short name is refused by the extension's own
+        // validator, a long one resolves the command's promise.
+        let command = run_command(&runtime, "example.pickName");
+        let prompt = wait_for(
+            &runtime,
+            &|view| matches!(view, crate::quick_input::QuickInputViewKind::Input(input) if input.prompt == "Enter a name"),
+        );
+        prompt.answer(crate::quick_input::QuickInputAction::Edit {
+            value: "ab".to_string(),
+        });
+        prompt.answer(crate::quick_input::QuickInputAction::Accept {
+            value: "ab".to_string(),
+            active: None,
+            selected: Vec::new(),
+        });
+        let refused = wait_for(
+            &runtime,
+            &|view| matches!(view, crate::quick_input::QuickInputViewKind::Input(input) if input.message.as_deref() == Some("Too short")),
+        );
+        refused.answer(crate::quick_input::QuickInputAction::Edit {
+            value: "abc".to_string(),
+        });
+        refused.answer(crate::quick_input::QuickInputAction::Accept {
+            value: "abc".to_string(),
+            active: None,
+            selected: Vec::new(),
+        });
+        let result = command.join().expect("command thread").expect("command");
+        assert_eq!(result, json!({ "name": "abc" }));
+
+        // createQuickPick: typing notifies the extension, which replaces the
+        // rows, and accepting picks the row now active.
+        let command = run_command(&runtime, "example.pickBranch");
+        let prompt = wait_for(
+            &runtime,
+            &|view| matches!(view, crate::quick_input::QuickInputViewKind::Pick(pick) if pick.placeholder.starts_with("Select existing branch")),
+        );
+        prompt.answer(crate::quick_input::QuickInputAction::Edit {
+            value: "m".to_string(),
+        });
+        let filtered = wait_for(&runtime, &|view| {
+            matches!(view, crate::quick_input::QuickInputViewKind::Pick(pick)
+                if pick.items.first().is_some_and(|item| item.label == "m"))
+        });
+        let view = match &filtered.view {
+            crate::quick_input::QuickInputViewKind::Pick(view) => view.clone(),
+            other => panic!("not a pick: {other:?}"),
+        };
+        assert_eq!(
+            view.items
+                .iter()
+                .map(|item| item.label.as_str())
+                .collect::<Vec<_>>(),
+            vec!["m", "main"]
+        );
+        assert_eq!(view.active, Some(0));
+        filtered.answer(crate::quick_input::QuickInputAction::Accept {
+            value: "m".to_string(),
+            active: view.active,
+            selected: Vec::new(),
+        });
+        let result = command.join().expect("command thread").expect("command");
+        assert_eq!(result, json!({ "chosen": "m", "seen": ["m"] }));
+
+        tokio.block_on(async {
+            runtime.shutdown().await.expect("shutdown");
+        });
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

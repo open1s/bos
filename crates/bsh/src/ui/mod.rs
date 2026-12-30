@@ -14,6 +14,7 @@ pub(crate) mod memory_pane;
 pub(crate) mod meter;
 pub(crate) mod paging;
 pub(crate) mod permission;
+pub(crate) mod quick_input;
 mod session_menu;
 mod slash_palette;
 pub(crate) mod smooth;

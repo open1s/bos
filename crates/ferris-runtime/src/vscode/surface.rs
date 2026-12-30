@@ -65,7 +65,6 @@ impl Session {
             MAIN_THREAD_MESSAGE_SERVICE => self.handle_message_service(method, args),
             MAIN_THREAD_OUTPUT_SERVICE => self.handle_output_service(method, args),
             MAIN_THREAD_PROGRESS => self.handle_progress(method, args),
-            MAIN_THREAD_QUICK_OPEN => self.handle_quick_open(method, args),
             MAIN_THREAD_STATUS_BAR => self.handle_status_bar(method, args),
             MAIN_THREAD_SECRET_STATE => self.handle_secret_state(method, args),
             MAIN_THREAD_TELEMETRY => self.handle_telemetry(method, args),
@@ -379,31 +378,76 @@ impl Session {
         }
     }
 
-    fn handle_quick_open(&mut self, method: &str, args: &[Arg]) -> Result<Reply, Value> {
-        match method {
+    /// `window.showQuickPick`, `window.showInputBox` and the live picker and
+    /// input box behind `createQuickPick` / `createInputBox`.
+    ///
+    /// `$show` and `$input` wait for the reader, so they reply later and come
+    /// back [`HostOutcome::Deferred`]. The live pair is a stream of
+    /// `$createOrUpdate` deltas that the session relays to `ExtHostQuickOpen`
+    /// as the reader types, moves the active row and accepts.
+    pub(super) fn handle_quick_open(
+        &mut self,
+        req: u32,
+        method: &str,
+        args: &[Arg],
+    ) -> HostOutcome {
+        let arg = |index: usize| match args.get(index) {
+            Some(Arg::Json(value)) => value.clone(),
+            _ => Value::Null,
+        };
+        let effects = match method {
             "$show" => {
-                let options = arg_json(args, 1);
-                let title = options
-                    .get("title")
-                    .or_else(|| options.get("placeHolder"))
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
+                let instance = arg(0).as_u64().unwrap_or_default() as u32;
+                let options = arg(1);
                 push_log(
                     &self.log,
-                    format!("quick pick '{title}' has no window; reporting dismissal"),
+                    format!(
+                        "quick pick '{}' shown to the workbench",
+                        options
+                            .get("title")
+                            .or_else(|| options.get("placeHolder"))
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                    ),
                 );
-                Ok(Reply::Json(Value::Null))
+                self.quick.show_quick_pick(req, instance, &options)
+            }
+            "$setItems" => {
+                let instance = arg(0).as_u64().unwrap_or_default() as u32;
+                self.quick.set_items(instance, &arg(1))
+            }
+            "$setError" => {
+                let instance = arg(0).as_u64().unwrap_or_default() as u32;
+                push_log(
+                    &self.log,
+                    format!("quick pick {instance} failed: {}", error_text(&arg(1))),
+                );
+                self.quick.set_error(instance, &arg(1))
             }
             "$input" => {
-                push_log(&self.log, "input box has no window; reporting cancellation");
-                Ok(Reply::Json(Value::Null))
+                let options = arg(0);
+                let validate = arg(1).as_bool().unwrap_or(false);
+                push_log(
+                    &self.log,
+                    format!(
+                        "input box '{}' shown to the workbench",
+                        options
+                            .get("title")
+                            .or_else(|| options.get("prompt"))
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                    ),
+                );
+                self.quick.show_input(req, &options, validate)
             }
-            "$setItems" => Ok(Reply::Empty),
-            "$setError" => Ok(Reply::Empty),
-            "$createOrUpdate" => Ok(Reply::Empty),
-            "$dispose" => Ok(Reply::Empty),
-            "$showValidationMessage" => Ok(Reply::Empty),
-            _ => self.unanswered(MAIN_THREAD_QUICK_OPEN, method),
+            "$createOrUpdate" => self.quick.create_or_update(&arg(0)),
+            "$dispose" => self.quick.dispose(arg(0).as_u64().unwrap_or_default()),
+            _ => return HostOutcome::Reply(self.unanswered(MAIN_THREAD_QUICK_OPEN, method)),
+        };
+        self.execute_quick_effects(effects);
+        match method {
+            "$show" | "$input" => HostOutcome::Deferred,
+            _ => HostOutcome::Reply(Ok(Reply::Empty)),
         }
     }
 

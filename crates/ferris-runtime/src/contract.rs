@@ -445,6 +445,17 @@ pub trait Runtime: Send + Sync {
         Vec::new()
     }
 
+    /// Quick pick and input box changes the extension asked the workbench to
+    /// apply since the last call.
+    ///
+    /// The queue is drained: each update is returned once. Each show carries
+    /// the [`crate::quick_input::QuickInputPrompt`] the workbench answers
+    /// through, so a runtime that keeps the prompt can route the reader's
+    /// action back to the extension waiting on it.
+    fn take_quick_inputs(&self) -> Vec<crate::quick_input::QuickInputUpdate> {
+        Vec::new()
+    }
+
     /// Deliver any event the host queued for a subscriber.
     async fn pump(&self) -> Result<(), ExtensionError> {
         Ok(())
@@ -923,6 +934,10 @@ impl Runtime for LazyRuntime {
 
     fn take_editor_opens(&self) -> Vec<crate::editor::EditorOpen> {
         self.inner.take_editor_opens()
+    }
+
+    fn take_quick_inputs(&self) -> Vec<crate::quick_input::QuickInputUpdate> {
+        self.inner.take_quick_inputs()
     }
 
     /// Deliver an observe-hook batch to the wrapped runtime.

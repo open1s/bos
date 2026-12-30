@@ -21,6 +21,7 @@ pub mod hooks;
 pub mod mcp;
 #[cfg(feature = "process")]
 pub mod process;
+pub mod quick_input;
 mod resolve;
 pub mod surface_runtime;
 #[cfg(unix)]

@@ -884,6 +884,10 @@ pub(crate) struct Shell {
     pub(crate) note: Option<super::slash_palette::NoteKind>,
     /// The note editor's text engine, built once at launch.
     pub(crate) note_input: Entity<InputState>,
+    /// The extension quick inputs the shell draws over the window, and the
+    /// text engine of the card's field.
+    pub(crate) quick: super::quick_input::QuickInputOverlay,
+    pub(crate) quick_input: Entity<InputState>,
     /// The window height as of the last frame, which caps the palette's list at
     /// about 60% of the surface it opens over.
     pub(crate) viewport_h: f32,
@@ -1854,6 +1858,22 @@ impl Shell {
                 }
             },
         ));
+        // The extension quick input card: its field is the reader's way back to
+        // whatever promise the runtime is holding open.
+        let quick_input = cx.new(|cx| InputState::new(window, cx));
+        subs.push(cx.subscribe_in(
+            &quick_input,
+            window,
+            |this: &mut Shell,
+             _state: &Entity<InputState>,
+             event: &InputEvent,
+             _window: &mut Window,
+             cx: &mut Context<Shell>| match event {
+                InputEvent::Change => this.quick_input_edited(cx),
+                InputEvent::PressEnter { .. } => this.quick_input_accept(cx),
+                _ => {}
+            },
+        ));
         subs.push(cx.subscribe_in(
             &workspace_rename,
             window,
@@ -1913,6 +1933,25 @@ impl Shell {
             let Some(shell) = palette.upgrade() else {
                 return;
             };
+            if shell.read(cx).quick.is_open() {
+                match event.keystroke.key.as_str() {
+                    "escape" => {
+                        shell.update(cx, |this, cx| this.quick_input_cancel(window, cx));
+                        cx.stop_propagation();
+                    }
+                    "up" => {
+                        shell.update(cx, |this, cx| this.quick_input_move(-1, cx));
+                        cx.stop_propagation();
+                    }
+                    "down" => {
+                        shell.update(cx, |this, cx| this.quick_input_move(1, cx));
+                        cx.stop_propagation();
+                    }
+                    // Everything else belongs to the field the card focused.
+                    _ => {}
+                }
+                return;
+            }
             if shell.read(cx).image_lightbox.is_some() {
                 if event.keystroke.key.as_str() == "escape" {
                     shell.update(cx, |this, cx| {
@@ -2231,6 +2270,8 @@ impl Shell {
             slash: super::slash_palette::SlashPalette::default(),
             note: None,
             note_input,
+            quick: super::quick_input::QuickInputOverlay::default(),
+            quick_input,
             viewport_h: window.viewport_size().height.as_f32(),
             chat_drag: None,
             chat_hover: None,
@@ -2474,6 +2515,7 @@ impl Shell {
                     .update_in(cx, |this, window, cx| {
                         this.open_extension_opens(window, cx);
                         this.open_extension_diffs(cx);
+                        this.drain_extension_quick_inputs(window, cx);
                         // A generation published after the shell mounted its
                         // panels (a VS Code extension activating at startup,
                         // say) changes the panel list; the epoch says so
@@ -7789,6 +7831,7 @@ impl Render for Shell {
             .when_some(confirm_vault_delete, |root, confirm| root.child(confirm))
             .when_some(trash, |root, panel| root.child(panel))
             .when_some(image_lightbox, |root, lightbox| root.child(lightbox))
+            .when_some(self.render_quick_input(cx), |root, card| root.child(card))
             .when_some(
                 super::window_chrome::buttons(window, cx),
                 |root, buttons| root.child(buttons),

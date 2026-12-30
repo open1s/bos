@@ -40953,3 +40953,151 @@ fn enter_paints_the_user_row_before_the_turn_is_built(cx: &mut TestAppContext) {
         shell.update(cx, |shell, _| shell.state.stop(&id));
     });
 }
+
+/// An extension's quick input draws over the window as its own card, and the
+/// reader's keystrokes reach the prompt the runtime is holding open: typing is
+/// an edit, Enter accepts, Up/Down moves the active row and Escape dismisses.
+#[gpui::test]
+fn an_extension_quick_input_draws_over_the_window_and_answers_the_prompt(cx: &mut TestAppContext) {
+    use ferris_sdk::host_runtime::quick_input::{
+        QuickInputAction, QuickInputBridge, QuickInputEffect, QuickInputUpdate, QuickInputs,
+    };
+    init_test_app(cx);
+    let (harness, cx) = cx.add_window_view(move |window, cx| {
+        let mut state = state_with_turns("extension-quick-input", 1);
+        tests_pin_reference_defaults(&mut state);
+        let shell = cx.new(|cx| Shell::build_for_test(window, None, state, cx));
+        Harness { shell }
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let shell = cx.update(|_, cx| harness.read(cx).shell.clone());
+
+    let bridge = QuickInputBridge::default();
+    let mut inputs = QuickInputs::new(
+        bridge.clone(),
+        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    );
+    let mut prompt_id = 0;
+    for effect in inputs.show_input(
+        4,
+        &serde_json::json!({ "prompt": "Enter a name", "placeHolder": "name" }),
+        false,
+    ) {
+        if let QuickInputEffect::Publish(update) = effect {
+            if let QuickInputUpdate::Show(prompt) = &update {
+                prompt_id = prompt.id;
+            }
+            crate::extension::push_quick_input(update);
+        }
+    }
+    cx.update(|window, cx| {
+        shell.update(cx, |this, cx| this.drain_extension_quick_inputs(window, cx));
+        window.draw(cx).clear(cx);
+    });
+    assert!(
+        cx.debug_bounds("extension-quick-input").is_some(),
+        "the quick input card draws over the window"
+    );
+
+    cx.simulate_keystrokes("x");
+    assert_eq!(
+        bridge.take_answers(),
+        vec![(
+            prompt_id,
+            QuickInputAction::Edit {
+                value: "x".to_string()
+            }
+        )],
+        "typing reaches the runtime as an edit"
+    );
+    cx.simulate_keystrokes("enter");
+    assert_eq!(
+        bridge.take_answers(),
+        vec![(
+            prompt_id,
+            QuickInputAction::Accept {
+                value: "x".to_string(),
+                active: None,
+                selected: Vec::new(),
+            }
+        )],
+        "Enter accepts the typed text"
+    );
+
+    crate::extension::push_quick_input(QuickInputUpdate::Hide { id: prompt_id });
+    cx.update(|window, cx| {
+        shell.update(cx, |this, cx| this.drain_extension_quick_inputs(window, cx));
+        window.draw(cx).clear(cx);
+    });
+    assert!(
+        cx.debug_bounds("extension-quick-input").is_none(),
+        "hiding the prompt takes the card away"
+    );
+
+    // A picker: the rows arrive after the show, Down moves the active row and
+    // Escape dismisses it. With the right panel open the card centres over the
+    // conversation column, so the panel's own header and toolbar stay clear
+    // even on a narrow window.
+    resize_viewport(cx, 1000.0);
+    cx.update(|window, cx| {
+        shell.update(cx, |this, _cx| {
+            this.right.open = true;
+            this.right.tab = Some(crate::ui::right_panel::RightTab::Files);
+        });
+        window.draw(cx).clear(cx);
+    });
+    let mut pick_effects = inputs.show_quick_pick(
+        5,
+        1,
+        &serde_json::json!({ "placeHolder": "Select a branch" }),
+    );
+    pick_effects.extend(inputs.set_items(
+        1,
+        &serde_json::json!([
+            { "handle": 0, "label": "main", "detail": "abc1234 — First change" },
+            { "handle": 1, "label": "feature", "detail": "def5678 — Second change" },
+        ]),
+    ));
+    let mut pick_id = 0;
+    for effect in pick_effects {
+        if let QuickInputEffect::Publish(update) = effect {
+            if let QuickInputUpdate::Show(prompt) = &update {
+                pick_id = prompt.id;
+            }
+            crate::extension::push_quick_input(update);
+        }
+    }
+    cx.update(|window, cx| {
+        shell.update(cx, |this, cx| this.drain_extension_quick_inputs(window, cx));
+        window.draw(cx).clear(cx);
+    });
+    let card = cx
+        .debug_bounds("extension-quick-input")
+        .expect("the card draws with the panel open");
+    let panel = cx.debug_bounds("right-panel").expect("the right panel");
+    assert!(
+        card.origin.x + card.size.width <= panel.origin.x,
+        "the card stays over the conversation column: card {:?}, panel starts at {:?}",
+        card,
+        panel.origin.x
+    );
+    cx.simulate_keystrokes("down");
+    assert_eq!(
+        bridge.take_answers(),
+        vec![(pick_id, QuickInputAction::Active { handle: 1 })],
+        "Down moves the active row"
+    );
+    cx.simulate_keystrokes("escape");
+    assert_eq!(
+        bridge.take_answers(),
+        vec![(pick_id, QuickInputAction::Cancel)],
+        "Escape dismisses the picker"
+    );
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+    assert!(
+        cx.debug_bounds("extension-quick-input").is_none(),
+        "the dismissed picker is gone"
+    );
+}
