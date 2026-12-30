@@ -1421,6 +1421,7 @@ impl ProcessRuntime {
                     "extensionId": self.extension.as_str(),
                     "host": { "name": "bsh", "version": HOST_VERSION },
                     "config": self.config,
+                    "workspace": self.workspace.as_ref().map(|path| path.display().to_string()),
                     "token": session.token.clone(),
                 }),
                 HANDSHAKE_MS,

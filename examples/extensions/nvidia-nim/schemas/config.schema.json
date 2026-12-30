@@ -1,0 +1,97 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "NVIDIA NIM Media configuration",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "api_key": {
+      "type": "string",
+      "description": "NVIDIA API key. Leave empty to use api_key_file or the api_key_env environment variable."
+    },
+    "api_key_env": {
+      "type": "string",
+      "description": "Environment variable consulted when api_key is empty."
+    },
+    "api_key_file": {
+      "type": "string",
+      "description": "Optional file containing the API key. Relative paths resolve against the workspace."
+    },
+    "base_url": {
+      "type": "string",
+      "description": "NVIDIA API base URL; point it at a self-hosted NIM gateway if needed."
+    },
+    "image_model": {
+      "type": "string",
+      "description": "Hosted image model: black-forest-labs/flux.1-dev, black-forest-labs/flux.1-schnell, nvidia/cosmos3-nano or another compatible model."
+    },
+    "image_width": {
+      "type": "integer",
+      "minimum": 256,
+      "maximum": 2048
+    },
+    "image_height": {
+      "type": "integer",
+      "minimum": 256,
+      "maximum": 2048
+    },
+    "image_steps": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 100
+    },
+    "image_cfg_scale": {
+      "type": "number",
+      "minimum": 1,
+      "maximum": 20
+    },
+    "image_resolution": {
+      "type": "string",
+      "description": "Cosmos3 image resolution token, for example 720_1_1."
+    },
+    "video_model": {
+      "type": "string",
+      "description": "Hosted video model; nvidia/cosmos3-nano is supported by this package."
+    },
+    "video_resolution": {
+      "type": "string"
+    },
+    "video_frames": {
+      "type": "integer",
+      "minimum": 25,
+      "maximum": 397
+    },
+    "video_fps": {
+      "type": "number",
+      "minimum": 1,
+      "maximum": 60
+    },
+    "video_steps": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 100
+    },
+    "video_guidance": {
+      "type": "number",
+      "minimum": 1,
+      "maximum": 7
+    },
+    "image_timeout_seconds": {
+      "type": "integer",
+      "minimum": 10,
+      "maximum": 590
+    },
+    "video_timeout_seconds": {
+      "type": "integer",
+      "minimum": 10,
+      "maximum": 590
+    },
+    "save_outputs": {
+      "type": "boolean",
+      "description": "Also save generated media under output_dir when the workspace is open and workspace.write is granted."
+    },
+    "output_dir": {
+      "type": "string",
+      "description": "Workspace-relative directory used for saved media."
+    }
+  }
+}

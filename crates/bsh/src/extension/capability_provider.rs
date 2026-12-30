@@ -3,9 +3,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use async_trait::async_trait;
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
 
 use agent::capability::descriptor::validate_descriptor;
 use agent::capability::events::{EventError, EventSink, InvocationEvent};
@@ -24,6 +28,8 @@ use ferris_sdk::host_runtime::contract::{
     CapabilityEventObserver, CapabilityRuntimeCall, CapabilityRuntimeContext,
 };
 use ferris_sdk::types::{ExtensionError, ExtensionId, TrustLevel};
+
+use super::errors::ToToolError;
 
 /// One capability provider contribution validated from the manifest and its
 /// descriptor document, before generation ownership is applied.
@@ -821,6 +827,371 @@ fn map_runtime_error(error: ExtensionError, capability: CapabilityId) -> Capabil
     }
 }
 
+/// Turn a capability provider output into the model/tool boundary shape while
+/// keeping large media in the host artifact service. Small images are also
+/// rendered inline so the transcript can show them; videos stay artifacts.
+fn capability_output_value(
+    output: &CapabilityOutput,
+    provider: &FerrisCapabilityProvider,
+    context: &InvocationContext,
+    max_output_bytes: u64,
+) -> serde_json::Value {
+    let mut content = Vec::new();
+    let mut structured = output.structured.clone();
+    let mut artifacts = Vec::new();
+    let mut inline_budget = max_output_bytes.min(4 * 1024 * 1024) as usize;
+    for part in &output.content {
+        match part {
+            CapabilityContent::Text { text } => {
+                content.push(serde_json::json!({ "type": "text", "text": text }));
+            }
+            CapabilityContent::Json { value } => {
+                if structured.is_none() {
+                    structured = Some(value.clone());
+                }
+                content.push(serde_json::json!({
+                    "type": "text",
+                    "text": value.to_string(),
+                }));
+            }
+            CapabilityContent::File {
+                name,
+                media_type,
+                data,
+            } => {
+                content.push(serde_json::json!({
+                    "type": "resource",
+                    "name": name,
+                    "mimeType": media_type,
+                    "data": data,
+                }));
+            }
+            CapabilityContent::Image {
+                media_type,
+                data,
+                alt,
+            } => {
+                content.push(serde_json::json!({
+                    "type": "image",
+                    "mimeType": media_type,
+                    "data": data,
+                    "alt": alt,
+                }));
+            }
+            CapabilityContent::Artifact { artifact } => {
+                let reference = artifact.as_ref();
+                let mut metadata = serde_json::to_value(reference).unwrap_or_default();
+                if let Ok(bytes) = provider.artifacts().read_bytes(&reference.id, context) {
+                    if let Some(object) = metadata.as_object_mut() {
+                        object.insert("bytes".to_string(), serde_json::json!(bytes.len()));
+                    }
+                    if reference.media_type.starts_with("image/") {
+                        let encoded_len = bytes.len().saturating_mul(4) / 3 + 4;
+                        if encoded_len <= inline_budget {
+                            inline_budget = inline_budget.saturating_sub(encoded_len);
+                            content.push(serde_json::json!({
+                                "type": "image",
+                                "mimeType": reference.media_type,
+                                "data": BASE64.encode(&bytes),
+                                "alt": reference
+                                    .display_name
+                                    .clone()
+                                    .unwrap_or_else(|| "generated image".to_string()),
+                            }));
+                        }
+                    }
+                    content.push(serde_json::json!({
+                        "type": "text",
+                        "text": format!(
+                            "artifact {} ({}, {} bytes)",
+                            reference.id,
+                            reference.media_type,
+                            bytes.len()
+                        ),
+                    }));
+                } else {
+                    content.push(serde_json::json!({
+                        "type": "text",
+                        "text": format!("artifact {} ({})", reference.id, reference.media_type),
+                    }));
+                }
+                artifacts.push(metadata);
+            }
+        }
+    }
+    let mut result = serde_json::json!({ "content": content });
+    let mut structured = structured.unwrap_or(serde_json::Value::Null);
+    if !artifacts.is_empty() {
+        if !structured.is_object() {
+            structured = serde_json::json!({ "structured": structured });
+        }
+        if let Some(object) = structured.as_object_mut() {
+            object.insert("artifacts".to_string(), serde_json::Value::Array(artifacts));
+        }
+    }
+    if !structured.is_null() {
+        result["structuredContent"] = structured;
+    }
+    result
+}
+
+/// One published capability exposed as a model-callable asynchronous tool.
+///
+/// Dispatch goes through the generation-owned [`FerrisCapabilityProvider`],
+/// so the same policy, limits, event sink, cancellation and artifact checks
+/// apply whether the capability is reached from the agent or a workspace.
+pub(crate) struct CapabilityProviderTool {
+    provider: Arc<FerrisCapabilityProvider>,
+    descriptor: CapabilityDescriptor,
+    owner: ExtensionId,
+    trust: TrustLevel,
+    policy: Arc<ferris_sdk::capability::PolicyEngine>,
+    workspace: Option<std::path::PathBuf>,
+    timeout_ms: u64,
+    max_output_bytes: u64,
+    active: Arc<AtomicBool>,
+    calls: Arc<super::agent::CallTracker>,
+    metadata: react::tool::ToolMetadata,
+    generation_id: ferris_sdk::GenerationId,
+}
+
+impl CapabilityProviderTool {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        provider: Arc<FerrisCapabilityProvider>,
+        descriptor: CapabilityDescriptor,
+        owner: ExtensionId,
+        trust: TrustLevel,
+        policy: Arc<ferris_sdk::capability::PolicyEngine>,
+        workspace: Option<std::path::PathBuf>,
+        timeout_ms: u64,
+        max_output_bytes: u64,
+        active: Arc<AtomicBool>,
+        calls: Arc<super::agent::CallTracker>,
+        generation_id: ferris_sdk::GenerationId,
+    ) -> Self {
+        let mut metadata = react::tool::ToolMetadata::new()
+            .with_version(descriptor.version.to_string())
+            .with_risk(descriptor.risk.as_str())
+            .with_side_effects(descriptor.side_effects.iter().map(|effect| effect.as_str()))
+            .with_permissions(
+                descriptor
+                    .permissions
+                    .iter()
+                    .map(|permission| permission.as_str()),
+            )
+            .with_capability(descriptor.id.to_string(), descriptor.version.to_string())
+            .with_provider(provider.id().to_string())
+            .with_category("capability");
+        if let Some(timeout) = descriptor.limits.timeout_ms {
+            metadata = metadata.with_timeout_ms(timeout);
+        }
+        if let Some(max) = descriptor.limits.max_output_bytes {
+            metadata = metadata.with_max_output_bytes(max);
+        }
+        Self {
+            provider,
+            descriptor,
+            owner,
+            trust,
+            policy,
+            workspace,
+            timeout_ms,
+            max_output_bytes,
+            active,
+            calls,
+            metadata,
+            generation_id,
+        }
+    }
+
+    async fn invoke(
+        &self,
+        arguments: &serde_json::Value,
+        call_id: Option<&str>,
+    ) -> Result<serde_json::Value, agent::tools::ToolError> {
+        if !self.active.load(Ordering::SeqCst) {
+            return Err(agent::tools::ToolError::Failed(format!(
+                "capability provider has been revoked or is not published (generation {})",
+                self.generation_id
+            )));
+        }
+        let call_id = call_id
+            .map(str::to_string)
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        let Some(token) = self.calls.admit(&call_id).await else {
+            return Err(agent::tools::ToolError::Failed(
+                "capability provider is not accepting calls".to_string(),
+            ));
+        };
+        struct Guard<'a> {
+            calls: &'a Arc<super::agent::CallTracker>,
+            id: String,
+        }
+        impl Drop for Guard<'_> {
+            fn drop(&mut self) {
+                self.calls.finish(&self.id);
+            }
+        }
+        let _guard = Guard {
+            calls: &self.calls,
+            id: call_id.clone(),
+        };
+        let scope = ferris_sdk::capability::call_scope(arguments, self.workspace.as_deref());
+        let permissions: Vec<ferris_sdk::capability::Capability> = self
+            .descriptor
+            .permissions
+            .iter()
+            .filter_map(|permission| {
+                permission
+                    .as_str()
+                    .split(':')
+                    .next()
+                    .and_then(|base| base.parse().ok())
+            })
+            .collect();
+        if let Err(error) = ferris_sdk::capability::authorize_each(
+            &self.policy,
+            self.owner.as_str(),
+            self.trust,
+            &permissions,
+            &scope,
+        ) {
+            return Err(error.to_tool_error());
+        }
+        let workspace = agent::capability::WorkspaceId::new("ws:extension")
+            .expect("the extension workspace id is valid");
+        let timeout_ms = self
+            .descriptor
+            .limits
+            .timeout_ms
+            .unwrap_or(self.timeout_ms)
+            .min(self.timeout_ms.max(1));
+        let invocation = InvocationId::new(call_id.clone());
+        let context = InvocationContext::local(
+            invocation.clone(),
+            Principal::Local {
+                session: "extension".to_string(),
+                preset: "capability-provider".to_string(),
+            },
+            workspace,
+        );
+        let mut context = context;
+        context.deadline = Some(std::time::Instant::now() + Duration::from_millis(timeout_ms));
+        let sink = EventSink::new(invocation.clone());
+        let call = CapabilityCall {
+            capability: &self.descriptor.id,
+            operation: None,
+            input: arguments.clone(),
+            context: &context,
+        };
+        let invoke = self.provider.invoke_with_events(call, &sink);
+        tokio::pin!(invoke);
+        let cancelled = async {
+            while !token.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let outcome = tokio::select! {
+            result = &mut invoke => result,
+            _ = cancelled => {
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(500),
+                    self.provider.cancel(&invocation),
+                ).await;
+                return Err(agent::tools::ToolError::cancelled(
+                    "the capability invocation was cancelled",
+                ));
+            }
+            _ = tokio::time::sleep(Duration::from_millis(timeout_ms.max(1))) => {
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(500),
+                    self.provider.cancel(&invocation),
+                ).await;
+                return Err(agent::tools::ToolError::Timeout(format!(
+                    "capability {} exceeded its {timeout_ms} ms deadline",
+                    self.descriptor.id
+                )));
+            }
+        };
+        match outcome {
+            Ok(output) => {
+                let value = capability_output_value(
+                    &output,
+                    &self.provider,
+                    &context,
+                    self.max_output_bytes,
+                );
+                let bytes = serde_json::to_vec(&value)
+                    .map(|value| value.len())
+                    .unwrap_or(0);
+                if bytes as u64 > self.max_output_bytes {
+                    return Err(agent::tools::ToolError::Failed(format!(
+                        "capability result is {bytes} bytes; ceiling is {}",
+                        self.max_output_bytes
+                    )));
+                }
+                super::host::record_tool_call(0, bytes as u64, true);
+                Ok(value)
+            }
+            Err(error) => {
+                super::host::record_tool_call(0, 0, false);
+                Err(agent::capabilities::to_tool_error(error))
+            }
+        }
+    }
+}
+
+#[async_trait]
+impl react::tool::registry::AsyncTool for CapabilityProviderTool {
+    fn name(&self) -> &str {
+        self.descriptor.surface.as_str()
+    }
+
+    fn description(&self) -> String {
+        self.descriptor.description.clone()
+    }
+
+    fn category(&self) -> String {
+        "capability".to_string()
+    }
+
+    fn json_schema(&self) -> serde_json::Value {
+        self.descriptor.input_schema.clone()
+    }
+
+    fn metadata(&self) -> Option<&react::tool::ToolMetadata> {
+        Some(&self.metadata)
+    }
+
+    fn supports_streaming(&self) -> bool {
+        self.descriptor.supports.streaming
+    }
+
+    fn is_cancelable(&self) -> bool {
+        self.descriptor.supports.cancellation
+    }
+
+    fn cancel(&self, call_id: &str) {
+        let _ = self.calls.cancel(call_id);
+    }
+
+    async fn run(
+        &self,
+        input: &serde_json::Value,
+    ) -> Result<serde_json::Value, agent::tools::ToolError> {
+        self.invoke(input, None).await
+    }
+
+    async fn run_with_call_id(
+        &self,
+        input: &serde_json::Value,
+        call_id: &str,
+    ) -> Result<serde_json::Value, agent::tools::ToolError> {
+        self.invoke(input, Some(call_id)).await
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1249,6 +1620,100 @@ mod tests {
             provider.artifacts().read_bytes(&artifact.id, &stranger),
             Err(agent::capability::ArtifactError::Unauthorized { .. })
         ));
+    }
+
+    #[tokio::test]
+    async fn a_provider_capability_is_exposed_as_a_policy_checked_tool() {
+        use ferris_sdk::capability::{Capability, GrantScope, PolicyEngine, PolicyMode};
+        let runtime = Arc::new(RecordingRuntime::default());
+        let decl = descriptor("image");
+        *runtime.descriptors.lock().unwrap() = vec![serde_json::to_value(&decl).unwrap()];
+        *runtime.output.lock().unwrap() =
+            serde_json::to_value(CapabilityOutput::text("done")).unwrap();
+        let generation = Generation::new(ExtensionId::parse("com.example.images").unwrap());
+        let provider = build_providers(
+            generation.clone(),
+            &[ContributedCapabilityProvider {
+                contribution_id: "image".to_string(),
+                handler: "image".to_string(),
+                display_name: "Image".to_string(),
+                description: "Images".to_string(),
+                descriptors: vec![decl],
+            }],
+            runtime as Arc<dyn Runtime>,
+            &ExtensionId::parse("com.example.images").unwrap(),
+            None,
+            TrustLevel::Local,
+        )[0]
+        .clone();
+        let scratch = std::env::temp_dir().join(format!(
+            "bsh-provider-tool-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or_default()
+        ));
+        std::fs::create_dir_all(&scratch).expect("scratch");
+        let policy = Arc::new(
+            PolicyEngine::open(
+                scratch.join("grants.toml"),
+                scratch.join("audit.jsonl"),
+                PolicyMode::Enforce,
+            )
+            .expect("policy"),
+        );
+        policy
+            .grant(
+                "com.example.images",
+                Capability::NetworkHttp,
+                GrantScope::Any,
+                None,
+            )
+            .expect("grant");
+        let tool = CapabilityProviderTool::new(
+            Arc::clone(&provider),
+            provider.descriptors()[0].clone(),
+            ExtensionId::parse("com.example.images").unwrap(),
+            TrustLevel::Local,
+            policy,
+            None,
+            5_000,
+            1_048_576,
+            Arc::new(AtomicBool::new(true)),
+            crate::extension::agent::CallTracker::new(4),
+            generation.id(),
+        );
+        let result = react::tool::registry::AsyncTool::run(&tool, &json!({ "prompt": "a cat" }))
+            .await
+            .expect("tool run");
+        assert_eq!(
+            result["content"][0]["text"].as_str(),
+            Some("done"),
+            "{result}"
+        );
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    #[tokio::test]
+    async fn the_nvidia_nim_package_handshakes_through_the_process_runtime() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../examples/extensions/nvidia-nim")
+            .canonicalize()
+            .expect("example package");
+        let manifest = ferris_sdk::manifest_v2::load_package_manifest(&root).expect("manifest");
+        let providers = load_capability_providers(&manifest, &root).expect("providers");
+        assert_eq!(providers.len(), 1);
+        assert_eq!(providers[0].descriptors.len(), 2);
+        let runtime = Arc::new(
+            ferris_sdk::host_runtime::process::ProcessRuntime::new(&manifest, &root)
+                .expect("process runtime"),
+        );
+        let dyn_runtime: Arc<dyn Runtime> = runtime.clone() as Arc<dyn Runtime>;
+        validate_provider_handshake(&dyn_runtime, &providers)
+            .await
+            .expect("handshake");
+        runtime.shutdown().await.expect("shutdown");
     }
 
     #[tokio::test]

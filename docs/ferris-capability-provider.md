@@ -152,6 +152,23 @@ invocations through `WorkspaceRuntime`. Events are ordered, bounded and carry
 one terminal outcome. Cancellation reaches the exact invocation and deadlines
 trigger bounded cancellation.
 
+## Using providers from the agent
+
+BSH projects each published capability-provider descriptor into a model-facing
+tool named after its `surface` (for example `nvidia_image` and `nvidia_video`
+in `examples/extensions/nvidia-nim`). Calls go through the same
+generation-owned `FerrisCapabilityProvider`, policy checks, descriptor schema
+validation, event sink, cancellation/deadline path and host Artifact Service as
+workspace invocation. Small image artifacts are rendered inline in the
+transcript; large image/video outputs remain `ArtifactRef`s and can be saved
+under the workspace when the extension declares and is granted
+`workspace.write`.
+
+A complete NVIDIA NIM example with HTTP client, configuration schema and
+Process tests lives under `examples/extensions/nvidia-nim` in this repository.
+See `examples/extensions/nvidia-nim/README.md` for install, grant, config and
+usage.
+
 ## Python (Process)
 
 `sdk/python/ferris_capability.py` implements the Process protocol client:

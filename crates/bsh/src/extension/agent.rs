@@ -269,7 +269,7 @@ struct CallState {
 }
 
 impl CallTracker {
-    fn new(limit: usize) -> Arc<Self> {
+    pub(crate) fn new(limit: usize) -> Arc<Self> {
         Arc::new(Self {
             state: std::sync::Mutex::new(CallState {
                 calls: std::collections::HashMap::new(),
@@ -283,7 +283,7 @@ impl CallTracker {
     }
 
     /// Admit one call, or return None when the lease has been revoked.
-    async fn admit(&self, call_id: &str) -> Option<Arc<AtomicBool>> {
+    pub(crate) async fn admit(&self, call_id: &str) -> Option<Arc<AtomicBool>> {
         loop {
             let notified = self.changed.notified();
             tokio::pin!(notified);
@@ -307,7 +307,7 @@ impl CallTracker {
     }
 
     /// Remove a finished call and wake an admission or drain waiter.
-    fn finish(&self, call_id: &str) {
+    pub(crate) fn finish(&self, call_id: &str) {
         if let Ok(mut state) = self.state.lock() {
             state.calls.remove(call_id);
         }
@@ -315,7 +315,7 @@ impl CallTracker {
     }
 
     /// Signal one call. Returns false when the call already finished.
-    fn cancel(&self, call_id: &str) -> bool {
+    pub(crate) fn cancel(&self, call_id: &str) -> bool {
         let token = self
             .state
             .lock()
@@ -1090,6 +1090,14 @@ impl PreparedBshContributions {
         let active = Arc::new(AtomicBool::new(false));
         let calls = CallTracker::new(contributed.max_concurrent_calls);
         let dispatch = crate::extension::dispatcher();
+        let capability_providers = super::capability_provider::build_providers(
+            generation.clone(),
+            &contributed.capability_providers,
+            Arc::clone(&contributed.runtime),
+            &contributed.extension,
+            contributed.workspace.as_deref(),
+            contributed.trust,
+        );
         let mut tool_contributions = Vec::with_capacity(contributed.tools.len());
         let mut tool_names = Vec::with_capacity(contributed.tools.len() * 2);
         for descriptor in &contributed.tools {
@@ -1108,6 +1116,26 @@ impl PreparedBshContributions {
             tool_names.push(descriptor.id.as_str().to_string());
             let handle: Arc<dyn react::tool::registry::AsyncTool> = Arc::new(tool);
             tool_contributions.push(AgentToolContribution::new(handle));
+        }
+        for provider in &capability_providers {
+            for descriptor in provider.descriptors() {
+                let tool = super::capability_provider::CapabilityProviderTool::new(
+                    Arc::clone(provider),
+                    descriptor.clone(),
+                    contributed.extension.clone(),
+                    contributed.trust,
+                    Arc::clone(&policy),
+                    contributed.workspace.clone(),
+                    contributed.timeout_ms,
+                    contributed.max_output_bytes,
+                    Arc::clone(&active),
+                    Arc::clone(&calls),
+                    generation.id(),
+                );
+                tool_names.push(descriptor.surface.as_str().to_string());
+                let handle: Arc<dyn react::tool::registry::AsyncTool> = Arc::new(tool);
+                tool_contributions.push(AgentToolContribution::new(handle));
+            }
         }
 
         let commands = contributed
@@ -1261,15 +1289,6 @@ impl PreparedBshContributions {
             enabled: true,
             error: None,
         };
-
-        let capability_providers = super::capability_provider::build_providers(
-            generation.clone(),
-            &contributed.capability_providers,
-            Arc::clone(&contributed.runtime),
-            &contributed.extension,
-            contributed.workspace.as_deref(),
-            contributed.trust,
-        );
 
         Ok(Self {
             generation,
@@ -1432,6 +1451,17 @@ fn validate_public_names(contributed: &Contributed) -> Result<(), PreparedBshCon
             .panels
             .iter()
             .map(|item| (contributed.extension.qualify(&item.id), "panel")),
+    );
+    names.extend(
+        contributed
+            .capability_providers
+            .iter()
+            .flat_map(|provider| {
+                provider
+                    .descriptors
+                    .iter()
+                    .map(|descriptor| (descriptor.surface.as_str().to_owned(), "capability"))
+            }),
     );
     validate_public_name_claims(names)
 }

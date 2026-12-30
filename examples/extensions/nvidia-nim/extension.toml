@@ -1,0 +1,80 @@
+schema_version = "2.0"
+
+[extension]
+id = "com.open1s.nvidia-nim"
+name = "NVIDIA NIM Media"
+version = "1.0.0"
+description = "Image and video generation through NVIDIA NIM hosted endpoints"
+authors = ["open1s"]
+license = "MIT"
+repository = "https://github.com/open1s/bsh_extensions"
+homepage = "https://github.com/open1s/bsh_extensions"
+
+[compatibility]
+host = ">=3.0.2, <5.0.0"
+extension_api = "^1.0"
+
+[runtime]
+kind = "process"
+
+[runtime.config]
+args = ["-B", "server.py"]
+entry = "python3"
+protocol = "jsonrpc-2.0"
+startup = "on-demand"
+
+[runtime.config.env]
+PYTHONDONTWRITEBYTECODE = "1"
+
+[capabilities]
+required = [
+    "process.execute",
+    "network.http",
+    "workspace.write",
+]
+
+[[contribution]]
+kind = "capability-provider"
+id = "nvidia-nim"
+
+[contribution.payload]
+descriptor = "providers/media.json"
+handler = "media"
+protocol = "1"
+
+[configuration]
+schema = "schemas/config.schema.json"
+
+[configuration.defaults]
+api_key = ""
+api_key_env = "NVIDIA_API_KEY"
+api_key_file = ""
+base_url = "https://ai.api.nvidia.com"
+image_model = "black-forest-labs/flux.1-dev"
+image_width = 1024
+image_height = 1024
+image_steps = 50
+image_cfg_scale = 3.5
+image_resolution = "720_1_1"
+video_model = "nvidia/cosmos3-nano"
+video_resolution = "480_16_9"
+video_frames = 25
+video_fps = 24
+video_steps = 35
+video_guidance = 6.0
+image_timeout_seconds = 180
+video_timeout_seconds = 540
+save_outputs = true
+output_dir = "generated/nvidia-nim"
+
+[resources]
+max_memory_mb = 512
+max_execution_ms = 600000
+max_concurrent_calls = 2
+max_output_bytes = 8388608
+
+[dependencies]
+
+[services]
+provides = []
+requires = []

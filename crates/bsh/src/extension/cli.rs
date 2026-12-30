@@ -1154,7 +1154,7 @@ fn command_sign(args: &[String]) -> Result<i32, String> {
 fn command_verify(args: &[String], root: Option<PathBuf>) -> Result<i32, String> {
     let path = PathBuf::from(one_argument(args, "bsh ext verify <path>")?);
     let manifest =
-        ferris_sdk::core_manifest::Manifest::load(&path).map_err(|error| error.to_string())?;
+        ferris_sdk::manifest_v2::load_package_manifest(&path).map_err(|error| error.to_string())?;
     let hash = package_hash(&path).map_err(|error| error.to_string())?;
     let store = ExtensionStore::open(config(root).root).map_err(|error| error.to_string())?;
     let trust = TrustStore::load(store.trust_path()).map_err(|error| error.to_string())?;
@@ -1678,7 +1678,7 @@ fn command_config(args: &[String], root: Option<PathBuf>) -> Result<i32, String>
         })
         .ok_or_else(|| format!("{id} is not installed"))?;
     let package_root = store.installed_root().join(id.as_str()).join(&version);
-    let manifest = ferris_sdk::core_manifest::Manifest::load(&package_root)
+    let manifest = ferris_sdk::manifest_v2::load_package_manifest(&package_root)
         .map_err(|error| error.to_string())?;
     let data_root = store.data_dir(&id);
     let action = args.get(1).map(String::as_str);

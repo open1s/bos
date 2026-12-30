@@ -1,0 +1,220 @@
+{
+  "provider": "nvidia-nim",
+  "display_name": "NVIDIA NIM Media",
+  "description": "Image and video generation through NVIDIA NIM hosted endpoints",
+  "capabilities": [
+    {
+      "id": {
+        "provider": "nvidia-nim",
+        "name": "ai.image.generate"
+      },
+      "version": "1.0.0",
+      "version_source": "declared",
+      "kind": "tool",
+      "display_name": "NVIDIA NIM Image Generation",
+      "description": "Generate an image from a text prompt using an NVIDIA NIM hosted endpoint (FLUX by default, or Cosmos3 text2image). Returns a host-managed image artifact and, when a workspace is open and workspace.write is granted, saves the image under the configured output directory.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "prompt": {
+            "type": "string",
+            "description": "What to draw. Be descriptive; include subject, setting, style and lighting."
+          },
+          "negative_prompt": {
+            "type": "string",
+            "description": "Things to avoid (used by models that support negative prompts)."
+          },
+          "width": {
+            "type": "integer",
+            "minimum": 256,
+            "maximum": 2048,
+            "description": "Image width in pixels. FLUX accepts 768..1344 in 64-pixel steps (default 1024)."
+          },
+          "height": {
+            "type": "integer",
+            "minimum": 256,
+            "maximum": 2048,
+            "description": "Image height in pixels. FLUX accepts 768..1344 in 64-pixel steps (default 1024)."
+          },
+          "resolution": {
+            "type": "string",
+            "description": "Cosmos3 resolution token such as 480_1_1 or 720_16_9; ignored by FLUX models."
+          },
+          "steps": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100,
+            "description": "Diffusion steps (FLUX 5..100)."
+          },
+          "cfg_scale": {
+            "type": "number",
+            "minimum": 1,
+            "maximum": 20,
+            "description": "Prompt guidance scale."
+          },
+          "seed": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 4294967295,
+            "description": "Random seed; 0 chooses a fresh seed."
+          },
+          "model": {
+            "type": "string",
+            "description": "Override the configured image_model for this call."
+          },
+          "save_to": {
+            "type": "string",
+            "description": "Optional workspace-relative file path for the generated image."
+          }
+        },
+        "required": ["prompt"],
+        "additionalProperties": false
+      },
+      "output": {
+        "content_types": ["image/jpeg", "image/png"],
+        "schema": null
+      },
+      "permissions": ["network.http", "workspace.write"],
+      "side_effects": ["network", "write"],
+      "risk": "medium",
+      "limits": {
+        "timeout_ms": 300000,
+        "max_input_bytes": 1000000,
+        "max_output_bytes": 16777216,
+        "max_concurrency": 2
+      },
+      "supports": {
+        "streaming": false,
+        "cancellation": true,
+        "progress": true,
+        "jobs": false
+      },
+      "surface": "nvidia_image",
+      "visibility": "granted"
+    },
+    {
+      "id": {
+        "provider": "nvidia-nim",
+        "name": "ai.video.generate"
+      },
+      "version": "1.0.0",
+      "version_source": "declared",
+      "kind": "tool",
+      "display_name": "NVIDIA NIM Video Generation",
+      "description": "Generate a short MP4 video from a text prompt or from a reference image using NVIDIA Cosmos3 Nano NIM. Returns a host-managed video artifact and, when a workspace is open and workspace.write is granted, saves the MP4 under the configured output directory.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "prompt": {
+            "type": "string",
+            "description": "What happens in the video. Required for text2video; optional but recommended for image2video."
+          },
+          "negative_prompt": {
+            "type": "string",
+            "description": "Content to avoid."
+          },
+          "mode": {
+            "type": "string",
+            "enum": ["text2video", "image2video"],
+            "description": "Generation mode; inferred from image inputs when omitted."
+          },
+          "resolution": {
+            "type": "string",
+            "enum": [
+              "256",
+              "256_16_9",
+              "256_1_1",
+              "256_9_16",
+              "256_4_3",
+              "256_3_4",
+              "480",
+              "480_16_9",
+              "480_1_1",
+              "480_9_16",
+              "480_4_3",
+              "480_3_4",
+              "720",
+              "720_16_9",
+              "720_1_1",
+              "720_9_16",
+              "720_4_3",
+              "720_3_4"
+            ],
+            "description": "Resolution tier and aspect: tier 256/480/720 with optional aspect 16_9, 1_1, 9_16, 4_3 or 3_4."
+          },
+          "num_frames": {
+            "type": "integer",
+            "minimum": 25,
+            "maximum": 397,
+            "description": "Frames to generate; max 397 at 256p, 297 at 480p, 197 at 720p."
+          },
+          "fps": {
+            "type": "number",
+            "minimum": 1,
+            "maximum": 60,
+            "description": "Frames per second (default 24)."
+          },
+          "num_inference_steps": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100,
+            "description": "Diffusion steps (default 35)."
+          },
+          "guidance_scale": {
+            "type": "number",
+            "minimum": 1,
+            "maximum": 7,
+            "description": "Guidance scale (default 6)."
+          },
+          "flow_shift": {
+            "type": "number",
+            "description": "Flow shift (default 10)."
+          },
+          "input_reference": {
+            "type": "string",
+            "description": "Image data URI or public HTTP(S) URL used as the first frame for image2video."
+          },
+          "image_url": {
+            "type": "string",
+            "description": "Public HTTP(S) URL of the first frame."
+          },
+          "image_base64": {
+            "type": "string",
+            "description": "Base64 image bytes (without data URI prefix) for the first frame."
+          },
+          "image_artifact_id": {
+            "type": "string",
+            "description": "Host artifact id of an image to use as the first frame."
+          },
+          "save_to": {
+            "type": "string",
+            "description": "Optional workspace-relative file path for the generated MP4."
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      },
+      "output": {
+        "content_types": ["video/mp4"],
+        "schema": null
+      },
+      "permissions": ["network.http", "workspace.write"],
+      "side_effects": ["network", "write"],
+      "risk": "medium",
+      "limits": {
+        "timeout_ms": 590000,
+        "max_input_bytes": 30000000,
+        "max_output_bytes": 16777216,
+        "max_concurrency": 2
+      },
+      "supports": {
+        "streaming": false,
+        "cancellation": true,
+        "progress": true,
+        "jobs": false
+      },
+      "surface": "nvidia_video",
+      "visibility": "granted"
+    }
+  ]
+}

@@ -656,12 +656,6 @@ fn build_snapshot(
                 .iter()
                 .map(|tool| (tool.name().to_owned(), "tool")),
         );
-        names.extend(candidate.capability_providers.iter().flat_map(|provider| {
-            provider
-                .descriptors()
-                .iter()
-                .map(|descriptor| (descriptor.surface.as_str().to_owned(), "capability"))
-        }));
         if agent_visible.contains(&candidate.generation_id()) {
             tools.extend(candidate.agent.tools().iter().cloned());
             prompt_fragments.extend(candidate.agent.prompt_fragments().iter().cloned());

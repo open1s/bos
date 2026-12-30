@@ -53,6 +53,10 @@ from typing import Any, Callable, Optional
 PROTOCOL_VERSION = "1"
 
 
+class ProviderCancelled(RuntimeError):
+    """Raised by a provider handler when its invocation was cancelled."""
+
+
 class CapabilityEventSink:
     """Bounded event and host-artifact helper for one invocation."""
 
@@ -143,6 +147,10 @@ class CapabilityEventSink:
 class CapabilityProvider:
     """Override these methods to expose one or more capability descriptors."""
 
+    def configure(self, config: dict, workspace: Optional[str]) -> None:
+        """Receive the effective extension configuration and workspace root."""
+        del config, workspace
+
     def descriptors(self, handler: str) -> list[dict]:
         raise NotImplementedError
 
@@ -204,6 +212,10 @@ def run_process_provider(provider: CapabilityProvider) -> None:
                 sink,
             )
             emit({"jsonrpc": "2.0", "id": request_id, "result": output})
+        except ProviderCancelled as error:
+            sink.cancelled()
+            emit({"jsonrpc": "2.0", "id": request_id,
+                  "error": {"code": -32001, "message": str(error)}})
         except Exception as error:  # noqa: BLE001 - protocol boundary
             sink.failed("provider_failed", str(error))
             emit({"jsonrpc": "2.0", "id": request_id,
@@ -233,11 +245,32 @@ def run_process_provider(provider: CapabilityProvider) -> None:
         if method is None:
             continue
         if method == "initialize":
+            raw_config = params.get("config")
+            if isinstance(raw_config, str):
+                try:
+                    config = json.loads(raw_config)
+                except json.JSONDecodeError:
+                    config = {}
+            elif isinstance(raw_config, dict):
+                config = raw_config
+            else:
+                config = {}
+            try:
+                provider.configure(config if isinstance(config, dict) else {}, params.get("workspace"))
+            except Exception as error:  # noqa: BLE001 - protocol boundary
+                provider_error = str(error)
+                config = None
+            else:
+                provider_error = None
             result = {
                 "protocolVersion": "1.0",
                 "capabilityProtocol": PROTOCOL_VERSION,
                 "token": params.get("token"),
             }
+            if provider_error is not None:
+                emit({"jsonrpc": "2.0", "id": request_id,
+                      "error": {"code": -32000, "message": provider_error}})
+                continue
             emit({"jsonrpc": "2.0", "id": request_id, "result": result})
         elif method == "capability/describe":
             try:

@@ -754,6 +754,7 @@ impl Manifest {
             && self.contributes.events.is_empty()
             && self.contributes.publishes.is_empty()
             && self.contributes.hooks.is_empty()
+            && self.contributes.capability_providers.is_empty()
         {
             report.warn(
                 "contributes",
