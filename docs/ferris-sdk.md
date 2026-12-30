@@ -86,6 +86,8 @@ ContributionSpec provides typed constructors for the standard kinds:
 - theme
 - preset
 - model_provider
+- capability_provider (executable capability provider; see
+  `docs/ferris-capability-provider.md`)
 - agent_provider
 - language
 - integration

@@ -152,6 +152,9 @@ pub struct ContributesSpec {
     /// Model provider descriptors `providers/models/<id>.json`.
     #[serde(default)]
     pub model_providers: Vec<ContributionId>,
+    /// Executable capability provider contributions normalized from Manifest 2.0.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capability_providers: Vec<crate::provider::CapabilityProviderContribution>,
     /// Agent role descriptors `providers/agents/<id>.json`.
     #[serde(default)]
     pub agent_providers: Vec<ContributionId>,
@@ -681,6 +684,29 @@ impl Manifest {
                 );
             }
         }
+        for provider in &self.contributes.capability_providers {
+            if seen.insert(&provider.id, ContributionKind::Tool).is_some() {
+                report.error(
+                    "contributes.capability_providers",
+                    format!(
+                        "contribution id {:?} is declared both as a capability provider and as another contribution",
+                        provider.id
+                    ),
+                );
+            }
+            if let Err(reason) = provider.validate() {
+                report.error(
+                    format!("contributes.capability_providers.{}", provider.id.as_str()),
+                    reason,
+                );
+            }
+        }
+        if self.contributes.capability_providers.len() > 256 {
+            report.error(
+                "contributes.capability_providers",
+                "must contain at most 256 entries",
+            );
+        }
         if self.contributes.skills.len() > 256 {
             report.error("contributes.skills", "must contain at most 256 entries");
         }
@@ -786,7 +812,8 @@ impl Manifest {
         ]
         .into_iter()
         .map(|kind| self.contribution_ids(kind).len())
-        .sum();
+        .sum::<usize>()
+            + self.contributes.capability_providers.len();
         if total > 1_024 {
             report.error(
                 "contributes",

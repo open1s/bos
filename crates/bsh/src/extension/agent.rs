@@ -77,6 +77,8 @@ pub(crate) struct Contributed {
     pub(crate) max_concurrent_calls: usize,
     /// One-result output ceiling, measured as serialized JSON bytes.
     pub(crate) max_output_bytes: u64,
+    /// Validated executable capability provider contributions.
+    pub(crate) capability_providers: Vec<super::capability_provider::ContributedCapabilityProvider>,
 }
 
 /// A revocation handle for the contributions installed into one Agent build.
@@ -1037,6 +1039,8 @@ pub(crate) struct PreparedBshContributions {
     pub(crate) panels: Arc<[super::host::PanelSurface]>,
     pub(crate) metadata: PluginInfo,
     pub(crate) runtime_handle: Arc<dyn Runtime>,
+    pub(crate) capability_providers:
+        Arc<[Arc<super::capability_provider::FerrisCapabilityProvider>]>,
     active: Arc<AtomicBool>,
     calls: Arc<CallTracker>,
     lifecycle: AtomicU8,
@@ -1258,6 +1262,15 @@ impl PreparedBshContributions {
             error: None,
         };
 
+        let capability_providers = super::capability_provider::build_providers(
+            generation.clone(),
+            &contributed.capability_providers,
+            Arc::clone(&contributed.runtime),
+            &contributed.extension,
+            contributed.workspace.as_deref(),
+            contributed.trust,
+        );
+
         Ok(Self {
             generation,
             agent: Arc::new(snapshot),
@@ -1265,6 +1278,7 @@ impl PreparedBshContributions {
             panels: panels.into(),
             metadata,
             runtime_handle: Arc::clone(&contributed.runtime),
+            capability_providers: capability_providers.into(),
             active,
             calls,
             lifecycle: AtomicU8::new(CANDIDATE_PREPARED),
@@ -1706,6 +1720,7 @@ pub(crate) fn contribution_triggers(owner: &str, description: &str, id: &str) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+    use agent::capability::CapabilityProvider as _;
     use ferris_sdk::capability::PolicyMode;
     use ferris_sdk::host_runtime::empty_schema;
     use ferris_sdk::types::RuntimeKind;
@@ -1972,6 +1987,7 @@ mod tests {
             timeout_ms: 1000,
             max_output_bytes: 1024 * 1024,
             max_concurrent_calls: 4,
+            capability_providers: Vec::new(),
         }
     }
 
@@ -3333,6 +3349,252 @@ mod tests {
             "a single progress chunk exceeded the cap"
         );
         assert_eq!(items.last().map(String::as_str), Some("done"));
+    }
+
+    struct CapabilityProviderRuntime {
+        shutdowns: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl Runtime for CapabilityProviderRuntime {
+        fn kind(&self) -> RuntimeKind {
+            RuntimeKind::Builtin
+        }
+
+        async fn tools(&self) -> Result<Vec<ToolDescriptor>, ExtensionError> {
+            Ok(Vec::new())
+        }
+
+        async fn call_tool(
+            &self,
+            _name: &str,
+            _arguments: Value,
+            _context: &CallContext,
+        ) -> Result<Value, ExtensionError> {
+            Err(ExtensionError::UnsupportedRuntime {
+                kind: "tool".to_string(),
+            })
+        }
+
+        async fn invoke_capability(
+            &self,
+            call: ferris_sdk::host_runtime::CapabilityRuntimeCall,
+            _observer: Option<Arc<dyn ferris_sdk::host_runtime::CapabilityEventObserver>>,
+        ) -> Result<Value, ExtensionError> {
+            Ok(
+                serde_json::to_value(agent::capability::CapabilityOutput::text(call.capability))
+                    .expect("output serializes"),
+            )
+        }
+
+        async fn shutdown(&self) -> Result<(), ExtensionError> {
+            self.shutdowns.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    fn provider_descriptor() -> agent::capability::CapabilityDescriptor {
+        let id: agent::capability::CapabilityId = "image/ai.image.generate".parse().expect("id");
+        agent::capability::CapabilityDescriptor::new(
+            id,
+            agent::capability::CapabilityKind::Tool,
+            ferris_sdk::Version::new(1, 0, 0),
+            agent::capability::VersionSource::Declared,
+        )
+        .with_display_name("Generate image")
+        .with_description("Generate an image")
+        .with_input_schema(serde_json::json!({"type": "object", "properties": {}}))
+        .with_output(agent::capability::OutputContract {
+            content_types: vec!["text/plain".to_string()],
+            schema: None,
+        })
+        .with_supports(agent::capability::FeatureSet {
+            streaming: false,
+            cancellation: true,
+            progress: false,
+            jobs: false,
+        })
+        .with_surface(agent::capability::SurfaceName::new("generate_image"))
+    }
+
+    fn capability_contributed(runtime: Arc<CapabilityProviderRuntime>) -> Contributed {
+        let mut contributed = contributed(Vec::new(), TrustLevel::Builtin);
+        contributed.extension = ExtensionId::parse("com.example.images").expect("id");
+        contributed.name = "Images".to_string();
+        contributed.runtime = runtime;
+        contributed.capability_providers = vec![
+            crate::extension::capability_provider::ContributedCapabilityProvider {
+                contribution_id: "image".to_string(),
+                handler: "image".to_string(),
+                display_name: "Image".to_string(),
+                description: "Images".to_string(),
+                descriptors: vec![provider_descriptor()],
+            },
+        ];
+        contributed
+    }
+
+    #[tokio::test]
+    async fn capability_providers_share_publication_generation_and_stale_cleanup() {
+        let scratch = Scratch::new("provider-publication");
+        let shutdowns = Arc::new(AtomicUsize::new(0));
+        let runtime = Arc::new(CapabilityProviderRuntime {
+            shutdowns: Arc::clone(&shutdowns),
+        });
+        let contributed = capability_contributed(runtime);
+        let root = crate::extension::publication::PublishedContributionRoot::new();
+
+        let generation_one = ferris_sdk::Generation::new(contributed.extension.clone());
+        let candidate_one = Arc::new(
+            PreparedBshContributions::prepare(
+                generation_one.clone(),
+                &contributed,
+                policy(&scratch),
+                EventBus::new(),
+                None,
+            )
+            .expect("candidate one"),
+        );
+        let generation_one_id = candidate_one.generation_id();
+        root.publish_batch(0, vec![Arc::clone(&candidate_one)])
+            .expect("publish one");
+
+        let view_one = root.acquire_request().expect("view one");
+        let raw_one = view_one.capability_providers()[0].clone();
+        assert_eq!(raw_one.owner().generation, generation_one_id);
+        let provider_id = raw_one.id().clone();
+        assert_eq!(provider_id.as_str(), "ferris:com.example.images:image");
+        let capability_id = raw_one.descriptors()[0].id.clone();
+        let catalogue = view_one.capability_catalogue().expect("catalogue");
+        assert!(catalogue.get(&capability_id).is_some());
+        let pinned_one = view_one
+            .pinned_capability_provider(&provider_id)
+            .expect("pinned provider");
+        let workspace_id = agent::capability::WorkspaceId::new("ws:test").expect("workspace");
+        let context = agent::capability::InvocationContext::local(
+            agent::capability::InvocationId::new("inv:one"),
+            agent::capability::Principal::Local {
+                session: "s".to_string(),
+                preset: "p".to_string(),
+            },
+            workspace_id.clone(),
+        );
+        let output = pinned_one
+            .invoke(agent::capability::CapabilityCall {
+                capability: &capability_id,
+                operation: None,
+                input: serde_json::json!({}),
+                context: &context,
+            })
+            .await
+            .expect("generation one invocation");
+        assert_eq!(
+            output,
+            agent::capability::CapabilityOutput::text("ai.image.generate")
+        );
+
+        let generation_two = ferris_sdk::Generation::new(contributed.extension.clone());
+        let candidate_two = Arc::new(
+            PreparedBshContributions::prepare(
+                generation_two,
+                &contributed,
+                policy(&scratch),
+                EventBus::new(),
+                None,
+            )
+            .expect("candidate two"),
+        );
+        let generation_two_id = candidate_two.generation_id();
+        assert_ne!(generation_one_id, generation_two_id);
+        let revision = root.snapshot().revision();
+        let commit = root
+            .publish_batch(revision, vec![Arc::clone(&candidate_two)])
+            .expect("publish two");
+        root.retain_retired(commit.retired);
+
+        // A request admitted before replacement finishes against generation N.
+        let second_context = agent::capability::InvocationContext::local(
+            agent::capability::InvocationId::new("inv:one-finished"),
+            agent::capability::Principal::Local {
+                session: "s".to_string(),
+                preset: "p".to_string(),
+            },
+            workspace_id.clone(),
+        );
+        pinned_one
+            .invoke(agent::capability::CapabilityCall {
+                capability: &capability_id,
+                operation: None,
+                input: serde_json::json!({}),
+                context: &second_context,
+            })
+            .await
+            .expect("pinned request finishes against N");
+        // New direct admission cannot enter N once it is closed.
+        let direct = raw_one
+            .invoke(agent::capability::CapabilityCall {
+                capability: &capability_id,
+                operation: None,
+                input: serde_json::json!({}),
+                context: &second_context,
+            })
+            .await;
+        assert!(matches!(
+            direct,
+            Err(agent::capability::CapabilityError::Unavailable { .. })
+        ));
+
+        let view_two = root.acquire_request().expect("view two");
+        let raw_two = view_two.capability_providers()[0].clone();
+        assert_eq!(raw_two.owner().generation, generation_two_id);
+        assert_eq!(raw_two.id(), &provider_id);
+        let stale = root.retire(root.snapshot().revision(), generation_one_id);
+        assert!(matches!(
+            stale,
+            Err(crate::extension::publication::PublicationError::GenerationNotFound(_))
+        ));
+        assert_eq!(
+            root.snapshot()
+                .capability_provider(&provider_id)
+                .expect("replacement remains")
+                .generation_id(),
+            generation_two_id
+        );
+
+        // A failed candidate leaves the committed generation serving.
+        let failed_generation = ferris_sdk::Generation::new(contributed.extension.clone());
+        let failed = Arc::new(
+            PreparedBshContributions::prepare(
+                failed_generation.clone(),
+                &contributed,
+                policy(&scratch),
+                EventBus::new(),
+                None,
+            )
+            .expect("failed candidate prepares"),
+        );
+        failed_generation.revoke();
+        let error = root.publish_batch(root.snapshot().revision(), vec![failed]);
+        assert!(matches!(
+            error,
+            Err(crate::extension::publication::PublicationError::CandidateAdmissionClosed(_))
+        ));
+        assert_eq!(
+            root.snapshot()
+                .capability_provider(&provider_id)
+                .expect("old generation still serves")
+                .generation_id(),
+            generation_two_id
+        );
+
+        drop(pinned_one);
+        drop(view_one);
+        drop(view_two);
+        root.reap_retired();
+        assert_eq!(shutdowns.load(Ordering::SeqCst), 0);
+        drop(candidate_one);
+        drop(candidate_two);
+        assert_eq!(shutdowns.load(Ordering::SeqCst), 0);
     }
 }
 

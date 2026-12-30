@@ -81,6 +81,63 @@ impl Package {
                 );
             }
         }
+        for provider in &manifest.contributes.capability_providers {
+            let field = format!("contributes.capability_providers.{}", provider.id.as_str());
+            let relative = match provider.descriptor_path() {
+                Ok(path) => path,
+                Err(reason) => {
+                    report.error(format!("{field}.descriptor"), reason);
+                    continue;
+                }
+            };
+            let path = root.join(&relative);
+            let canonical_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+            match std::fs::canonicalize(&path) {
+                Ok(canonical) if !canonical.starts_with(&canonical_root) => {
+                    report.error(
+                        format!("{field}.descriptor"),
+                        format!("{} escapes the package root", relative.display()),
+                    );
+                    continue;
+                }
+                _ => {}
+            }
+            let metadata = match std::fs::metadata(&path) {
+                Ok(metadata) => metadata,
+                Err(_) => {
+                    report.error(
+                        format!("{field}.descriptor"),
+                        format!("{} is missing", relative.display()),
+                    );
+                    continue;
+                }
+            };
+            if metadata.len() as usize > crate::provider::MAX_PROVIDER_DESCRIPTOR_BYTES {
+                report.error(
+                    format!("{field}.descriptor"),
+                    format!(
+                        "{} exceeds the {} byte descriptor limit",
+                        relative.display(),
+                        crate::provider::MAX_PROVIDER_DESCRIPTOR_BYTES
+                    ),
+                );
+                continue;
+            }
+            match std::fs::read_to_string(&path) {
+                Ok(raw) => {
+                    if let Err(reason) = crate::provider::validate_provider_descriptor_document(
+                        &raw,
+                        provider.id.as_str(),
+                    ) {
+                        report.error(format!("{field}.descriptor"), reason);
+                    }
+                }
+                Err(error) => report.error(
+                    format!("{field}.descriptor"),
+                    format!("{} cannot be read: {error}", relative.display()),
+                ),
+            }
+        }
         let signature = PackageSignature::load(root)?;
         let hash = if report.is_valid() {
             package_hash(root)?

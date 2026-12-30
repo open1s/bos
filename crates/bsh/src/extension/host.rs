@@ -1433,6 +1433,8 @@ pub(crate) struct ExtensionHost {
     surface_host: super::surface::SurfaceHost,
     /// One persistent publication authority shared by Agent and GUI projections.
     publication_root: Arc<super::publication::PublishedContributionRoot>,
+    /// Shared host-managed artifact service for capability providers.
+    artifacts: agent::capability::ArtifactService,
     /// Once the manager path is used, the root is the only Ferris surface source.
     manager_backed: AtomicBool,
 }
@@ -1458,11 +1460,13 @@ pub(crate) struct IntegrationEntry {
 impl ExtensionHost {
     fn build_framework_resolver(&self) -> super::framework::FerrisRuntimeResolver {
         let mut resolver =
-            super::framework::FerrisRuntimeResolver::new(self.config.workspace.clone()).with_ports(
-                Arc::clone(&self.policy),
-                Arc::clone(&self.events),
-                ferris_sdk::types::TrustLevel::Community,
-            );
+            super::framework::FerrisRuntimeResolver::new(self.config.workspace.clone())
+                .with_ports(
+                    Arc::clone(&self.policy),
+                    Arc::clone(&self.events),
+                    ferris_sdk::types::TrustLevel::Community,
+                )
+                .with_artifacts(self.artifacts.clone());
         for builtin in &self.builtins {
             resolver =
                 resolver.with_builtin(builtin.package.id().as_str(), Arc::clone(&builtin.runtime));
@@ -1495,11 +1499,13 @@ impl ExtensionHost {
         &self,
     ) -> std::sync::Arc<super::framework::FerrisRuntimeResolver> {
         let mut resolver =
-            super::framework::FerrisRuntimeResolver::new(self.config.workspace.clone()).with_ports(
-                std::sync::Arc::clone(&self.policy),
-                std::sync::Arc::clone(&self.events),
-                ferris_sdk::types::TrustLevel::Community,
-            );
+            super::framework::FerrisRuntimeResolver::new(self.config.workspace.clone())
+                .with_ports(
+                    std::sync::Arc::clone(&self.policy),
+                    std::sync::Arc::clone(&self.events),
+                    ferris_sdk::types::TrustLevel::Community,
+                )
+                .with_artifacts(self.artifacts.clone());
         for builtin in &self.builtins {
             resolver = resolver.with_builtin(
                 builtin.package.id().as_str(),
@@ -1576,6 +1582,7 @@ impl ExtensionHost {
             integrations: Vec::new(),
             surface_host: super::surface::SurfaceHost::new(),
             publication_root: Arc::new(super::publication::PublishedContributionRoot::new()),
+            artifacts: agent::capability::ArtifactService::new(),
             manager_backed: AtomicBool::new(false),
         };
         let terminal = Arc::new(super::terminal::TerminalHandle(Arc::new(
@@ -2725,10 +2732,29 @@ impl ExtensionHost {
                 || skills_dir.is_some()
                 || !entry.package.manifest.services.provides.is_empty()
                 || !entry.package.manifest.services.requires.is_empty()
+                || !entry
+                    .package
+                    .manifest
+                    .contributes
+                    .capability_providers
+                    .is_empty()
                 || !runtime.webview_views().is_empty();
             if !has_agent_contribution {
                 continue;
             }
+            let capability_providers = match super::capability_provider::load_capability_providers(
+                &entry.package.manifest,
+                &entry.package.root,
+            ) {
+                Ok(providers) => providers,
+                Err(error) => {
+                    log::warn!(
+                        "extension {} capability providers are invalid: {error}",
+                        entry.package.id()
+                    );
+                    continue;
+                }
+            };
             let contributed = contribution::Contributed {
                 extension: entry.package.id().clone(),
                 name: entry.package.manifest.extension.name.clone(),
@@ -2749,6 +2775,7 @@ impl ExtensionHost {
                 timeout_ms: entry.package.manifest.resources.execution_ms(),
                 max_output_bytes: entry.package.manifest.resources.output_bytes(),
                 max_concurrent_calls: entry.package.manifest.resources.concurrent_calls() as usize,
+                capability_providers,
             };
             infos.push(contribution::install(
                 agent,
@@ -2822,10 +2849,29 @@ impl ExtensionHost {
                 || skills_dir.is_some()
                 || !entry.package.manifest.services.provides.is_empty()
                 || !entry.package.manifest.services.requires.is_empty()
+                || !entry
+                    .package
+                    .manifest
+                    .contributes
+                    .capability_providers
+                    .is_empty()
                 || !runtime.webview_views().is_empty();
             if !has_agent_contribution {
                 continue;
             }
+            let capability_providers = match super::capability_provider::load_capability_providers(
+                &entry.package.manifest,
+                &entry.package.root,
+            ) {
+                Ok(providers) => providers,
+                Err(error) => {
+                    log::error!(
+                        "extension {} capability providers are invalid; no package applied: {error}",
+                        entry.package.id()
+                    );
+                    return applied;
+                }
+            };
             let contributed = contribution::Contributed {
                 extension: entry.package.id().clone(),
                 name: entry.package.manifest.extension.name.clone(),
@@ -2846,6 +2892,7 @@ impl ExtensionHost {
                 timeout_ms: entry.package.manifest.resources.execution_ms(),
                 max_output_bytes: entry.package.manifest.resources.output_bytes(),
                 max_concurrent_calls: entry.package.manifest.resources.concurrent_calls() as usize,
+                capability_providers,
             };
             sink.insert(entry.package.id().as_str(), contributed);
             eligible.insert(entry.package.id().as_str().to_owned());

@@ -128,3 +128,40 @@ world bsh-extension {
     import host;
     export extension;
 }
+
+/// Host-mediated capability events and artifacts for capability components.
+///
+/// Events and artifact bytes cross the boundary as bounded JSON / byte lists.
+/// The host validates identity, sequence, media type, quota and authorization;
+/// a guest never receives a filesystem path.
+interface capability-host {
+    use types.{host-error};
+
+    capability-event: func(invocation-id: string, sequence: u64, event-json: string) -> result<_, host-error>;
+    artifact-upload: func(media-type: string, bytes: list<u8>, expires-at-ms: option<u64>) -> result<string, host-error>;
+    artifact-read: func(artifact-id: string) -> result<list<u8>, host-error>;
+}
+
+/// The versioned capability-provider contract exported by a component.
+///
+/// `describe` returns capability descriptor JSON strings using the shared
+/// capability schema. `invoke` receives the call and context as JSON and
+/// returns the authoritative `CapabilityOutput` JSON. `cancel` names one
+/// exact invocation id.
+interface capability-provider {
+    use types.{host-error};
+
+    describe: func(handler: string) -> result<list<string>, host-error>;
+    invoke: func(handler: string, call-json: string, context-json: string) -> result<string, host-error>;
+    cancel: func(invocation-id: string) -> result<bool, host-error>;
+}
+
+/// World for a capability component: the original extension contract plus the
+/// host-mediated capability interface. Older components keep using
+/// `bsh-extension` unchanged.
+world bsh-extension-capability {
+    import host;
+    import capability-host;
+    export extension;
+    export capability-provider;
+}

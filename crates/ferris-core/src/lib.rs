@@ -22,6 +22,7 @@ pub mod manifest;
 pub mod manifest_v2;
 pub mod memory;
 pub mod package;
+pub mod provider;
 pub mod resolver;
 pub mod signing;
 pub mod sources;

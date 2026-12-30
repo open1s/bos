@@ -1,6 +1,7 @@
 #![warn(missing_docs)]
 //! Author-facing SDK for the Ferris extension framework.
 
+pub mod capability_provider;
 pub mod contribution;
 pub mod error;
 pub mod manifest;
@@ -30,6 +31,10 @@ pub use ferris_core::manifest::{
 };
 /// The memory records contract: extensions on the Durable Record Kernel.
 pub use ferris_core::memory;
+pub use ferris_core::provider::{
+    CAPABILITY_PROVIDER_KIND, CAPABILITY_PROVIDER_PROTOCOL, CapabilityProviderContribution,
+    ContributionOwner, ExtensionInstanceId,
+};
 pub use ferris_core::types::{ExtensionId, Requirement, StartupPolicy, TrustLevel};
 pub use ferris_core::{Contribution, ContributionRef, InvokeContext, RuntimeContext};
 pub use ferris_core::{
@@ -38,6 +43,11 @@ pub use ferris_core::{
 pub use semver::Version;
 pub use toml;
 
+pub use capability_provider::{
+    CapabilityEventSink, CapabilityHandler, CapabilityInvocation, CapabilityProviderDeclaration,
+    ExtensionCapabilityError, ExtensionInvocationContext, NamedCapabilityHandler,
+    ProviderDescriptor, provider_contribution, validate_handler_binding,
+};
 pub use contribution::{ContributionSpec, kinds};
 pub use error::{ErrorCode, ExtError, Result};
 pub use manifest::{ExtensionManifest, ManifestBuilder};
@@ -45,6 +55,11 @@ pub use runtime::{Call, Extension, ExtensionContext, ExtensionRuntime, TestHarne
 
 /// Common authoring imports.
 pub mod prelude {
+    pub use crate::capability_provider::{
+        CapabilityEventSink, CapabilityHandler, CapabilityInvocation,
+        CapabilityProviderDeclaration, ExtensionCapabilityError, ExtensionInvocationContext,
+        NamedCapabilityHandler, ProviderDescriptor, provider_contribution,
+    };
     pub use crate::contribution::{ContributionSpec, kinds};
     pub use crate::error::{ErrorCode, ExtError, Result};
     pub use crate::manifest::{ExtensionManifest, ManifestBuilder};

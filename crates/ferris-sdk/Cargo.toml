@@ -16,8 +16,10 @@ host-runtime = ["tokio", "dep:ferris-runtime", "ferris-runtime/extism", "ferris-
 
 [dependencies]
 ferris-core = { path = "../ferris-core" }
+capability = { path = "../capability" }
 ferris-runtime = { path = "../ferris-runtime", optional = true }
 async-trait.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 semver.workspace = true
 toml.workspace = true

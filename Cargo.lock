@@ -4007,6 +4007,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
+ "capability",
  "cordis-core",
  "extism",
  "ferris-core",
@@ -4033,9 +4034,11 @@ name = "ferris-sdk"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "capability",
  "ferris-core",
  "ferris-runtime",
  "semver",
+ "serde",
  "serde_json",
  "tokio",
  "toml 1.1.8+spec-1.1.0",

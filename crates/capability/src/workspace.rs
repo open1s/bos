@@ -254,6 +254,30 @@ impl WorkspaceRuntime {
         input: serde_json::Value,
         context: &crate::context::InvocationContext,
     ) -> Result<CapabilityOutput, CapabilityError> {
+        self.invoke_inner(id, operation, input, context, None).await
+    }
+
+    /// Invoke one operation with a bounded, ordered event sink.
+    pub async fn invoke_with_events(
+        &self,
+        id: &CapabilityId,
+        operation: Option<&str>,
+        input: serde_json::Value,
+        context: &crate::context::InvocationContext,
+        events: &crate::events::EventSink,
+    ) -> Result<CapabilityOutput, CapabilityError> {
+        self.invoke_inner(id, operation, input, context, Some(events))
+            .await
+    }
+
+    async fn invoke_inner(
+        &self,
+        id: &CapabilityId,
+        operation: Option<&str>,
+        input: serde_json::Value,
+        context: &crate::context::InvocationContext,
+        events: Option<&crate::events::EventSink>,
+    ) -> Result<CapabilityOutput, CapabilityError> {
         if context.workspace != self.workspace {
             return Err(CapabilityError::Denied {
                 reason: format!(
@@ -324,24 +348,66 @@ impl WorkspaceRuntime {
             return Err(CapabilityError::Cancelled);
         }
 
-        let call = CapabilityCall {
-            capability: id,
-            operation,
-            input,
-            context: &effective,
-        };
-        let result = match deadline {
-            Some(deadline) => {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                match tokio::time::timeout(remaining, dispatch.provider.invoke(call)).await {
-                    Ok(result) => result,
-                    Err(_) => Err(CapabilityError::Timeout {
-                        elapsed_ms: started.elapsed().as_millis() as u64,
-                        partial: None,
-                    }),
-                }
+        let provider = Arc::clone(&dispatch.provider);
+        let cancel = effective.cancel.clone();
+        let invocation = effective.invocation.clone();
+        let sink = events.cloned();
+        let capability_id = id.clone();
+        let call_future = async {
+            let call = CapabilityCall {
+                capability: &capability_id,
+                operation,
+                input,
+                context: &effective,
+            };
+            match sink.as_ref() {
+                Some(sink) => provider.invoke_with_events(call, sink).await,
+                None => provider.invoke(call).await,
             }
-            None => dispatch.provider.invoke(call).await,
+        };
+        tokio::pin!(call_future);
+
+        let deadline_future = async {
+            match deadline {
+                Some(deadline) => {
+                    tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
+                }
+                None => std::future::pending::<()>().await,
+            }
+        };
+
+        let result = tokio::select! {
+            biased;
+            result = &mut call_future => result,
+            _ = cancel.cancelled() => {
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(500),
+                    dispatch.provider.cancel(&invocation),
+                )
+                .await;
+                if let Some(sink) = events
+                    && !sink.has_terminal()
+                {
+                    let _ = sink.cancelled();
+                }
+                Err(CapabilityError::Cancelled)
+            }
+            _ = deadline_future => {
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(500),
+                    dispatch.provider.cancel(&invocation),
+                )
+                .await;
+                if let Some(sink) = events
+                    && !sink.has_terminal()
+                {
+                    let _ = sink.timed_out();
+                }
+                Err(CapabilityError::Timeout {
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                    partial: None,
+                })
+            }
         };
         drop(permit);
         result

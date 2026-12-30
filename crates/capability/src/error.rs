@@ -75,6 +75,20 @@ pub enum CapabilityError {
         /// Whatever was produced before the deadline.
         partial: Option<serde_json::Value>,
     },
+    /// A host resource limit refused the call.
+    #[error("capability resource limit: {message}")]
+    ResourceLimit {
+        /// Which limit was hit.
+        message: String,
+    },
+    /// A long-running job has not reached a terminal state yet.
+    #[error("job {job} is not ready ({state})")]
+    JobNotReady {
+        /// The job identity.
+        job: String,
+        /// Its current state.
+        state: String,
+    },
     /// The call was cancelled.
     #[error("capability cancelled")]
     Cancelled,

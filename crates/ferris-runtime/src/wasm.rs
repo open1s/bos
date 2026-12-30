@@ -30,6 +30,15 @@ bindgen!({
     world: "bsh-extension",
 });
 
+mod capability_world {
+    wasmtime::component::bindgen!({
+        path: "wit",
+        world: "bsh-extension-capability",
+    });
+}
+
+use capability_world::BshExtensionCapability;
+
 /// The largest file or network body a host function will return.
 const MAX_HOST_BODY: usize = 8 * 1024 * 1024;
 
@@ -181,6 +190,12 @@ struct HostState {
     deadline: Instant,
     cancelled: Arc<AtomicBool>,
     progress: Option<tokio::sync::mpsc::Sender<Value>>,
+    artifacts: capability::ArtifactService,
+    capability_invocation: Option<capability::InvocationContext>,
+    capability_observer: Option<Arc<dyn crate::contract::CapabilityEventObserver>>,
+    capability_invocation_id: Option<String>,
+    capability_last_sequence: u64,
+    max_output_bytes: u64,
     /// WASI preview 2 state. Clock and random are available to a guest that
     /// imports the standard interfaces; the filesystem and environment are
     /// empty, no socket permission is granted, and stdin is closed. The host's
@@ -904,9 +919,508 @@ impl self::bsh::extension::host::Host for HostState {
     }
 }
 
-struct Instance {
-    store: Store<HostState>,
-    bindings: BshExtension,
+impl capability_world::bsh::extension::types::Host for HostState {}
+
+fn old_event(
+    event: &capability_world::bsh::extension::types::Event,
+) -> self::bsh::extension::types::Event {
+    self::bsh::extension::types::Event {
+        id: event.id.clone(),
+        source: event.source.clone(),
+        event_type: event.event_type.clone(),
+        schema_version: event.schema_version.clone(),
+        timestamp: event.timestamp,
+        correlation_id: event.correlation_id.clone(),
+        payload: event.payload.clone(),
+    }
+}
+
+impl capability_world::bsh::extension::host::Host for HostState {
+    fn log(&mut self, level: capability_world::bsh::extension::types::LogLevel, message: String) {
+        use self::bsh::extension::types::LogLevel as Old;
+        use capability_world::bsh::extension::types::LogLevel as New;
+        let level = match level {
+            New::Trace => Old::Trace,
+            New::Debug => Old::Debug,
+            New::Info => Old::Info,
+            New::Warn => Old::Warn,
+            New::Error => Old::Error,
+        };
+        <HostState as self::bsh::extension::host::Host>::log(self, level, message);
+    }
+
+    fn emit(
+        &mut self,
+        event: capability_world::bsh::extension::types::Event,
+    ) -> Result<(), capability_world::bsh::extension::types::HostError> {
+        <HostState as self::bsh::extension::host::Host>::emit(self, old_event(&event))
+            .map_err(convert_host_error_to_new)
+    }
+
+    fn subscribe(
+        &mut self,
+        topic: String,
+    ) -> Result<u64, capability_world::bsh::extension::types::HostError> {
+        <HostState as self::bsh::extension::host::Host>::subscribe(self, topic)
+            .map_err(convert_host_error_to_new)
+    }
+
+    fn unsubscribe(&mut self, subscription: u64) {
+        <HostState as self::bsh::extension::host::Host>::unsubscribe(self, subscription);
+    }
+
+    fn read_file(
+        &mut self,
+        path: String,
+    ) -> Result<Vec<u8>, capability_world::bsh::extension::types::HostError> {
+        <HostState as self::bsh::extension::host::Host>::read_file(self, path)
+            .map_err(convert_host_error_to_new)
+    }
+
+    fn write_file(
+        &mut self,
+        path: String,
+        bytes: Vec<u8>,
+    ) -> Result<(), capability_world::bsh::extension::types::HostError> {
+        <HostState as self::bsh::extension::host::Host>::write_file(self, path, bytes)
+            .map_err(convert_host_error_to_new)
+    }
+
+    fn fetch(
+        &mut self,
+        url: String,
+        method: String,
+        body: Option<Vec<u8>>,
+    ) -> Result<Vec<u8>, capability_world::bsh::extension::types::HostError> {
+        <HostState as self::bsh::extension::host::Host>::fetch(self, url, method, body)
+            .map_err(convert_host_error_to_new)
+    }
+
+    fn storage_get(
+        &mut self,
+        key: String,
+    ) -> Result<Option<Vec<u8>>, capability_world::bsh::extension::types::HostError> {
+        <HostState as self::bsh::extension::host::Host>::storage_get(self, key)
+            .map_err(convert_host_error_to_new)
+    }
+
+    fn storage_set(
+        &mut self,
+        key: String,
+        value: Vec<u8>,
+    ) -> Result<(), capability_world::bsh::extension::types::HostError> {
+        <HostState as self::bsh::extension::host::Host>::storage_set(self, key, value)
+            .map_err(convert_host_error_to_new)
+    }
+
+    fn storage_list(
+        &mut self,
+        prefix: String,
+    ) -> Result<Vec<String>, capability_world::bsh::extension::types::HostError> {
+        <HostState as self::bsh::extension::host::Host>::storage_list(self, prefix)
+            .map_err(convert_host_error_to_new)
+    }
+
+    fn read_secret(
+        &mut self,
+        name: String,
+    ) -> Result<String, capability_world::bsh::extension::types::HostError> {
+        <HostState as self::bsh::extension::host::Host>::read_secret(self, name)
+            .map_err(convert_host_error_to_new)
+    }
+
+    fn configuration(&mut self) -> String {
+        <HostState as self::bsh::extension::host::Host>::configuration(self)
+    }
+
+    fn now_millis(&mut self) -> u64 {
+        <HostState as self::bsh::extension::host::Host>::now_millis(self)
+    }
+
+    fn progress(&mut self, value: u32, total: u32) {
+        <HostState as self::bsh::extension::host::Host>::progress(self, value, total);
+    }
+}
+
+impl capability_world::bsh::extension::capability_host::Host for HostState {
+    fn capability_event(
+        &mut self,
+        invocation_id: String,
+        sequence: u64,
+        event_json: String,
+    ) -> Result<(), capability_world::bsh::extension::types::HostError> {
+        use capability_world::bsh::extension::types::HostError;
+        self.check_alive().map_err(convert_host_error_to_new)?;
+        if self.capability_invocation_id.as_deref() != Some(invocation_id.as_str()) {
+            return Err(HostError::Denied(
+                "capability event names another invocation".to_string(),
+            ));
+        }
+        if sequence <= self.capability_last_sequence {
+            return Err(HostError::Denied(
+                "capability event sequence must increase".to_string(),
+            ));
+        }
+        if event_json.len() > 64 * 1024 {
+            return Err(HostError::Limited(
+                "capability event exceeds 64 KiB".to_string(),
+            ));
+        }
+        let event: Value = serde_json::from_str(&event_json)
+            .map_err(|error| HostError::Denied(format!("capability event is not JSON: {error}")))?;
+        if json_depth_ok(&event, 0).is_err() {
+            return Err(HostError::Denied(
+                "capability event nests deeper than 32 levels".to_string(),
+            ));
+        }
+        let parsed: capability::InvocationEvent = serde_json::from_value(event.clone())
+            .map_err(|error| HostError::Denied(format!("capability event is invalid: {error}")))?;
+        if let Err(error) = parsed.validate() {
+            return Err(HostError::Denied(format!(
+                "capability event is invalid: {error}"
+            )));
+        }
+        self.capability_last_sequence = sequence;
+        if let Some(observer) = &self.capability_observer {
+            observer.observe(&invocation_id, sequence, event);
+        }
+        Ok(())
+    }
+
+    fn artifact_upload(
+        &mut self,
+        media_type: String,
+        bytes: Vec<u8>,
+        expires_at_ms: Option<u64>,
+    ) -> Result<String, capability_world::bsh::extension::types::HostError> {
+        use capability_world::bsh::extension::types::HostError;
+        self.check_alive().map_err(convert_host_error_to_new)?;
+        let Some(context) = self.capability_invocation.clone() else {
+            return Err(HostError::Denied(
+                "artifact upload requires a capability invocation".to_string(),
+            ));
+        };
+        let mut meta = capability::ArtifactUploadMeta::new(media_type);
+        if let Some(expires_at_ms) = expires_at_ms {
+            meta = meta.with_expiry(expires_at_ms);
+        }
+        let reference = self
+            .artifacts
+            .put_bytes(meta, &bytes, &context)
+            .map_err(artifact_host_error)?;
+        serde_json::to_string(&reference).map_err(|error| HostError::Runtime(error.to_string()))
+    }
+
+    fn artifact_read(
+        &mut self,
+        artifact_id: String,
+    ) -> Result<Vec<u8>, capability_world::bsh::extension::types::HostError> {
+        use capability_world::bsh::extension::types::HostError;
+        self.check_alive().map_err(convert_host_error_to_new)?;
+        let Some(context) = self.capability_invocation.clone() else {
+            return Err(HostError::Denied(
+                "artifact read requires a capability invocation".to_string(),
+            ));
+        };
+        let id = artifact_id
+            .parse::<capability::ArtifactId>()
+            .map_err(|error| HostError::Denied(error.to_string()))?;
+        let bytes = self
+            .artifacts
+            .read_bytes(&id, &context)
+            .map_err(artifact_host_error)?;
+        if bytes.len() as u64 > self.max_output_bytes {
+            return Err(HostError::Limited(format!(
+                "artifact read is {} bytes; ceiling is {}",
+                bytes.len(),
+                self.max_output_bytes
+            )));
+        }
+        Ok(bytes)
+    }
+}
+
+fn convert_host_error_to_new(
+    error: self::bsh::extension::types::HostError,
+) -> capability_world::bsh::extension::types::HostError {
+    use self::bsh::extension::types::HostError as Old;
+    use capability_world::bsh::extension::types::HostError as New;
+    match error {
+        Old::Denied(reason) => New::Denied(reason),
+        Old::NotFound(reason) => New::NotFound(reason),
+        Old::Limited(reason) => New::Limited(reason),
+        Old::Runtime(reason) => New::Runtime(reason),
+        Old::Timeout(reason) => New::Timeout(reason),
+    }
+}
+
+fn artifact_host_error(
+    error: capability::ArtifactError,
+) -> capability_world::bsh::extension::types::HostError {
+    use capability_world::bsh::extension::types::HostError;
+    match error {
+        capability::ArtifactError::Invalid { .. } => HostError::Denied(error.to_string()),
+        capability::ArtifactError::NotFound(_)
+        | capability::ArtifactError::Unauthorized { .. }
+        | capability::ArtifactError::Revoked
+        | capability::ArtifactError::Expired
+        | capability::ArtifactError::MimeMismatch { .. } => HostError::Denied(error.to_string()),
+        capability::ArtifactError::QuotaExceeded { .. } => HostError::Limited(error.to_string()),
+        capability::ArtifactError::Integrity => HostError::Runtime(error.to_string()),
+    }
+}
+
+struct GuestToolDescriptor {
+    id: String,
+    description: String,
+    input_schema: String,
+}
+
+struct GuestToolResult {
+    content: String,
+    is_error: bool,
+}
+
+enum Instance {
+    Legacy {
+        store: Store<HostState>,
+        bindings: BshExtension,
+    },
+    Capability {
+        store: Store<HostState>,
+        bindings: BshExtensionCapability,
+    },
+}
+
+fn convert_host_error(
+    error: capability_world::bsh::extension::types::HostError,
+) -> self::bsh::extension::types::HostError {
+    use self::bsh::extension::types::HostError as Old;
+    use capability_world::bsh::extension::types::HostError as New;
+    match error {
+        New::Denied(reason) => Old::Denied(reason),
+        New::NotFound(reason) => Old::NotFound(reason),
+        New::Limited(reason) => Old::Limited(reason),
+        New::Runtime(reason) => Old::Runtime(reason),
+        New::Timeout(reason) => Old::Timeout(reason),
+    }
+}
+
+fn convert_event(
+    event: &self::bsh::extension::types::Event,
+) -> capability_world::bsh::extension::types::Event {
+    capability_world::bsh::extension::types::Event {
+        id: event.id.clone(),
+        source: event.source.clone(),
+        event_type: event.event_type.clone(),
+        schema_version: event.schema_version.clone(),
+        timestamp: event.timestamp,
+        correlation_id: event.correlation_id.clone(),
+        payload: event.payload.clone(),
+    }
+}
+
+impl Instance {
+    fn store(&mut self) -> &mut Store<HostState> {
+        match self {
+            Self::Legacy { store, .. } | Self::Capability { store, .. } => store,
+        }
+    }
+
+    fn call_initialize(
+        &mut self,
+        host_version: &str,
+        config: &str,
+    ) -> Result<Result<(), self::bsh::extension::types::HostError>, wasmtime::Error> {
+        match self {
+            Self::Legacy { store, bindings } => {
+                bindings
+                    .bsh_extension_extension()
+                    .call_initialize(store, host_version, config)
+            }
+            Self::Capability { store, bindings } => bindings
+                .bsh_extension_extension()
+                .call_initialize(store, host_version, config)
+                .map(|result| result.map_err(convert_host_error)),
+        }
+    }
+
+    fn call_on_event(
+        &mut self,
+        event: &self::bsh::extension::types::Event,
+    ) -> Result<(), wasmtime::Error> {
+        match self {
+            Self::Legacy { store, bindings } => bindings
+                .bsh_extension_extension()
+                .call_on_event(store, event),
+            Self::Capability { store, bindings } => bindings
+                .bsh_extension_extension()
+                .call_on_event(store, &convert_event(event)),
+        }
+    }
+
+    fn call_tools(&mut self) -> Result<Vec<GuestToolDescriptor>, wasmtime::Error> {
+        match self {
+            Self::Legacy { store, bindings } => Ok(bindings
+                .bsh_extension_extension()
+                .call_tools(store)?
+                .into_iter()
+                .map(|tool| GuestToolDescriptor {
+                    id: tool.id,
+                    description: tool.description,
+                    input_schema: tool.input_schema,
+                })
+                .collect()),
+            Self::Capability { store, bindings } => Ok(bindings
+                .bsh_extension_extension()
+                .call_tools(store)?
+                .into_iter()
+                .map(|tool| GuestToolDescriptor {
+                    id: tool.id,
+                    description: tool.description,
+                    input_schema: tool.input_schema,
+                })
+                .collect()),
+        }
+    }
+
+    fn call_tool(
+        &mut self,
+        id: &str,
+        arguments: &str,
+        correlation: &str,
+    ) -> Result<Result<GuestToolResult, self::bsh::extension::types::HostError>, wasmtime::Error>
+    {
+        match self {
+            Self::Legacy { store, bindings } => bindings
+                .bsh_extension_extension()
+                .call_call_tool(store, id, arguments, correlation)
+                .map(|result| {
+                    result.map(|tool| GuestToolResult {
+                        content: tool.content,
+                        is_error: tool.is_error,
+                    })
+                }),
+            Self::Capability { store, bindings } => bindings
+                .bsh_extension_extension()
+                .call_call_tool(store, id, arguments, correlation)
+                .map(|result| {
+                    result
+                        .map(|tool| GuestToolResult {
+                            content: tool.content,
+                            is_error: tool.is_error,
+                        })
+                        .map_err(convert_host_error)
+                }),
+        }
+    }
+
+    fn call_activate(
+        &mut self,
+    ) -> Result<Result<(), self::bsh::extension::types::HostError>, wasmtime::Error> {
+        match self {
+            Self::Legacy { store, bindings } => {
+                bindings.bsh_extension_extension().call_activate(store)
+            }
+            Self::Capability { store, bindings } => bindings
+                .bsh_extension_extension()
+                .call_activate(store)
+                .map(|result| result.map_err(convert_host_error)),
+        }
+    }
+
+    fn call_deactivate(
+        &mut self,
+    ) -> Result<Result<(), self::bsh::extension::types::HostError>, wasmtime::Error> {
+        match self {
+            Self::Legacy { store, bindings } => {
+                bindings.bsh_extension_extension().call_deactivate(store)
+            }
+            Self::Capability { store, bindings } => bindings
+                .bsh_extension_extension()
+                .call_deactivate(store)
+                .map(|result| result.map_err(convert_host_error)),
+        }
+    }
+
+    fn call_shutdown(
+        &mut self,
+    ) -> Result<Result<(), self::bsh::extension::types::HostError>, wasmtime::Error> {
+        match self {
+            Self::Legacy { store, bindings } => {
+                bindings.bsh_extension_extension().call_shutdown(store)
+            }
+            Self::Capability { store, bindings } => bindings
+                .bsh_extension_extension()
+                .call_shutdown(store)
+                .map(|result| result.map_err(convert_host_error)),
+        }
+    }
+
+    fn call_command(
+        &mut self,
+        id: &str,
+        arguments: &str,
+    ) -> Result<Result<String, self::bsh::extension::types::HostError>, wasmtime::Error> {
+        match self {
+            Self::Legacy { store, bindings } => bindings
+                .bsh_extension_extension()
+                .call_command(store, id, arguments),
+            Self::Capability { store, bindings } => bindings
+                .bsh_extension_extension()
+                .call_command(store, id, arguments)
+                .map(|result| result.map_err(convert_host_error)),
+        }
+    }
+
+    fn call_panel(
+        &mut self,
+        id: &str,
+    ) -> Result<Result<String, self::bsh::extension::types::HostError>, wasmtime::Error> {
+        match self {
+            Self::Legacy { store, bindings } => {
+                bindings.bsh_extension_extension().call_panel(store, id)
+            }
+            Self::Capability { store, bindings } => bindings
+                .bsh_extension_extension()
+                .call_panel(store, id)
+                .map(|result| result.map_err(convert_host_error)),
+        }
+    }
+
+    fn call_capability_describe(
+        &mut self,
+        handler: &str,
+    ) -> Option<Result<Result<Vec<String>, self::bsh::extension::types::HostError>, wasmtime::Error>>
+    {
+        match self {
+            Self::Legacy { .. } => None,
+            Self::Capability { store, bindings } => Some(
+                bindings
+                    .bsh_extension_capability_provider()
+                    .call_describe(store, handler)
+                    .map(|result| result.map_err(convert_host_error)),
+            ),
+        }
+    }
+
+    fn call_capability_invoke(
+        &mut self,
+        handler: &str,
+        call_json: &str,
+        context_json: &str,
+    ) -> Option<Result<Result<String, self::bsh::extension::types::HostError>, wasmtime::Error>>
+    {
+        match self {
+            Self::Legacy { .. } => None,
+            Self::Capability { store, bindings } => Some(
+                bindings
+                    .bsh_extension_capability_provider()
+                    .call_invoke(store, handler, call_json, context_json)
+                    .map(|result| result.map_err(convert_host_error)),
+            ),
+        }
+    }
 }
 
 /// The Wasmtime runtime for one component.
@@ -930,6 +1444,8 @@ pub struct WasmRuntime {
     fuel_budget: AtomicU64,
     fuel_used: AtomicU64,
     memory_used: Arc<AtomicU64>,
+    artifacts: capability::ArtifactService,
+    active_capability: std::sync::Mutex<Option<String>>,
 }
 
 impl WasmRuntime {
@@ -987,7 +1503,15 @@ impl WasmRuntime {
             fuel_used: AtomicU64::new(0),
             memory_used: Arc::new(AtomicU64::new(0)),
             instance: Mutex::new(None),
+            artifacts: capability::ArtifactService::new(),
+            active_capability: std::sync::Mutex::new(None),
         })
+    }
+
+    /// Share the host-managed artifact service with this runtime.
+    pub fn with_artifacts(mut self, artifacts: capability::ArtifactService) -> Self {
+        self.artifacts = artifacts;
+        self
     }
 
     fn ensure_running(&self) -> Result<(), ExtensionError> {
@@ -1041,6 +1565,12 @@ impl WasmRuntime {
             deadline: Instant::now() + Duration::from_millis(self.resources.execution_ms()),
             cancelled: Arc::clone(&self.cancelled),
             progress: None,
+            artifacts: self.artifacts.clone(),
+            capability_invocation: None,
+            capability_observer: None,
+            capability_invocation_id: None,
+            capability_last_sequence: 0,
+            max_output_bytes: self.resources.output_bytes(),
             wasi,
             table,
         };
@@ -1068,42 +1598,59 @@ impl WasmRuntime {
             extension: self.extension.to_string(),
             message: format!("the WASI preview 2 interfaces do not link: {error}"),
         })?;
-        BshExtension::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state).map_err(
-            |error| ExtensionError::Runtime {
-                extension: self.extension.to_string(),
-                message: error.to_string(),
-            },
-        )?;
-        let bindings =
-            BshExtension::instantiate(&mut store, component, &linker).map_err(|error| {
-                ExtensionError::Runtime {
+        let exports_capability = component
+            .component_type()
+            .exports(engine)
+            .any(|(name, _)| name.contains("capability-provider"));
+        let mut instance = if exports_capability {
+            BshExtensionCapability::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)
+                .map_err(|error| ExtensionError::Runtime {
                     extension: self.extension.to_string(),
                     message: error.to_string(),
-                }
-            })?;
-        bindings
-            .bsh_extension_extension()
-            .call_initialize(&mut store, HOST_VERSION, &self.config)
+                })?;
+            let bindings = BshExtensionCapability::instantiate(&mut store, component, &linker)
+                .map_err(|error| ExtensionError::Runtime {
+                    extension: self.extension.to_string(),
+                    message: error.to_string(),
+                })?;
+            Instance::Capability { store, bindings }
+        } else {
+            BshExtension::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state).map_err(
+                |error| ExtensionError::Runtime {
+                    extension: self.extension.to_string(),
+                    message: error.to_string(),
+                },
+            )?;
+            let bindings =
+                BshExtension::instantiate(&mut store, component, &linker).map_err(|error| {
+                    ExtensionError::Runtime {
+                        extension: self.extension.to_string(),
+                        message: error.to_string(),
+                    }
+                })?;
+            Instance::Legacy { store, bindings }
+        };
+        instance
+            .call_initialize(HOST_VERSION, &self.config)
             .map_err(|error| ExtensionError::Runtime {
                 extension: self.extension.to_string(),
                 message: error.to_string(),
             })?
             .map_err(|error| host_failure(&self.extension, error))?;
-        *guard = Some(Instance { store, bindings });
+        *guard = Some(instance);
         Ok(())
     }
 
     fn prepare_call(&self, instance: &mut Instance, timeout_ms: u64) -> Result<(), ExtensionError> {
         // Every serialized guest entry point starts a fresh cancellation scope.
         self.cancelled.store(false, Ordering::SeqCst);
-        instance.store.data_mut().deadline =
-            Instant::now() + Duration::from_millis(timeout_ms.max(1));
-        instance.store.set_epoch_deadline(1);
+        let store = instance.store();
+        store.data_mut().deadline = Instant::now() + Duration::from_millis(timeout_ms.max(1));
+        store.set_epoch_deadline(1);
         let fuel = timeout_ms.saturating_mul(10_000);
         self.fuel_budget.store(fuel, Ordering::Relaxed);
         self.fuel_used.store(0, Ordering::Relaxed);
-        instance
-            .store
+        store
             .set_fuel(fuel)
             .map_err(|error| ExtensionError::Runtime {
                 extension: self.extension.to_string(),
@@ -1122,7 +1669,7 @@ impl WasmRuntime {
     fn deliver_events(&self, instance: &mut Instance) -> Result<(), ExtensionError> {
         loop {
             let event = {
-                let state = instance.store.data_mut();
+                let state = instance.store().data_mut();
                 let mut next = None;
                 for (_, subscription) in state.subscriptions.values() {
                     if let Some(event) = subscription.try_recv() {
@@ -1136,9 +1683,7 @@ impl WasmRuntime {
                 break;
             };
             instance
-                .bindings
-                .bsh_extension_extension()
-                .call_on_event(&mut instance.store, &to_wit_event(&event))
+                .call_on_event(&to_wit_event(&event))
                 .map_err(|error| ExtensionError::Runtime {
                     extension: self.extension.to_string(),
                     message: error.to_string(),
@@ -1209,18 +1754,19 @@ impl WasmRuntime {
                 context.timeout_ms.min(self.resources.execution_ms()),
             ) {
                 Ok(()) => {
-                    instance.store.data_mut().progress = progress;
+                    instance.store().data_mut().progress = progress;
                     let arguments = serde_json::to_string(&arguments).unwrap_or_default();
-                    let result = instance.bindings.bsh_extension_extension().call_call_tool(
-                        &mut instance.store,
-                        name,
-                        &arguments,
-                        &context.correlation_id,
-                    );
+                    let result = instance.call_tool(name, &arguments, &context.correlation_id);
                     // Clear even when the guest trapped, so the next call cannot
                     // inherit a sender that belongs to this invocation.
-                    instance.store.data_mut().progress = None;
-                    self.record_fuel(&instance.store);
+                    instance.store().data_mut().progress = None;
+                    let fuel = instance.store().get_fuel().unwrap_or(0);
+                    self.fuel_used.store(
+                        self.fuel_budget
+                            .load(Ordering::Relaxed)
+                            .saturating_sub(fuel),
+                        Ordering::Relaxed,
+                    );
                     Some(result)
                 }
                 Err(error) => {
@@ -1275,9 +1821,7 @@ impl WasmRuntime {
         let instance = guard.as_mut().expect("instance");
         self.prepare_call(instance, self.resources.execution_ms())?;
         let tools = instance
-            .bindings
-            .bsh_extension_extension()
-            .call_tools(&mut instance.store)
+            .call_tools()
             .map_err(|error| ExtensionError::Runtime {
                 extension: self.extension.to_string(),
                 message: error.to_string(),
@@ -1321,6 +1865,10 @@ impl Runtime for WasmRuntime {
         Some(self.memory_used.load(Ordering::Relaxed))
     }
 
+    fn artifact_service(&self) -> Option<capability::ArtifactService> {
+        Some(self.artifacts.clone())
+    }
+
     async fn activate(&self) -> Result<(), ExtensionError> {
         off_worker(|| {
             self.ensure_instance()?;
@@ -1332,9 +1880,7 @@ impl Runtime for WasmRuntime {
             let instance = guard.as_mut().expect("instance was just created");
             self.prepare_call(instance, self.resources.execution_ms())?;
             instance
-                .bindings
-                .bsh_extension_extension()
-                .call_activate(&mut instance.store)
+                .call_activate()
                 .map_err(|error| ExtensionError::Runtime {
                     extension: self.extension.to_string(),
                     message: error.to_string(),
@@ -1353,9 +1899,7 @@ impl Runtime for WasmRuntime {
             if let Some(instance) = guard.as_mut() {
                 self.prepare_call(instance, self.resources.execution_ms())?;
                 instance
-                    .bindings
-                    .bsh_extension_extension()
-                    .call_deactivate(&mut instance.store)
+                    .call_deactivate()
                     .map_err(|error| ExtensionError::Runtime {
                         extension: self.extension.to_string(),
                         message: error.to_string(),
@@ -1380,13 +1924,14 @@ impl Runtime for WasmRuntime {
                 message: "wasm instance lock is poisoned".to_string(),
             })?;
             let mut hook_error = None;
-            if let Some(instance) = guard.as_mut()
-                && let Err(error) = instance
-                    .bindings
-                    .bsh_extension_extension()
-                    .call_shutdown(&mut instance.store)
-            {
-                hook_error = Some(error.to_string());
+            if let Some(instance) = guard.as_mut() {
+                match instance.call_shutdown() {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => {
+                        hook_error = Some(host_failure(&self.extension, error).to_string())
+                    }
+                    Err(error) => hook_error = Some(error.to_string()),
+                }
             }
             *guard = None;
             match hook_error {
@@ -1454,14 +1999,18 @@ impl Runtime for WasmRuntime {
             let instance = guard.as_mut().expect("instance");
             self.prepare_call(instance, self.resources.execution_ms())?;
             let text = instance
-                .bindings
-                .bsh_extension_extension()
-                .call_command(&mut instance.store, id, &arguments.to_string())
+                .call_command(id, &arguments.to_string())
                 .map_err(|error| ExtensionError::Runtime {
                     extension: self.extension.to_string(),
                     message: error.to_string(),
                 })?;
-            self.record_fuel(&instance.store);
+            let fuel = instance.store().get_fuel().unwrap_or(0);
+            self.fuel_used.store(
+                self.fuel_budget
+                    .load(Ordering::Relaxed)
+                    .saturating_sub(fuel),
+                Ordering::Relaxed,
+            );
             let text = text.map_err(|error| host_failure(&self.extension, error))?;
             self.bounded_output(&text)?;
             self.deliver_events(instance)?;
@@ -1480,14 +2029,18 @@ impl Runtime for WasmRuntime {
             let instance = guard.as_mut().expect("instance");
             self.prepare_call(instance, self.resources.execution_ms())?;
             let text = instance
-                .bindings
-                .bsh_extension_extension()
-                .call_panel(&mut instance.store, id)
+                .call_panel(id)
                 .map_err(|error| ExtensionError::Runtime {
                     extension: self.extension.to_string(),
                     message: error.to_string(),
                 })?;
-            self.record_fuel(&instance.store);
+            let fuel = instance.store().get_fuel().unwrap_or(0);
+            self.fuel_used.store(
+                self.fuel_budget
+                    .load(Ordering::Relaxed)
+                    .saturating_sub(fuel),
+                Ordering::Relaxed,
+            );
             let text = text.map_err(|error| host_failure(&self.extension, error))?;
             self.bounded_output(&text)?;
             self.deliver_events(instance)?;
@@ -1522,14 +2075,12 @@ impl Runtime for WasmRuntime {
                 payload: payload.to_string(),
             };
             instance
-                .bindings
-                .bsh_extension_extension()
-                .call_on_event(&mut instance.store, &event)
+                .call_on_event(&event)
                 .map_err(|error| ExtensionError::Runtime {
                     extension: self.extension.to_string(),
                     message: error.to_string(),
                 })?;
-            self.record_fuel(&instance.store);
+            self.record_fuel(instance.store());
             Ok(())
         })
     }
@@ -1554,10 +2105,206 @@ impl Runtime for WasmRuntime {
             // fuel, not the previous call's exhausted budget or cancelled flag.
             self.prepare_call(instance, self.resources.execution_ms())?;
             self.deliver_events(instance)?;
-            self.record_fuel(&instance.store);
+            self.record_fuel(instance.store());
             Ok(())
         })
     }
+
+    async fn describe_capability_handler(
+        &self,
+        handler: &str,
+    ) -> Result<Vec<Value>, ExtensionError> {
+        off_worker(|| {
+            self.ensure_instance()?;
+            let mut guard = self.instance.lock().map_err(|_| ExtensionError::Corrupt {
+                path: self.component.clone(),
+                message: "wasm instance lock is poisoned".to_string(),
+            })?;
+            self.ensure_running()?;
+            let instance = guard.as_mut().expect("instance");
+            self.prepare_call(instance, self.resources.execution_ms())?;
+            let Some(result) = instance.call_capability_describe(handler) else {
+                return Err(ExtensionError::UnsupportedRuntime {
+                    kind: "wasm capability provider".to_string(),
+                });
+            };
+            let values = match result {
+                Ok(inner) => inner.map_err(|error| host_failure(&self.extension, error))?,
+                Err(error) => {
+                    *guard = None;
+                    return Err(ExtensionError::Runtime {
+                        extension: self.extension.to_string(),
+                        message: error.to_string(),
+                    });
+                }
+            };
+            let mut descriptors = Vec::with_capacity(values.len());
+            for text in values {
+                let value: Value =
+                    serde_json::from_str(&text).map_err(|error| ExtensionError::Runtime {
+                        extension: self.extension.to_string(),
+                        message: format!("capability descriptor is not JSON: {error}"),
+                    })?;
+                descriptors.push(value);
+            }
+            Ok(descriptors)
+        })
+    }
+
+    async fn invoke_capability(
+        &self,
+        call: crate::contract::CapabilityRuntimeCall,
+        observer: Option<Arc<dyn crate::contract::CapabilityEventObserver>>,
+    ) -> Result<Value, ExtensionError> {
+        off_worker(|| {
+            self.ensure_instance()?;
+            let mut guard = self.instance.lock().map_err(|_| ExtensionError::Corrupt {
+                path: self.component.clone(),
+                message: "wasm instance lock is poisoned".to_string(),
+            })?;
+            self.ensure_running()?;
+            let instance = guard.as_mut().expect("instance");
+            let mut timeout_ms = self.resources.execution_ms();
+            if let Some(deadline_ms) = call.context.deadline_ms {
+                let now = capability::unix_ms();
+                if deadline_ms <= now {
+                    return Err(ExtensionError::Timeout {
+                        extension: self.extension.to_string(),
+                        operation: call.capability.clone(),
+                        millis: 0,
+                    });
+                }
+                timeout_ms = timeout_ms.min(deadline_ms - now);
+            }
+            self.prepare_call(instance, timeout_ms)?;
+            let invocation_id = call.context.invocation_id.clone();
+            let host_context = capability_context_from_runtime(&call.context);
+            {
+                let state = instance.store().data_mut();
+                state.capability_invocation = Some(host_context);
+                state.capability_observer = observer;
+                state.capability_invocation_id = Some(invocation_id.clone());
+                state.capability_last_sequence = 0;
+            }
+            if let Ok(mut active) = self.active_capability.lock() {
+                *active = Some(invocation_id.clone());
+            }
+            let call_json = serde_json::to_string(&serde_json::json!({
+                "provider": call.provider,
+                "handler": call.handler,
+                "capability": call.capability,
+                "operation": call.operation,
+                "input": call.input,
+            }))
+            .unwrap_or_default();
+            let context_json = serde_json::to_string(&call.context).unwrap_or_default();
+            let Some(result) =
+                instance.call_capability_invoke(&call.handler, &call_json, &context_json)
+            else {
+                if let Ok(mut active) = self.active_capability.lock() {
+                    *active = None;
+                }
+                return Err(ExtensionError::UnsupportedRuntime {
+                    kind: "wasm capability provider".to_string(),
+                });
+            };
+            {
+                let state = instance.store().data_mut();
+                state.capability_invocation = None;
+                state.capability_observer = None;
+                state.capability_invocation_id = None;
+                state.capability_last_sequence = 0;
+            }
+            if let Ok(mut active) = self.active_capability.lock() {
+                *active = None;
+            }
+            match result {
+                Ok(inner) => {
+                    let text = inner.map_err(|error| host_failure(&self.extension, error))?;
+                    self.bounded_output(&text)?;
+                    serde_json::from_str(&text).map_err(|error| ExtensionError::Runtime {
+                        extension: self.extension.to_string(),
+                        message: format!("capability output is not JSON: {error}"),
+                    })
+                }
+                Err(error) => {
+                    *guard = None;
+                    if self.cancelled.load(Ordering::SeqCst) {
+                        return Err(ExtensionError::Runtime {
+                            extension: self.extension.to_string(),
+                            message: format!(
+                                "capability invocation {} was cancelled: {error}",
+                                call.context.invocation_id
+                            ),
+                        });
+                    }
+                    Err(ExtensionError::Timeout {
+                        extension: self.extension.to_string(),
+                        operation: call.capability,
+                        millis: timeout_ms,
+                    })
+                }
+            }
+        })
+    }
+
+    async fn cancel_capability(&self, invocation_id: &str) -> Result<bool, ExtensionError> {
+        let matches = self
+            .active_capability
+            .lock()
+            .map(|active| active.as_deref() == Some(invocation_id))
+            .unwrap_or(false);
+        if !matches {
+            return Ok(false);
+        }
+        self.cancelled.store(true, Ordering::SeqCst);
+        engine().increment_epoch();
+        Ok(true)
+    }
+}
+
+fn capability_context_from_runtime(
+    context: &crate::contract::CapabilityRuntimeContext,
+) -> capability::InvocationContext {
+    let workspace = capability::WorkspaceId::new(context.workspace.clone())
+        .unwrap_or_else(|_| capability::WorkspaceId::new("ws:wasm").expect("fallback id"));
+    let mut host = capability::InvocationContext::local(
+        capability::InvocationId::new(context.invocation_id.clone()),
+        capability::Principal::Local {
+            session: context.principal.clone(),
+            preset: "wasm".to_string(),
+        },
+        workspace,
+    );
+    host.trace = capability::TraceContext::new(context.trace_id.clone(), context.span_id.clone());
+    if let Some(deadline_ms) = context.deadline_ms {
+        let now_ms = capability::unix_ms();
+        host.deadline = Some(
+            std::time::Instant::now()
+                + std::time::Duration::from_millis(deadline_ms.saturating_sub(now_ms)),
+        );
+    }
+    host
+}
+
+fn json_depth_ok(value: &Value, depth: usize) -> Result<(), ()> {
+    if depth > 32 {
+        return Err(());
+    }
+    match value {
+        Value::Array(items) => {
+            for item in items {
+                json_depth_ok(item, depth + 1)?;
+            }
+        }
+        Value::Object(object) => {
+            for item in object.values() {
+                json_depth_ok(item, depth + 1)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1760,6 +2507,12 @@ mod tests {
             deadline: Instant::now() + Duration::from_secs(5),
             cancelled: Arc::new(AtomicBool::new(false)),
             progress: None,
+            artifacts: capability::ArtifactService::new(),
+            capability_invocation: None,
+            capability_observer: None,
+            capability_invocation_id: None,
+            capability_last_sequence: 0,
+            max_output_bytes: 1024 * 1024,
             wasi: wasi_context().0,
             table: wasi_context().1,
         }
@@ -2009,6 +2762,92 @@ mod tests {
             .expect("the next call succeeds");
         assert_eq!(result["x"], 1);
         runtime.shutdown().await.expect("shutdown");
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    #[tokio::test]
+    async fn a_legacy_component_refuses_the_capability_protocol_and_host_artifacts_are_authorized()
+    {
+        let root = example_root();
+        let manifest = ferris_core::manifest_v2::load_package_manifest(&root).expect("manifest");
+        let scratch = scratch("capability-protocol");
+        let policy = Arc::new(
+            PolicyEngine::open(
+                scratch.join("grants.toml"),
+                scratch.join("audit.jsonl"),
+                PolicyMode::Enforce,
+            )
+            .expect("policy"),
+        );
+        let runtime = WasmRuntime::new(
+            &manifest,
+            &root,
+            &scratch.join("data"),
+            policy,
+            EventBus::new(),
+            None,
+            "{}".to_string(),
+            TestTrust::Local,
+        )
+        .expect("runtime");
+        let error = runtime
+            .describe_capability_handler("image")
+            .await
+            .expect_err("an old component exports no capability interface");
+        assert!(matches!(error, ExtensionError::UnsupportedRuntime { .. }));
+        runtime.shutdown().await.expect("shutdown");
+
+        let workspace = scratch.join("artifact-ws");
+        std::fs::create_dir_all(&workspace).expect("workspace");
+        let mut state = host_state(&workspace, &[]);
+        let mut host = capability::InvocationContext::local(
+            capability::InvocationId::new("inv:wasm"),
+            capability::Principal::Local {
+                session: "s".to_string(),
+                preset: "p".to_string(),
+            },
+            capability::WorkspaceId::new("ws:wasm").expect("workspace"),
+        );
+        host.trace = capability::TraceContext::new("trace", "span");
+        state.capability_invocation = Some(host.clone());
+        state.capability_invocation_id = Some("inv:wasm".to_string());
+        let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
+        bytes.extend_from_slice(b"wasm artifact");
+        let reference_json =
+            <HostState as capability_world::bsh::extension::capability_host::Host>::artifact_upload(
+                &mut state,
+                "image/png".to_string(),
+                bytes.clone(),
+                None,
+            )
+            .expect("upload");
+        let reference: capability::ArtifactRef =
+            serde_json::from_str(&reference_json).expect("reference json");
+        let read =
+            <HostState as capability_world::bsh::extension::capability_host::Host>::artifact_read(
+                &mut state,
+                reference.id.to_string(),
+            )
+            .expect("read");
+        assert_eq!(read, bytes);
+        assert!(matches!(
+            <HostState as capability_world::bsh::extension::capability_host::Host>::artifact_read(
+                &mut state,
+                "artifact-missing".to_string(),
+            ),
+            Err(capability_world::bsh::extension::types::HostError::Denied(
+                _
+            ))
+        ));
+        assert!(matches!(
+            <HostState as capability_world::bsh::extension::capability_host::Host>::capability_event(
+                &mut state,
+                "other-invocation".to_string(),
+                1,
+                "{\"type\":\"started\"}".to_string(),
+            ),
+            Err(capability_world::bsh::extension::types::HostError::Denied(_))
+        ));
         let _ = std::fs::remove_dir_all(&scratch);
     }
 }

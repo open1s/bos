@@ -90,6 +90,7 @@ pub(crate) struct FerrisRuntimeResolver {
     trust: ferris_sdk::types::TrustLevel,
     builtins: std::collections::BTreeMap<String, Arc<dyn ferris_sdk::host_runtime::Runtime>>,
     legacy: std::collections::BTreeMap<String, Arc<dyn ferris_sdk::host_runtime::Runtime>>,
+    artifacts: Option<agent::capability::ArtifactService>,
 }
 
 impl FerrisRuntimeResolver {
@@ -102,7 +103,15 @@ impl FerrisRuntimeResolver {
             trust: ferris_sdk::types::TrustLevel::Community,
             builtins: std::collections::BTreeMap::new(),
             legacy: std::collections::BTreeMap::new(),
+            artifacts: None,
         }
+    }
+
+    /// Share one host-managed artifact service with runtimes that support it.
+    #[must_use]
+    pub(crate) fn with_artifacts(mut self, artifacts: agent::capability::ArtifactService) -> Self {
+        self.artifacts = Some(artifacts);
+        self
     }
 
     /// Register one already-built host runtime for manager activation.
@@ -186,8 +195,12 @@ impl ferris_sdk::RuntimeResolver for FerrisRuntimeResolver {
                 Arc::new(inner) as Arc<dyn ferris_sdk::host_runtime::Runtime>
             }
             ferris_sdk::types::RuntimeKind::Process => {
-                let inner = ferris_sdk::host_runtime::process::ProcessRuntime::new(manifest, root)
-                    .map_err(runtime_error)?;
+                let mut inner =
+                    ferris_sdk::host_runtime::process::ProcessRuntime::new(manifest, root)
+                        .map_err(runtime_error)?;
+                if let Some(artifacts) = &self.artifacts {
+                    inner = inner.with_artifacts(artifacts.clone());
+                }
                 Arc::new(inner) as Arc<dyn ferris_sdk::host_runtime::Runtime>
             }
             ferris_sdk::types::RuntimeKind::Cordis => {
@@ -222,7 +235,7 @@ impl ferris_sdk::RuntimeResolver for FerrisRuntimeResolver {
             ferris_sdk::types::RuntimeKind::WasmComponent => {
                 let policy = self.policy.clone().ok_or_else(|| missing_port("policy"))?;
                 let events = self.events.clone().ok_or_else(|| missing_port("events"))?;
-                let inner = ferris_sdk::host_runtime::wasm::WasmRuntime::new(
+                let mut inner = ferris_sdk::host_runtime::wasm::WasmRuntime::new(
                     manifest,
                     root,
                     data_root,
@@ -233,6 +246,9 @@ impl ferris_sdk::RuntimeResolver for FerrisRuntimeResolver {
                     self.trust,
                 )
                 .map_err(runtime_error)?;
+                if let Some(artifacts) = &self.artifacts {
+                    inner = inner.with_artifacts(artifacts.clone());
+                }
                 Arc::new(inner) as Arc<dyn ferris_sdk::host_runtime::Runtime>
             }
             ferris_sdk::types::RuntimeKind::Mcp => {
@@ -456,6 +472,18 @@ impl ferris_sdk::ContributionSink for HostContributionSink {
                 message: format!("no host bundle for {extension}"),
                 details: serde_json::Value::Null,
             })?;
+        if !bundle.capability_providers.is_empty() {
+            super::capability_provider::validate_provider_handshake(
+                &bundle.runtime,
+                &bundle.capability_providers,
+            )
+            .await
+            .map_err(|error| ExtError {
+                code: ferris_sdk::ErrorCode::Contribution,
+                message: format!("capability provider handshake failed for {extension}: {error}"),
+                details: serde_json::Value::Null,
+            })?;
+        }
         let candidate = Arc::new(
             super::agent::PreparedBshContributions::prepare(
                 generation,

@@ -195,6 +195,26 @@ impl ManifestV2 {
                     message: "contribution.kind is required".to_string(),
                 });
             }
+            if !crate::provider::is_known_contribution_kind(&contribution.kind) {
+                return Err(ExtensionError::Manifest {
+                    path,
+                    message: format!("unknown contribution kind {:?}", contribution.kind),
+                });
+            }
+            if contribution.kind == crate::provider::CAPABILITY_PROVIDER_KIND
+                && let Err(reason) = crate::provider::CapabilityProviderContribution::parse_payload(
+                    contribution.id.clone(),
+                    &contribution.payload,
+                )
+            {
+                return Err(ExtensionError::Manifest {
+                    path,
+                    message: format!(
+                        "invalid capability-provider contribution {}: {reason}",
+                        contribution.id
+                    ),
+                });
+            }
             let key = (contribution.kind.clone(), contribution.id.clone());
             if !seen.insert(key) {
                 return Err(ExtensionError::Manifest {
@@ -294,6 +314,13 @@ impl ManifestV2 {
                 });
             }
         }
+        for provider in &legacy.contributes.capability_providers {
+            contributions.push(ContributionSpecV2 {
+                kind: crate::provider::CAPABILITY_PROVIDER_KIND.to_string(),
+                id: provider.id.clone(),
+                payload: provider.to_payload(),
+            });
+        }
         for topic in &legacy.contributes.events {
             if let Ok(id) = ContributionId::parse(topic.clone()) {
                 contributions.push(ContributionSpecV2 {
@@ -374,6 +401,17 @@ impl ManifestV2 {
                 "event.subscribe" => contributes.events.push(id.as_str().to_string()),
                 "event.publish" => contributes.publishes.push(id.as_str().to_string()),
                 "hook" => contributes.hooks.push(id.as_str().to_string()),
+                "capability-provider" => {
+                    let provider = crate::provider::CapabilityProviderContribution::parse_payload(
+                        id,
+                        &contribution.payload,
+                    )
+                    .map_err(|reason| ExtensionError::Manifest {
+                        path: Path::new(MANIFEST_FILE).to_path_buf(),
+                        message: format!("invalid capability-provider contribution: {reason}"),
+                    })?;
+                    contributes.capability_providers.push(provider);
+                }
                 other => {
                     return Err(ExtensionError::Manifest {
                         path: Path::new(MANIFEST_FILE).to_path_buf(),
@@ -662,5 +700,121 @@ id = "echo"
         );
         let legacy = load_package_manifest(temp.path()).expect("load");
         assert_eq!(legacy.contributes.hooks.len(), 3);
+    }
+
+    fn presentation_manifest(extra_contribution: &str) -> String {
+        format!(
+            r#"
+schema_version = "2.0"
+[extension]
+id = "com.example.images"
+name = "Images"
+version = "1.0.0"
+description = "Capability provider"
+[compatibility]
+host = ">=3.0.0"
+extension_api = ">=1.0.0"
+[runtime]
+kind = "process"
+config = {{ entry = "python3", args = ["server.py"] }}
+{extra_contribution}
+"#
+        )
+    }
+
+    #[test]
+    fn capability_provider_survives_normalization_and_round_trips() {
+        let text = presentation_manifest(
+            r#"
+[[contribution]]
+kind = "capability-provider"
+id = "image"
+[contribution.payload]
+descriptor = "providers/image.json"
+handler = "image"
+protocol = "1"
+"#,
+        );
+        let v2 = ManifestV2::parse(&text, Path::new("extension.toml")).expect("parse");
+        let legacy = v2.clone().into_legacy().expect("normalize");
+        assert_eq!(legacy.contributes.capability_providers.len(), 1);
+        let provider = &legacy.contributes.capability_providers[0];
+        assert_eq!(provider.id.as_str(), "image");
+        assert_eq!(provider.handler, "image");
+        assert_eq!(provider.descriptor, "providers/image.json");
+        assert_eq!(provider.protocol, "1");
+        let migrated = ManifestV2::from_legacy(&legacy);
+        let serialized = migrated.to_toml().expect("serialize");
+        let reparsed =
+            ManifestV2::parse(&serialized, Path::new("extension.toml")).expect("reparse");
+        let again = reparsed.into_legacy().expect("normalize again");
+        assert_eq!(
+            again.contributes.capability_providers,
+            legacy.contributes.capability_providers
+        );
+    }
+
+    #[test]
+    fn unknown_contribution_kinds_fail_validation_before_activation() {
+        let text = presentation_manifest(
+            r#"
+[[contribution]]
+kind = "image-provider"
+id = "image"
+"#,
+        );
+        let error = ManifestV2::parse(&text, Path::new("extension.toml"))
+            .expect_err("unknown kind must fail");
+        assert!(error.to_string().contains("unknown contribution kind"));
+    }
+
+    #[test]
+    fn an_invalid_capability_provider_payload_fails_validation() {
+        for payload in [
+            r#"handler = "image""#,
+            r#"descriptor = "providers/image.json""#,
+            r#"descriptor = "../escape.json"
+handler = "image""#,
+            r#"descriptor = "providers/image.json"
+handler = "image"
+protocol = "2""#,
+            r#"descriptor = "providers/image.json"
+handler = "image"
+unexpected = true"#,
+        ] {
+            let text = presentation_manifest(&format!(
+                r#"
+[[contribution]]
+kind = "capability-provider"
+id = "image"
+[contribution.payload]
+{payload}
+"#
+            ));
+            let error = ManifestV2::parse(&text, Path::new("extension.toml"))
+                .expect_err("invalid payload must fail");
+            assert!(error.to_string().contains("capability-provider"), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_provider_descriptor_document_validates_its_top_level_shape() {
+        let good = r#"{"provider":"image","capabilities":[{"id":{"provider":"image","name":"ai.image.generate"}}]}"#;
+        crate::provider::validate_provider_descriptor_document(good, "image").expect("valid");
+        assert!(crate::provider::validate_provider_descriptor_document(good, "video").is_err());
+        assert!(
+            crate::provider::validate_provider_descriptor_document(
+                r#"{"provider":"image","capabilities":[]}"#,
+                "image"
+            )
+            .is_err()
+        );
+        assert!(
+            crate::provider::validate_provider_descriptor_document(
+                r#"{"provider":"image","unknown":true,"capabilities":[{"id":"image/a"}]}"#,
+                "image"
+            )
+            .is_err()
+        );
     }
 }

@@ -7,6 +7,9 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use capability::artifact::{ArtifactId, ArtifactRef, ArtifactService, MAX_ARTIFACT_TRANSFER_CHUNK};
 use capability::transport::{FederationMessage, FederationTransport, unix_ms};
 use capability::{
     CancelToken, CapabilityDescriptor, CapabilityError, CapabilityId, CapabilityOutput,
@@ -438,6 +441,7 @@ pub fn kind_payload_limit(kind: &str) -> u64 {
         "knowledge_query" | "knowledge_publication" => 512 * 1024,
         "task_create" => 128 * 1024,
         "delegate" => 64 * 1024,
+        "artifact_read" => 128 * 1024,
         _ => 64 * 1024,
     }
 }
@@ -634,6 +638,8 @@ pub struct FederationNode {
     knowledge_path: Option<PathBuf>,
     /// The host store that makes artifact deletion real.
     artifact_store: Option<Arc<dyn ArtifactStore>>,
+    /// Host-managed artifacts this node serves to explicitly granted peers.
+    capability_artifacts: Option<ArtifactService>,
     /// The policy revision attached to discovery publications.
     policy_revision: u64,
     /// Independent admission budgets for handler classes and streams.
@@ -701,6 +707,7 @@ impl FederationNode {
             peer_path: None,
             knowledge_path: None,
             artifact_store: None,
+            capability_artifacts: None,
             policy_revision: 0,
             admission_limits: AdmissionLimits::default(),
             next_correlation: AtomicU64::new(0),
@@ -1006,6 +1013,13 @@ impl FederationNode {
         self
     }
 
+    /// Serve capability artifacts from this host-managed service. Every read
+    /// still requires the owner's explicit per-node grant on the artifact.
+    pub fn with_capability_artifacts(mut self, service: ArtifactService) -> Self {
+        self.capability_artifacts = Some(service);
+        self
+    }
+
     /// Persist the local knowledge store after each publication or revocation.
     pub fn with_knowledge_persistence(mut self, path: impl Into<PathBuf>) -> Self {
         self.knowledge_path = Some(path.into());
@@ -1302,6 +1316,7 @@ impl FederationNode {
         let knowledge_authorizer = self.knowledge_authorizer.clone();
         let knowledge_path = self.knowledge_path.clone();
         let artifact_store = self.artifact_store.clone();
+        let capability_artifacts = self.capability_artifacts.clone();
         let streams = Arc::clone(&self.streams);
         let coordinator = self.coordinator.clone();
         let coordinator_path = self.coordinator_path.clone();
@@ -1724,6 +1739,21 @@ impl FederationNode {
                             let _ = transport.send(&envelope.sender, reply).await;
                         });
                     }
+                    "artifact_read" => {
+                        let identity = identity.clone();
+                        let transport = Arc::clone(&transport);
+                        let peers = Arc::clone(&peers);
+                        let artifacts = capability_artifacts.clone();
+                        let audit = audit.clone();
+                        tokio::spawn(async move {
+                            let _permit = permit;
+                            let reply = serve_artifact_read(
+                                &identity, &peers, &artifacts, &audit, &envelope,
+                            )
+                            .await;
+                            let _ = transport.send(&envelope.sender, reply).await;
+                        });
+                    }
                     "rotation" => {
                         let identity = identity.clone();
                         let transport = Arc::clone(&transport);
@@ -1916,10 +1946,11 @@ impl FederationNode {
                 payload["resource"] = json!(resource);
             }
         }
-        let reply = match self
-            .round_trip(peer, "invoke", payload, context.deadline)
-            .await
-        {
+        let reply = match tokio::select! {
+            biased;
+            reply = self.round_trip(peer, "invoke", payload, context.deadline) => reply,
+            _ = context.cancel.cancelled() => Err(CapabilityError::Cancelled),
+        } {
             Ok(reply) => reply,
             Err(error) => {
                 let mut event = FederationEvent::new(
@@ -2488,6 +2519,141 @@ impl FederationNode {
         Ok(catalogue)
     }
 
+    /// Fetch a host-managed artifact from the peer that holds its custody.
+    ///
+    /// The peer must be trusted and must have been granted explicit per-node
+    /// access to that artifact; discovery alone never authorizes this read.
+    pub async fn fetch_artifact(
+        &self,
+        peer: &NodeId,
+        artifact: &ArtifactRef,
+        context: &InvocationContext,
+    ) -> Result<Vec<u8>, CapabilityError> {
+        let trusted = self
+            .peers
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_trusted(peer, unix_ms());
+        if !trusted {
+            return Err(CapabilityError::Denied {
+                reason: format!("peer {peer} is not enrolled"),
+                policy: None,
+            });
+        }
+        let mut offset = 0u64;
+        let mut bytes = Vec::new();
+        let mut metadata: Option<ArtifactRef> = None;
+        loop {
+            if bytes.len() as u64 > 64 * 1024 * 1024 {
+                return Err(CapabilityError::ResourceLimit {
+                    message: "federated artifact exceeds 64 MiB".to_string(),
+                });
+            }
+            let reply = self
+                .round_trip(
+                    peer,
+                    "artifact_read",
+                    json!({
+                        "artifact_id": artifact.id.to_string(),
+                        "offset": offset,
+                        "max_bytes": MAX_ARTIFACT_TRANSFER_CHUNK,
+                    }),
+                    context.deadline,
+                )
+                .await?;
+            if reply.get("ok").and_then(Value::as_bool) != Some(true) {
+                return Err(wire_error(&reply, None));
+            }
+            let response_offset = reply.get("offset").and_then(Value::as_u64).ok_or_else(|| {
+                CapabilityError::Invalid {
+                    message: "artifact reply has no offset".to_string(),
+                }
+            })?;
+            if response_offset != offset {
+                return Err(CapabilityError::Invalid {
+                    message: format!(
+                        "artifact reply offset {response_offset} does not match requested offset {offset}"
+                    ),
+                });
+            }
+            if let Some(raw) = reply.get("artifact") {
+                let parsed: ArtifactRef = serde_json::from_value(raw.clone()).map_err(|error| {
+                    CapabilityError::Invalid {
+                        message: format!("artifact metadata is invalid: {error}"),
+                    }
+                })?;
+                if parsed.id != artifact.id {
+                    return Err(CapabilityError::Invalid {
+                        message: "artifact reply names a different artifact".to_string(),
+                    });
+                }
+                if parsed.media_type != artifact.media_type {
+                    return Err(CapabilityError::Invalid {
+                        message: format!(
+                            "artifact media type {} does not match expected {}",
+                            parsed.media_type, artifact.media_type
+                        ),
+                    });
+                }
+                if let (Some(expected), Some(actual)) = (&artifact.digest, &parsed.digest)
+                    && expected != actual
+                {
+                    return Err(CapabilityError::ProviderFailed {
+                        message: "artifact digest changed between custody and reply".to_string(),
+                    });
+                }
+                metadata = Some(parsed);
+            }
+            let encoded = reply.get("bytes").and_then(Value::as_str).ok_or_else(|| {
+                CapabilityError::Invalid {
+                    message: "artifact reply has no bytes".to_string(),
+                }
+            })?;
+            let chunk = STANDARD
+                .decode(encoded)
+                .map_err(|error| CapabilityError::Invalid {
+                    message: format!("artifact chunk is not base64: {error}"),
+                })?;
+            if chunk.len() > MAX_ARTIFACT_TRANSFER_CHUNK {
+                return Err(CapabilityError::ResourceLimit {
+                    message: "artifact chunk exceeds the transfer bound".to_string(),
+                });
+            }
+            bytes.extend_from_slice(&chunk);
+            let done = reply.get("done").and_then(Value::as_bool).unwrap_or(false);
+            if done {
+                break;
+            }
+            if chunk.is_empty() {
+                return Err(CapabilityError::Invalid {
+                    message: "artifact reply made no progress".to_string(),
+                });
+            }
+            offset = bytes.len() as u64;
+        }
+        let reference = metadata.as_ref().unwrap_or(artifact);
+        if let Some(limit) = reference.size_bytes
+            && bytes.len() as u64 != limit
+        {
+            return Err(CapabilityError::ProviderFailed {
+                message: format!(
+                    "artifact transfer returned {} bytes; expected {limit}",
+                    bytes.len()
+                ),
+            });
+        }
+        if let Some(digest) = &reference.digest {
+            let actual = Sha256::digest(&bytes);
+            let actual_hex: String = actual.iter().map(|byte| format!("{byte:02x}")).collect();
+            if actual_hex != digest.value {
+                return Err(CapabilityError::ProviderFailed {
+                    message: "artifact integrity check failed".to_string(),
+                });
+            }
+        }
+        Ok(bytes)
+    }
+
     async fn round_trip(
         &self,
         peer: &NodeId,
@@ -2843,6 +3009,10 @@ fn error_payload(error: CapabilityError) -> Value {
         CapabilityError::ProviderFailed { message } => ("provider_failed", message),
         CapabilityError::Transport { message, .. } => ("transport", message),
         CapabilityError::UnknownOutcome { message } => ("unknown_outcome", message),
+        CapabilityError::ResourceLimit { message } => ("resource_limit", message),
+        CapabilityError::JobNotReady { job, state } => {
+            ("job_not_ready", format!("{job} is {state}"))
+        }
     };
     json!({ "ok": false, "error": { "kind": kind, "message": message } })
 }
@@ -2877,6 +3047,8 @@ fn error_kind(error: &CapabilityError) -> &'static str {
         CapabilityError::ProviderFailed { .. } => "provider_failed",
         CapabilityError::Transport { .. } => "transport",
         CapabilityError::UnknownOutcome { .. } => "unknown_outcome",
+        CapabilityError::ResourceLimit { .. } => "resource_limit",
+        CapabilityError::JobNotReady { .. } => "job_not_ready",
     }
 }
 
@@ -2891,7 +3063,11 @@ fn error_reason(error: &CapabilityError) -> Option<String> {
         | CapabilityError::Transport {
             message: reason, ..
         }
-        | CapabilityError::UnknownOutcome { message: reason } => Some(reason.clone()),
+        | CapabilityError::UnknownOutcome { message: reason }
+        | CapabilityError::ResourceLimit { message: reason } => Some(reason.clone()),
+        CapabilityError::JobNotReady { job, state } => {
+            Some(format!("job {job} is not ready ({state})"))
+        }
         CapabilityError::Timeout { elapsed_ms, .. } => {
             Some(format!("timed out after {elapsed_ms} ms"))
         }
@@ -3054,6 +3230,11 @@ fn wire_error(payload: &Value, capability: Option<&CapabilityId>) -> CapabilityE
         },
         "cancelled" => CapabilityError::Cancelled,
         "unknown_outcome" => CapabilityError::UnknownOutcome { message },
+        "resource_limit" => CapabilityError::ResourceLimit { message },
+        "job_not_ready" => CapabilityError::JobNotReady {
+            job: String::new(),
+            state: message,
+        },
         _ => CapabilityError::ProviderFailed { message },
     }
 }
@@ -3371,6 +3552,89 @@ async fn serve_knowledge_query(
         ),
         Err(error) => seal_reply(identity, envelope, error_payload(error.into())),
     }
+}
+
+async fn serve_artifact_read(
+    identity: &NodeIdentity,
+    peers: &Arc<RwLock<PeerStore>>,
+    artifacts: &Option<ArtifactService>,
+    audit: &Option<Arc<dyn FederationAudit>>,
+    envelope: &Envelope,
+) -> Vec<u8> {
+    let started = Instant::now();
+    let inner = async {
+        if let Err(error) = authorize_sender(peers, &envelope.sender, &[]) {
+            return seal_reply(identity, envelope, error_payload(error));
+        }
+        let Some(service) = artifacts else {
+            return seal_reply(
+                identity,
+                envelope,
+                error_payload(CapabilityError::Unavailable {
+                    reason: "this Node serves no capability artifacts".to_string(),
+                }),
+            );
+        };
+        let id = match envelope
+            .payload
+            .get("artifact_id")
+            .and_then(Value::as_str)
+            .map(str::parse::<ArtifactId>)
+        {
+            Some(Ok(id)) => id,
+            _ => {
+                return seal_reply(
+                    identity,
+                    envelope,
+                    error_payload(CapabilityError::Invalid {
+                        message: "artifact_read requires a valid artifact_id".to_string(),
+                    }),
+                );
+            }
+        };
+        let offset = envelope
+            .payload
+            .get("offset")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let max_bytes = envelope
+            .payload
+            .get("max_bytes")
+            .and_then(Value::as_u64)
+            .unwrap_or(MAX_ARTIFACT_TRANSFER_CHUNK as u64);
+        if max_bytes == 0 || max_bytes > MAX_ARTIFACT_TRANSFER_CHUNK as u64 {
+            return seal_reply(
+                identity,
+                envelope,
+                error_payload(CapabilityError::Invalid {
+                    message: format!(
+                        "artifact_read max_bytes must be 1..={MAX_ARTIFACT_TRANSFER_CHUNK}"
+                    ),
+                }),
+            );
+        }
+        match service.remote_chunk(&id, &envelope.sender, offset, max_bytes as usize, unix_ms()) {
+            Ok((bytes, done, reference)) => seal_reply(
+                identity,
+                envelope,
+                json!({
+                    "ok": true,
+                    "artifact": reference,
+                    "offset": offset,
+                    "done": done,
+                    "bytes": STANDARD.encode(bytes),
+                }),
+            ),
+            Err(error) => seal_reply(
+                identity,
+                envelope,
+                error_payload(CapabilityError::from(error)),
+            ),
+        }
+    }
+    .await;
+    record_reply(audit, envelope, "artifact_read", started, &inner);
+    inner
 }
 
 async fn serve_artifact_cleanup(

@@ -5,6 +5,7 @@
 pub(crate) mod activation;
 mod agent;
 pub(crate) mod agent_surface;
+pub(crate) mod capability_provider;
 use std::sync::Arc;
 
 mod cli;

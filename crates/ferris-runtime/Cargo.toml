@@ -28,6 +28,7 @@ windows-sys = { version = "0.61", features = [
 
 [dependencies]
 ferris-core = { path = "../ferris-core", features = ["tokio"] }
+capability = { path = "../capability" }
 hostkit = { path = "../hostkit" }
 # The surface-provider adapter. Pinned exactly: cordis-core is an execution
 # host for Rust surface providers, kept out of the contract crate.

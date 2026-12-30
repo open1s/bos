@@ -23,6 +23,7 @@ pub(crate) struct PublishedContributionSnapshot {
     agent: Arc<AgentContributionSnapshot>,
     commands: Arc<[CommandSurface]>,
     panels: Arc<[PanelSurface]>,
+    capability_providers: Arc<[Arc<super::capability_provider::FerrisCapabilityProvider>]>,
 }
 
 impl PublishedContributionSnapshot {
@@ -40,6 +41,33 @@ impl PublishedContributionSnapshot {
 
     pub(crate) fn panels(&self) -> &[PanelSurface] {
         &self.panels
+    }
+
+    pub(crate) fn capability_providers(
+        &self,
+    ) -> &[Arc<super::capability_provider::FerrisCapabilityProvider>] {
+        &self.capability_providers
+    }
+
+    pub(crate) fn capability_provider(
+        &self,
+        provider: &agent::capability::ProviderId,
+    ) -> Option<&Arc<super::capability_provider::FerrisCapabilityProvider>> {
+        self.capability_providers
+            .iter()
+            .find(|candidate| candidate.id() == provider)
+    }
+
+    pub(crate) fn capability_catalogue(
+        &self,
+    ) -> Result<agent::capability::Catalogue, agent::capability::CapabilityError> {
+        let mut catalogue = agent::capability::Catalogue::new();
+        for provider in self.capability_providers.iter() {
+            for descriptor in provider.descriptors() {
+                catalogue.insert(descriptor.clone())?;
+            }
+        }
+        Ok(catalogue)
     }
 
     pub(crate) fn generation_ids(&self) -> impl Iterator<Item = ferris_sdk::GenerationId> + '_ {
@@ -88,6 +116,7 @@ impl PublishedContributionRoot {
                 agent,
                 commands: Vec::<CommandSurface>::new().into(),
                 panels: Vec::<PanelSurface>::new().into(),
+                capability_providers: Vec::new().into(),
             })),
             retired: Arc::new(std::sync::Mutex::new(Vec::new())),
         }
@@ -472,6 +501,56 @@ impl ContributionRequestView {
         &self.root.panels
     }
 
+    pub(crate) fn capability_providers(
+        &self,
+    ) -> &[Arc<super::capability_provider::FerrisCapabilityProvider>] {
+        &self.root.capability_providers
+    }
+
+    pub(crate) fn capability_provider(
+        &self,
+        provider: &agent::capability::ProviderId,
+    ) -> Option<&Arc<super::capability_provider::FerrisCapabilityProvider>> {
+        self.root.capability_provider(provider)
+    }
+
+    pub(crate) fn capability_catalogue(
+        &self,
+    ) -> Result<agent::capability::Catalogue, agent::capability::CapabilityError> {
+        self.root.capability_catalogue()
+    }
+
+    /// Resolve one provider from this pinned view and bind it to the exact
+    /// generation lease acquired with the view.
+    pub(crate) fn pinned_capability_provider(
+        &self,
+        provider_id: &agent::capability::ProviderId,
+    ) -> Option<Arc<dyn agent::capability::CapabilityProvider>> {
+        let provider = self.root.capability_provider(provider_id)?;
+        let lease = self
+            .leases
+            .iter()
+            .find(|lease| lease.generation_id() == provider.generation_id())?
+            .clone();
+        Some(Arc::new(
+            super::capability_provider::PinnedFerrisCapabilityProvider::new(
+                Arc::clone(provider),
+                lease,
+            ),
+        ))
+    }
+
+    /// Every provider in this pinned view as a generation-pinned handle.
+    pub(crate) fn pinned_capability_providers(
+        &self,
+    ) -> Vec<Arc<dyn agent::capability::CapabilityProvider>> {
+        self.root
+            .capability_providers
+            .iter()
+            .filter_map(|provider| self.pinned_capability_provider(provider.id()))
+            .collect()
+    }
+
     pub(crate) fn pinned_generations(&self) -> impl Iterator<Item = ferris_sdk::GenerationId> + '_ {
         self.leases
             .iter()
@@ -557,6 +636,7 @@ fn build_snapshot(
     let mut skills = Vec::new();
     let mut commands = Vec::new();
     let mut panels = Vec::new();
+    let mut capability_providers = Vec::new();
     let mut names = Vec::<(String, &'static str)>::new();
 
     let mut ordered_generations: Vec<_> = generations.values().collect();
@@ -576,17 +656,25 @@ fn build_snapshot(
                 .iter()
                 .map(|tool| (tool.name().to_owned(), "tool")),
         );
+        names.extend(candidate.capability_providers.iter().flat_map(|provider| {
+            provider
+                .descriptors()
+                .iter()
+                .map(|descriptor| (descriptor.surface.as_str().to_owned(), "capability"))
+        }));
         if agent_visible.contains(&candidate.generation_id()) {
             tools.extend(candidate.agent.tools().iter().cloned());
             prompt_fragments.extend(candidate.agent.prompt_fragments().iter().cloned());
             conditional_prompts.extend(candidate.agent.conditional_prompts().iter().cloned());
             skills.extend(candidate.agent.skills().iter().cloned());
+            capability_providers.extend(candidate.capability_providers.iter().cloned());
         }
         // Preserve the established suspend contract: commands and panels are
         // host registrations, not Agent execution context.
         commands.extend(candidate.commands.iter().cloned());
         panels.extend(candidate.panels.iter().cloned());
     }
+    capability_providers.sort_by(|left, right| left.id().cmp(right.id()));
     names.extend(commands.iter().map(|item| (item.name.clone(), "command")));
     names.extend(panels.iter().map(|item| (item.panel_id.clone(), "panel")));
     names.sort_by(|left, right| left.0.cmp(&right.0));
@@ -617,6 +705,7 @@ fn build_snapshot(
         agent,
         commands: commands.into(),
         panels: panels.into(),
+        capability_providers: capability_providers.into(),
     })
 }
 

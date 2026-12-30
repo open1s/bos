@@ -160,11 +160,17 @@ pub struct InvocationLimits {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FeatureSet {
     /// Partial output can be streamed.
+    #[serde(default)]
     pub streaming: bool,
     /// A running invocation can be cancelled by id.
+    #[serde(default)]
     pub cancellation: bool,
     /// Progress can be reported.
+    #[serde(default)]
     pub progress: bool,
+    /// The capability runs as an independently observable long-running job.
+    #[serde(default)]
+    pub jobs: bool,
 }
 
 /// One versioned, described unit of functionality.
@@ -295,5 +301,181 @@ impl CapabilityDescriptor {
     pub fn with_visibility(mut self, visibility: Visibility) -> Self {
         self.visibility = visibility;
         self
+    }
+}
+
+/// Largest serialized capability descriptor accepted from an extension.
+pub const MAX_DESCRIPTOR_BYTES: usize = 256 * 1024;
+/// Largest JSON Schema nesting accepted from an extension.
+pub const MAX_SCHEMA_DEPTH: usize = 32;
+/// Largest number of JSON nodes in one schema.
+pub const MAX_SCHEMA_NODES: usize = 4_096;
+
+/// Validate one extension-provided descriptor against the bounded contract.
+pub fn validate_descriptor(
+    descriptor: &CapabilityDescriptor,
+) -> Result<(), crate::CapabilityError> {
+    let invalid = |message: String| crate::CapabilityError::Invalid { message };
+    if descriptor.id.provider.as_str().is_empty() || descriptor.id.name.is_empty() {
+        return Err(invalid(
+            "descriptor id must be provider-qualified".to_string(),
+        ));
+    }
+    if descriptor.surface.as_str().is_empty() || descriptor.surface.as_str().len() > 64 {
+        return Err(invalid(
+            "descriptor surface must be 1..=64 characters".to_string(),
+        ));
+    }
+    if !descriptor
+        .surface
+        .as_str()
+        .chars()
+        .all(|character| character.is_ascii_alphanumeric() || matches!(character, '.' | '_' | '-'))
+    {
+        return Err(invalid(format!(
+            "descriptor surface {:?} uses unsupported characters",
+            descriptor.surface.as_str()
+        )));
+    }
+    if descriptor.display_name.trim().is_empty() || descriptor.display_name.len() > 128 {
+        return Err(invalid(
+            "descriptor display_name must be 1..=128 bytes".to_string(),
+        ));
+    }
+    if descriptor.description.len() > 4_096 {
+        return Err(invalid(
+            "descriptor description must be at most 4096 bytes".to_string(),
+        ));
+    }
+    if !descriptor.input_schema.is_object() {
+        return Err(invalid(
+            "descriptor input_schema must be a JSON Schema object".to_string(),
+        ));
+    }
+    check_schema_bounds(&descriptor.input_schema, "input_schema")?;
+    if let Some(schema) = &descriptor.output.schema {
+        check_schema_bounds(schema, "output.schema")?;
+    }
+    if descriptor.output.content_types.len() > 32 {
+        return Err(invalid(
+            "descriptor declares more than 32 output content types".to_string(),
+        ));
+    }
+    for content_type in &descriptor.output.content_types {
+        if content_type.is_empty() || content_type.len() > 127 {
+            return Err(invalid(
+                "output content types must be 1..=127 characters".to_string(),
+            ));
+        }
+        crate::artifact::validate_media_type(content_type)
+            .map_err(|error| invalid(format!("invalid output content type: {error}")))?;
+    }
+    if descriptor.permissions.len() > 32 {
+        return Err(invalid(
+            "descriptor declares more than 32 permissions".to_string(),
+        ));
+    }
+    for permission in &descriptor.permissions {
+        let value = permission.as_str();
+        if value.is_empty()
+            || value.len() > 128
+            || !value.chars().all(|character| {
+                character.is_ascii_alphanumeric()
+                    || matches!(character, '.' | '_' | ':' | '-' | '/')
+            })
+        {
+            return Err(invalid(format!("invalid permission {value:?}")));
+        }
+    }
+    if descriptor.side_effects.len() > 16 {
+        return Err(invalid(
+            "descriptor declares more than 16 side effects".to_string(),
+        ));
+    }
+    if let Some(timeout) = descriptor.limits.timeout_ms
+        && timeout == 0
+    {
+        return Err(invalid("limits.timeout_ms must be positive".to_string()));
+    }
+    if descriptor.limits.max_input_bytes == Some(0) || descriptor.limits.max_output_bytes == Some(0)
+    {
+        return Err(invalid(
+            "limits.max_input_bytes and max_output_bytes must be positive".to_string(),
+        ));
+    }
+    if descriptor.limits.max_concurrency == Some(0) {
+        return Err(invalid(
+            "limits.max_concurrency must be positive".to_string(),
+        ));
+    }
+    if descriptor.supports.jobs && !descriptor.supports.cancellation {
+        return Err(invalid(
+            "a job capability must also declare cancellation support".to_string(),
+        ));
+    }
+    if descriptor.supports.streaming && descriptor.output.content_types.is_empty() {
+        return Err(invalid(
+            "a streaming capability must declare output content types".to_string(),
+        ));
+    }
+    let bytes = serde_json::to_vec(descriptor).map_err(|error| invalid(error.to_string()))?;
+    if bytes.len() > MAX_DESCRIPTOR_BYTES {
+        return Err(invalid(format!(
+            "descriptor is {} bytes; limit is {MAX_DESCRIPTOR_BYTES}",
+            bytes.len()
+        )));
+    }
+    Ok(())
+}
+
+fn check_schema_bounds(
+    value: &serde_json::Value,
+    field: &str,
+) -> Result<(), crate::CapabilityError> {
+    let mut nodes = 0usize;
+    check_schema_node(value, field, 0, &mut nodes)
+}
+
+fn check_schema_node(
+    value: &serde_json::Value,
+    field: &str,
+    depth: usize,
+    nodes: &mut usize,
+) -> Result<(), crate::CapabilityError> {
+    if depth > MAX_SCHEMA_DEPTH {
+        return Err(crate::CapabilityError::Invalid {
+            message: format!("{field} nests deeper than {MAX_SCHEMA_DEPTH} levels"),
+        });
+    }
+    *nodes = nodes.saturating_add(1);
+    if *nodes > MAX_SCHEMA_NODES {
+        return Err(crate::CapabilityError::Invalid {
+            message: format!("{field} exceeds {MAX_SCHEMA_NODES} JSON nodes"),
+        });
+    }
+    match value {
+        serde_json::Value::String(text) if text.len() > 4_096 => {
+            Err(crate::CapabilityError::Invalid {
+                message: format!("{field} contains a string longer than 4096 bytes"),
+            })
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                check_schema_node(item, field, depth + 1, nodes)?;
+            }
+            Ok(())
+        }
+        serde_json::Value::Object(object) => {
+            for (key, value) in object {
+                if key.len() > 256 {
+                    return Err(crate::CapabilityError::Invalid {
+                        message: format!("{field} contains a key longer than 256 bytes"),
+                    });
+                }
+                check_schema_node(value, field, depth + 1, nodes)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
     }
 }

@@ -115,6 +115,7 @@ fn describe(
                 streaming,
                 cancellation: cancelable,
                 progress: streaming,
+                jobs: false,
             })
             .with_surface(SurfaceName::new(name))
             .with_visibility(Visibility::Granted),

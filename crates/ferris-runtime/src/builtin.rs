@@ -5,7 +5,9 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use serde_json::Value;
 
-use crate::contract::{CallContext, Runtime, ToolDescriptor};
+use crate::contract::{
+    CallContext, CapabilityEventObserver, CapabilityRuntimeCall, Runtime, ToolDescriptor,
+};
 use ferris_core::manifest::Manifest;
 use ferris_core::types::{ExtensionError, ExtensionId, RuntimeKind};
 
@@ -46,6 +48,28 @@ pub trait BuiltinExtension: Send + Sync {
     /// Each must match a provides declaration in the manifest.
     fn provided_services(&self) -> Vec<crate::contract::ProvidedService> {
         Vec::new()
+    }
+
+    /// Capability descriptors for one declared handler, as shared capability
+    /// descriptor JSON values. Default: capability providers unsupported.
+    fn capability_descriptors(&self, _handler: &str) -> Option<Vec<Value>> {
+        None
+    }
+
+    /// Invoke one declared capability handler.
+    async fn invoke_capability(
+        &self,
+        _call: CapabilityRuntimeCall,
+        _observer: Option<Arc<dyn CapabilityEventObserver>>,
+    ) -> Result<Value, ExtensionError> {
+        Err(ExtensionError::UnsupportedRuntime {
+            kind: "builtin capability provider".to_string(),
+        })
+    }
+
+    /// Cancel one exact in-flight capability invocation.
+    async fn cancel_capability(&self, _invocation_id: &str) -> Result<bool, ExtensionError> {
+        Ok(false)
     }
 }
 
@@ -167,6 +191,58 @@ impl Runtime for BuiltinRuntime {
 
     fn provided_services(&self) -> Vec<crate::contract::ProvidedService> {
         self.extension.provided_services()
+    }
+
+    async fn describe_capability_handler(
+        &self,
+        handler: &str,
+    ) -> Result<Vec<Value>, ExtensionError> {
+        let declared = self
+            .manifest
+            .contributes
+            .capability_providers
+            .iter()
+            .any(|provider| provider.handler == handler);
+        if !declared {
+            return Err(ExtensionError::NotFound {
+                id: format!("{}::capability::{handler}", self.manifest.id()),
+            });
+        }
+        self.extension
+            .capability_descriptors(handler)
+            .ok_or_else(|| ExtensionError::UnsupportedRuntime {
+                kind: format!("builtin capability handler {handler}"),
+            })
+    }
+
+    async fn invoke_capability(
+        &self,
+        call: CapabilityRuntimeCall,
+        observer: Option<Arc<dyn CapabilityEventObserver>>,
+    ) -> Result<Value, ExtensionError> {
+        let declared = self
+            .manifest
+            .contributes
+            .capability_providers
+            .iter()
+            .any(|provider| {
+                provider.id.as_str() == call.provider && provider.handler == call.handler
+            });
+        if !declared {
+            return Err(ExtensionError::NotFound {
+                id: format!(
+                    "{}::capability::{}::{}",
+                    self.manifest.id(),
+                    call.provider,
+                    call.handler
+                ),
+            });
+        }
+        self.extension.invoke_capability(call, observer).await
+    }
+
+    async fn cancel_capability(&self, invocation_id: &str) -> Result<bool, ExtensionError> {
+        self.extension.cancel_capability(invocation_id).await
     }
 }
 

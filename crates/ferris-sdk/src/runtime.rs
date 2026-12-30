@@ -69,6 +69,12 @@ pub trait Extension: Send + Sync {
     /// Invoke one contribution.
     async fn invoke(&self, call: &Call, ctx: &InvokeContext) -> Result<Value>;
 
+    /// Capability handlers registered by this activation, keyed by the handler
+    /// id declared in the manifest's `capability-provider` contributions.
+    fn capability_handlers(&self) -> Vec<crate::NamedCapabilityHandler> {
+        Vec::new()
+    }
+
     /// Shut down.
     async fn shutdown(&self) -> Result<()> {
         Ok(())
@@ -136,6 +142,92 @@ impl<E: Extension> ExtensionRuntime<E> {
             },
         )
         .await
+    }
+}
+
+impl<E: Extension> ExtensionRuntime<E> {
+    /// Capability handlers this extension registered for its activation.
+    pub fn capability_handlers(&self) -> Vec<crate::NamedCapabilityHandler> {
+        self.extension.capability_handlers()
+    }
+
+    /// Describe one registered handler after validating its descriptors.
+    pub async fn describe_capability_handler(
+        &self,
+        handler: &str,
+    ) -> Result<Vec<capability::CapabilityDescriptor>> {
+        let registered = self.capability_handlers();
+        let found = registered
+            .iter()
+            .find(|item| item.handler == handler)
+            .ok_or_else(|| {
+                runtime_error(format!("capability handler {handler:?} is not registered"))
+            })?;
+        let descriptors = found.implementation.descriptors();
+        for descriptor in &descriptors {
+            capability::descriptor::validate_descriptor(descriptor)
+                .map_err(|error| runtime_error(error.to_string()))?;
+        }
+        Ok(descriptors)
+    }
+
+    /// Invoke one capability handler with a bounded event sink.
+    pub async fn invoke_capability(
+        &self,
+        handler: &str,
+        call: crate::CapabilityInvocation,
+        context: crate::ExtensionInvocationContext,
+        events: crate::CapabilityEventSink,
+    ) -> Result<capability::CapabilityOutput> {
+        let registered = self.capability_handlers();
+        let found = registered
+            .iter()
+            .find(|item| item.handler == handler)
+            .ok_or_else(|| {
+                runtime_error(format!("capability handler {handler:?} is not registered"))
+            })?;
+        let result = found
+            .implementation
+            .invoke(call, context, events.clone())
+            .await;
+        match result {
+            Ok(output) => {
+                if !events.inner().has_terminal() {
+                    let _ = events.completed(output.clone());
+                }
+                Ok(output)
+            }
+            Err(error) => {
+                if !events.inner().has_terminal() {
+                    let _ = events.inner().failed(
+                        error.code.clone(),
+                        error.message.clone(),
+                        error.retryable,
+                    );
+                }
+                Err(crate::capability_provider::handler_error(error))
+            }
+        }
+    }
+
+    /// Forward cancellation to one exact handler invocation.
+    pub async fn cancel_capability(
+        &self,
+        handler: &str,
+        invocation: capability::InvocationId,
+    ) -> Result<()> {
+        let registered = self.capability_handlers();
+        let found = registered
+            .iter()
+            .find(|item| item.handler == handler)
+            .ok_or_else(|| {
+                runtime_error(format!("capability handler {handler:?} is not registered"))
+            })?;
+        found
+            .implementation
+            .cancel(invocation)
+            .await
+            .map_err(crate::capability_provider::handler_error)
     }
 }
 
@@ -217,6 +309,41 @@ impl<E: Extension> TestHarness<E> {
     /// Invoke a contribution with an explicit kind.
     pub async fn invoke_contribution(&self, kind: &str, id: &str, input: Value) -> Result<Value> {
         self.runtime.invoke_contribution(kind, id, input).await
+    }
+
+    /// Capability handlers this extension registered.
+    pub fn capability_handlers(&self) -> Vec<crate::NamedCapabilityHandler> {
+        self.runtime.capability_handlers()
+    }
+
+    /// Describe one capability handler.
+    pub async fn describe_capability_handler(
+        &self,
+        handler: &str,
+    ) -> Result<Vec<capability::CapabilityDescriptor>> {
+        self.runtime.describe_capability_handler(handler).await
+    }
+
+    /// Invoke one capability handler.
+    pub async fn invoke_capability(
+        &self,
+        handler: &str,
+        call: crate::CapabilityInvocation,
+        context: crate::ExtensionInvocationContext,
+        events: crate::CapabilityEventSink,
+    ) -> Result<capability::CapabilityOutput> {
+        self.runtime
+            .invoke_capability(handler, call, context, events)
+            .await
+    }
+
+    /// Cancel one capability invocation.
+    pub async fn cancel_capability(
+        &self,
+        handler: &str,
+        invocation: capability::InvocationId,
+    ) -> Result<()> {
+        self.runtime.cancel_capability(handler, invocation).await
     }
 
     /// Shut the extension down.

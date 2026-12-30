@@ -1,8 +1,10 @@
 //! The provider contract.
 
+use crate::artifact::ArtifactRef;
 use crate::context::{InvocationContext, InvocationId};
 use crate::descriptor::CapabilityDescriptor;
 use crate::error::CapabilityError;
+use crate::events::EventSink;
 use crate::id::{CapabilityId, NodeId, ProviderId};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -61,6 +63,11 @@ pub enum CapabilityContent {
         /// Alternative text.
         alt: String,
     },
+    /// A host-managed artifact reference for large or binary output.
+    Artifact {
+        /// The authorized artifact descriptor.
+        artifact: Box<ArtifactRef>,
+    },
 }
 
 /// Metered usage, when a provider reports it.
@@ -100,6 +107,17 @@ impl CapabilityOutput {
                 value: value.clone(),
             }],
             structured: Some(value),
+            usage: None,
+        }
+    }
+
+    /// An output carrying one host-managed artifact reference.
+    pub fn artifact(artifact: ArtifactRef) -> Self {
+        Self {
+            content: vec![CapabilityContent::Artifact {
+                artifact: Box::new(artifact),
+            }],
+            structured: None,
             usage: None,
         }
     }
@@ -161,6 +179,28 @@ pub trait CapabilityProvider: Send + Sync {
 
     /// Invoke one capability.
     async fn invoke(&self, call: CapabilityCall<'_>) -> Result<CapabilityOutput, CapabilityError>;
+
+    /// Invoke with a bounded event sink. The default calls the legacy
+    /// [`CapabilityProvider::invoke`] and emits only its terminal outcome, so
+    /// existing providers remain source-compatible.
+    async fn invoke_with_events(
+        &self,
+        call: CapabilityCall<'_>,
+        events: &EventSink,
+    ) -> Result<CapabilityOutput, CapabilityError> {
+        let result = self.invoke(call).await;
+        if !events.has_terminal() {
+            match &result {
+                Ok(output) => {
+                    let _ = events.completed(output.clone());
+                }
+                Err(error) => {
+                    let _ = events.fail_with(error);
+                }
+            }
+        }
+        result
+    }
 
     /// Stop one in-flight invocation, if it is still running.
     async fn cancel(&self, _invocation: &InvocationId) -> Result<(), CapabilityError> {

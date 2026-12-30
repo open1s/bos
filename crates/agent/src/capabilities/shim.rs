@@ -362,6 +362,12 @@ pub fn to_tool_error(error: CapabilityError) -> ToolError {
             },
         },
         CapabilityError::Duplicate { message } => ToolError::Conflict { message },
+        CapabilityError::ResourceLimit { message } => ToolError::Unavailable {
+            message: format!("the capability resource limit refused the call: {message}"),
+        },
+        CapabilityError::JobNotReady { job, state } => ToolError::Unavailable {
+            message: format!("job {job} is not ready ({state})"),
+        },
         CapabilityError::ProviderFailed { message } => ToolError::Failed(message),
         // A message that never left may be retried; one that left and was not
         // answered has an unknown outcome and must be inspected first.

@@ -200,6 +200,59 @@ fn content_to_value(content: &ToolContent) -> Value {
     }
 }
 
+/// Capability provider protocol version shared by Process and WASM runtimes.
+pub const CAPABILITY_PROTOCOL_VERSION: &str = "1";
+
+/// Host-neutral context passed to a capability handler.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CapabilityRuntimeContext {
+    /// The invocation identity.
+    pub invocation_id: String,
+    /// The workspace identity.
+    pub workspace: String,
+    /// A safe principal label.
+    pub principal: String,
+    /// Absolute deadline in milliseconds since the Unix epoch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline_ms: Option<u64>,
+    /// Trace id.
+    #[serde(default)]
+    pub trace_id: String,
+    /// Span id.
+    #[serde(default)]
+    pub span_id: String,
+    /// Agent turn, when any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<String>,
+    /// Delegated task, when any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<String>,
+}
+
+/// One capability invocation addressed to a runtime handler.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CapabilityRuntimeCall {
+    /// The provider contribution id.
+    pub provider: String,
+    /// The runtime-exposed handler id.
+    pub handler: String,
+    /// The provider-local capability name.
+    pub capability: String,
+    /// Optional operation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation: Option<String>,
+    /// Already validated structured input.
+    pub input: Value,
+    /// Invocation context.
+    pub context: CapabilityRuntimeContext,
+}
+
+/// Receives streamed capability events from a runtime.
+pub trait CapabilityEventObserver: Send + Sync {
+    /// One event payload using the shared capability event JSON shape.
+    fn observe(&self, invocation_id: &str, sequence: u64, event: Value);
+}
+
 /// The per-call context every runtime receives.
 #[derive(Debug, Clone)]
 pub struct CallContext {
@@ -407,6 +460,41 @@ pub trait Runtime: Send + Sync {
     /// The typed services this runtime publishes (issue #302).
     fn provided_services(&self) -> Vec<ProvidedService> {
         Vec::new()
+    }
+
+    /// The host-managed artifact service shared by this runtime and its host.
+    fn artifact_service(&self) -> Option<capability::ArtifactService> {
+        None
+    }
+
+    /// Describe one capability handler as a JSON array of shared capability
+    /// descriptors. A runtime without capability support refuses.
+    async fn describe_capability_handler(
+        &self,
+        handler: &str,
+    ) -> Result<Vec<Value>, ExtensionError> {
+        let _ = handler;
+        Err(ExtensionError::UnsupportedRuntime {
+            kind: format!("{} capability provider", self.kind()),
+        })
+    }
+
+    /// Invoke one capability handler and forward events to the observer.
+    async fn invoke_capability(
+        &self,
+        call: CapabilityRuntimeCall,
+        observer: Option<Arc<dyn CapabilityEventObserver>>,
+    ) -> Result<Value, ExtensionError> {
+        let _ = (call, observer);
+        Err(ExtensionError::UnsupportedRuntime {
+            kind: format!("{} capability provider", self.kind()),
+        })
+    }
+
+    /// Forward cancellation to one exact in-flight capability invocation.
+    async fn cancel_capability(&self, invocation_id: &str) -> Result<bool, ExtensionError> {
+        let _ = invocation_id;
+        Ok(false)
     }
 }
 

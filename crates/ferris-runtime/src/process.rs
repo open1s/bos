@@ -10,12 +10,17 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::Mutex;
 
-use crate::contract::{CallContext, Runtime, ToolDescriptor, ToolResult, load_tool_descriptors};
+use crate::contract::{
+    CAPABILITY_PROTOCOL_VERSION, CallContext, CapabilityRuntimeCall, Runtime, ToolDescriptor,
+    ToolResult, load_tool_descriptors,
+};
 use ferris_core::capability::{CallScope, Capability, PolicyEngine};
 use ferris_core::events::{EventBus, EventFilter, ExtensionEvent, Subscription};
 use ferris_core::manifest::{Manifest, is_allowlisted_command, validate_relative_path};
@@ -37,7 +42,7 @@ pub const SHUTDOWN_MS: u64 = 1_000;
 
 struct ProcessSession {
     child: Child,
-    stdin: ChildStdin,
+    stdin: Arc<Mutex<ChildStdin>>,
     stdout: BufReader<ChildStdout>,
     next_id: u64,
     token: String,
@@ -103,6 +108,27 @@ impl ProcessSession {
         extension: &ExtensionId,
         progress: Option<&tokio::sync::mpsc::Sender<Value>>,
     ) -> Result<Value, ExtensionError> {
+        self.request_with_notifications(
+            method, params, timeout_ms, extension, progress, None, None, None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn request_with_notifications(
+        &mut self,
+        method: &str,
+        params: Value,
+        timeout_ms: u64,
+        extension: &ExtensionId,
+        progress: Option<&tokio::sync::mpsc::Sender<Value>>,
+        capability_events: Option<(
+            &str,
+            Option<Arc<dyn crate::contract::CapabilityEventObserver>>,
+        )>,
+        artifacts: Option<&capability::ArtifactService>,
+        artifact_context: Option<&capability::InvocationContext>,
+    ) -> Result<Value, ExtensionError> {
         let id = self.next_id;
         self.next_id = self.next_id.saturating_add(1);
         let request = json!({
@@ -125,21 +151,25 @@ impl ProcessSession {
             });
         }
         line.push(b'\n');
-        let stdin = &mut self.stdin;
+        let stdin = Arc::clone(&self.stdin);
         let stdout = &mut self.stdout;
         let deadline = Duration::from_millis(timeout_ms.max(1));
         let exchange = async {
-            stdin
-                .write_all(&line)
-                .await
-                .map_err(|source| ExtensionError::Io {
+            {
+                let mut stdin = stdin.lock().await;
+                stdin
+                    .write_all(&line)
+                    .await
+                    .map_err(|source| ExtensionError::Io {
+                        path: PathBuf::from("<process stdin>"),
+                        source,
+                    })?;
+                stdin.flush().await.map_err(|source| ExtensionError::Io {
                     path: PathBuf::from("<process stdin>"),
                     source,
                 })?;
-            stdin.flush().await.map_err(|source| ExtensionError::Io {
-                path: PathBuf::from("<process stdin>"),
-                source,
-            })?;
+            }
+            let mut last_sequence = 0u64;
             loop {
                 let Some(response) = read_limited_line(stdout, MAX_LINE_BYTES, extension).await?
                 else {
@@ -166,14 +196,102 @@ impl ProcessSession {
                         message: "response nests deeper than 32 levels".to_string(),
                     });
                 }
+                if let (Some(host_method), Some(service), Some(host_context)) = (
+                    value.get("method").and_then(Value::as_str),
+                    artifacts,
+                    artifact_context,
+                ) && matches!(host_method, "host/artifact_upload" | "host/artifact_read")
+                {
+                    let request_id = value.get("id").cloned();
+                    let params = value.get("params").unwrap_or(&Value::Null);
+                    let reply = match host_artifact_call(host_method, params, service, host_context)
+                    {
+                        Ok(result) => json!({
+                            "jsonrpc": "2.0",
+                            "id": request_id,
+                            "result": result,
+                        }),
+                        Err(error) => json!({
+                            "jsonrpc": "2.0",
+                            "id": request_id,
+                            "error": { "code": -32000, "message": error.to_string() },
+                        }),
+                    };
+                    let mut line =
+                        serde_json::to_vec(&reply).map_err(|error| ExtensionError::Protocol {
+                            extension: extension.to_string(),
+                            message: error.to_string(),
+                        })?;
+                    line.push(b'\n');
+                    let mut writer = stdin.lock().await;
+                    writer
+                        .write_all(&line)
+                        .await
+                        .map_err(|source| ExtensionError::Io {
+                            path: PathBuf::from("<process stdin>"),
+                            source,
+                        })?;
+                    writer.flush().await.map_err(|source| ExtensionError::Io {
+                        path: PathBuf::from("<process stdin>"),
+                        source,
+                    })?;
+                    continue;
+                }
                 if value.get("id").and_then(Value::as_u64) != Some(id) {
-                    // A notification or an earlier response. Progress
-                    // notifications are forwarded; everything else is skipped.
+                    let notification_method = value.get("method").and_then(Value::as_str);
                     if let Some(sender) = progress
-                        && value.get("method").and_then(Value::as_str) == Some("$/progress")
+                        && notification_method == Some("$/progress")
                         && let Some(params) = value.get("params")
                     {
                         let _ = sender.try_send(params.clone());
+                    }
+                    if let Some((invocation_id, observer)) = &capability_events
+                        && notification_method == Some("$/capability.event")
+                    {
+                        let params =
+                            value
+                                .get("params")
+                                .ok_or_else(|| ExtensionError::Protocol {
+                                    extension: extension.to_string(),
+                                    message: "capability event notification has no params"
+                                        .to_string(),
+                                })?;
+                        let notified = params
+                            .get("invocationId")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default();
+                        if notified != *invocation_id {
+                            return Err(ExtensionError::Protocol {
+                                extension: extension.to_string(),
+                                message: format!(
+                                    "capability event names invocation {notified:?}, not {invocation_id:?}"
+                                ),
+                            });
+                        }
+                        let sequence =
+                            params
+                                .get("sequence")
+                                .and_then(Value::as_u64)
+                                .ok_or_else(|| ExtensionError::Protocol {
+                                    extension: extension.to_string(),
+                                    message: "capability event has no sequence".to_string(),
+                                })?;
+                        if sequence <= last_sequence {
+                            return Err(ExtensionError::Protocol {
+                                extension: extension.to_string(),
+                                message: "capability event sequence is not increasing".to_string(),
+                            });
+                        }
+                        last_sequence = sequence;
+                        let event = params.get("event").cloned().ok_or_else(|| {
+                            ExtensionError::Protocol {
+                                extension: extension.to_string(),
+                                message: "capability event has no body".to_string(),
+                            }
+                        })?;
+                        if let Some(observer) = observer {
+                            observer.observe(invocation_id, sequence, event);
+                        }
                     }
                     continue;
                 }
@@ -231,20 +349,18 @@ impl ProcessSession {
             });
         }
         line.push(b'\n');
-        self.stdin
+        let mut stdin = self.stdin.lock().await;
+        stdin
             .write_all(&line)
             .await
             .map_err(|source| ExtensionError::Io {
                 path: PathBuf::from("<process stdin>"),
                 source,
             })?;
-        self.stdin
-            .flush()
-            .await
-            .map_err(|source| ExtensionError::Io {
-                path: PathBuf::from("<process stdin>"),
-                source,
-            })
+        stdin.flush().await.map_err(|source| ExtensionError::Io {
+            path: PathBuf::from("<process stdin>"),
+            source,
+        })
     }
 }
 
@@ -594,6 +710,97 @@ fn json_depth_ok(value: &Value, depth: usize) -> Result<(), ()> {
     }
 }
 
+fn capability_context_from_runtime(
+    context: &crate::contract::CapabilityRuntimeContext,
+) -> capability::InvocationContext {
+    let workspace = capability::WorkspaceId::new(context.workspace.clone())
+        .unwrap_or_else(|_| capability::WorkspaceId::new("ws:process").expect("fallback id"));
+    let mut host = capability::InvocationContext::local(
+        capability::InvocationId::new(context.invocation_id.clone()),
+        capability::Principal::Local {
+            session: context.principal.clone(),
+            preset: "process".to_string(),
+        },
+        workspace,
+    );
+    host.trace = capability::TraceContext::new(context.trace_id.clone(), context.span_id.clone());
+    if let Some(deadline_ms) = context.deadline_ms {
+        let now_ms = capability::unix_ms();
+        host.deadline = Some(
+            std::time::Instant::now()
+                + std::time::Duration::from_millis(deadline_ms.saturating_sub(now_ms)),
+        );
+    }
+    host
+}
+
+fn host_artifact_call(
+    method: &str,
+    params: &Value,
+    service: &capability::ArtifactService,
+    context: &capability::InvocationContext,
+) -> Result<Value, capability::ArtifactError> {
+    match method {
+        "host/artifact_upload" => {
+            let media_type = params
+                .get("media_type")
+                .and_then(Value::as_str)
+                .ok_or_else(|| capability::ArtifactError::Invalid {
+                    message: "artifact upload requires media_type".to_string(),
+                })?;
+            let encoded = params
+                .get("data_base64")
+                .and_then(Value::as_str)
+                .ok_or_else(|| capability::ArtifactError::Invalid {
+                    message: "artifact upload requires data_base64".to_string(),
+                })?;
+            let bytes =
+                STANDARD
+                    .decode(encoded)
+                    .map_err(|error| capability::ArtifactError::Invalid {
+                        message: format!("artifact upload data is not base64: {error}"),
+                    })?;
+            let mut meta = capability::ArtifactUploadMeta::new(media_type);
+            if let Some(expires) = params.get("expires_at_ms").and_then(Value::as_u64) {
+                meta = meta.with_expiry(expires);
+            }
+            let reference = service.put_bytes(meta, &bytes, context)?;
+            Ok(Value::String(
+                serde_json::to_string(&reference).unwrap_or_default(),
+            ))
+        }
+        "host/artifact_read" => {
+            let id = params
+                .get("artifact_id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| capability::ArtifactError::Invalid {
+                    message: "artifact read requires artifact_id".to_string(),
+                })?
+                .parse::<capability::ArtifactId>()?;
+            let offset = params.get("offset").and_then(Value::as_u64).unwrap_or(0);
+            let max_bytes = params
+                .get("max_bytes")
+                .and_then(Value::as_u64)
+                .unwrap_or(capability::artifact::MAX_ARTIFACT_TRANSFER_CHUNK as u64);
+            if max_bytes == 0
+                || max_bytes > capability::artifact::MAX_ARTIFACT_TRANSFER_CHUNK as u64
+            {
+                return Err(capability::ArtifactError::Invalid {
+                    message: "artifact read max_bytes is outside the transfer bound".to_string(),
+                });
+            }
+            let (bytes, done) = service.read_chunk(&id, context, offset, max_bytes as usize)?;
+            Ok(json!({
+                "data_base64": STANDARD.encode(bytes),
+                "done": done,
+            }))
+        }
+        other => Err(capability::ArtifactError::Invalid {
+            message: format!("unknown host artifact method {other}"),
+        }),
+    }
+}
+
 async fn read_limited_line<R: AsyncBufRead + Unpin>(
     reader: &mut R,
     limit: usize,
@@ -762,6 +969,7 @@ pub struct ProcessRuntime {
     #[cfg_attr(windows, allow(dead_code))]
     cpu_seconds: u64,
     config: String,
+    artifacts: capability::ArtifactService,
     workspace: Option<PathBuf>,
     data_root: Option<PathBuf>,
     policy: Option<(Arc<PolicyEngine>, TrustLevel)>,
@@ -769,6 +977,9 @@ pub struct ProcessRuntime {
     /// Terminal shutdown; unlike deactivate, this cannot be reversed.
     stopped: AtomicBool,
     session: Mutex<Option<ProcessSession>>,
+    /// Shared stdin writer so cancellation notifications can be sent while a
+    /// request awaits its reply.
+    live_stdin: StdMutex<Option<Arc<Mutex<ChildStdin>>>>,
     subscriptions: std::sync::Mutex<Vec<Subscription>>,
     /// Bound to the spawned child's identity and cancelled on every stop path.
     #[cfg(unix)]
@@ -835,12 +1046,14 @@ impl ProcessRuntime {
             memory_bytes: manifest.resources.memory_mb().saturating_mul(1024 * 1024),
             cpu_seconds: (manifest.resources.execution_ms() / 1000).max(1) + 2,
             config: "{}".to_string(),
+            artifacts: capability::ArtifactService::new(),
             workspace: None,
             data_root: None,
             policy: None,
             child_pid: AtomicU32::new(0),
             stopped: AtomicBool::new(false),
             session: Mutex::new(None),
+            live_stdin: StdMutex::new(None),
             subscriptions: std::sync::Mutex::new(Vec::new()),
             #[cfg(unix)]
             watchdog: StdMutex::new(None),
@@ -877,6 +1090,12 @@ impl ProcessRuntime {
     /// Attach the effective configuration sent in the initialize handshake.
     pub fn with_config(mut self, config: String) -> Self {
         self.config = config;
+        self
+    }
+
+    /// Share the host-managed artifact service with this runtime.
+    pub fn with_artifacts(mut self, artifacts: capability::ArtifactService) -> Self {
+        self.artifacts = artifacts;
         self
     }
 
@@ -1189,7 +1408,7 @@ impl ProcessRuntime {
         let mut session = ProcessSession {
             owner,
             child,
-            stdin,
+            stdin: Arc::new(Mutex::new(stdin)),
             stdout: BufReader::new(stdout),
             next_id: 1,
             token: token.clone(),
@@ -1241,11 +1460,17 @@ impl ProcessRuntime {
                 message: "process did not echo the handshake token".to_string(),
             });
         }
+        if let Ok(mut slot) = self.live_stdin.lock() {
+            *slot = Some(Arc::clone(&session.stdin));
+        }
         Ok(session)
     }
 
     async fn stop(&self) {
         self.stop_watchdog();
+        if let Ok(mut slot) = self.live_stdin.lock() {
+            *slot = None;
+        }
         let mut guard = self.session.lock().await;
         let Some(mut session) = guard.take() else {
             return;
@@ -1269,6 +1494,10 @@ impl Runtime for ProcessRuntime {
 
     fn memory_limit(&self) -> Option<u64> {
         Some(self.memory_bytes)
+    }
+
+    fn artifact_service(&self) -> Option<capability::ArtifactService> {
+        Some(self.artifacts.clone())
     }
 
     fn memory_used(&self) -> Option<u64> {
@@ -1385,6 +1614,168 @@ impl Runtime for ProcessRuntime {
         self.call_tool_inner(name, arguments, context, progress.as_ref())
             .await
             .map(ToolResult::from_value)
+    }
+
+    async fn describe_capability_handler(
+        &self,
+        handler: &str,
+    ) -> Result<Vec<Value>, ExtensionError> {
+        self.ensure_live()?;
+        let wait = Duration::from_millis(self.max_execution_ms.max(1));
+        let mut guard = tokio::time::timeout(wait, self.session.lock())
+            .await
+            .map_err(|_| ExtensionError::Timeout {
+                extension: self.extension.to_string(),
+                operation: format!("{handler} (waiting for the process)"),
+                millis: self.max_execution_ms,
+            })?;
+        if guard.is_none() {
+            *guard = Some(self.start_with_retry().await?);
+        }
+        let session = guard.as_mut().expect("session was just started");
+        let value = session
+            .request(
+                "capability/describe",
+                json!({
+                    "protocol": CAPABILITY_PROTOCOL_VERSION,
+                    "handler": handler,
+                }),
+                self.max_execution_ms,
+                &self.extension,
+            )
+            .await?;
+        let descriptors = value
+            .get("descriptors")
+            .and_then(Value::as_array)
+            .cloned()
+            .ok_or_else(|| ExtensionError::Protocol {
+                extension: self.extension.to_string(),
+                message: "capability/describe must return a descriptors array".to_string(),
+            })?;
+        if descriptors.len() > 256 {
+            return Err(ExtensionError::Limit {
+                extension: self.extension.to_string(),
+                message: "capability/describe returned more than 256 descriptors".to_string(),
+            });
+        }
+        Ok(descriptors)
+    }
+
+    async fn invoke_capability(
+        &self,
+        call: CapabilityRuntimeCall,
+        observer: Option<Arc<dyn crate::contract::CapabilityEventObserver>>,
+    ) -> Result<Value, ExtensionError> {
+        self.ensure_live()?;
+        let mut timeout_ms = self.max_execution_ms.max(1);
+        if let Some(deadline_ms) = call.context.deadline_ms {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_millis() as u64)
+                .unwrap_or(0);
+            if deadline_ms <= now {
+                return Err(ExtensionError::Timeout {
+                    extension: self.extension.to_string(),
+                    operation: call.capability.clone(),
+                    millis: 0,
+                });
+            }
+            timeout_ms = timeout_ms.min(deadline_ms - now);
+        }
+        let wait = Duration::from_millis(timeout_ms.max(1));
+        let mut guard = tokio::time::timeout(wait, self.session.lock())
+            .await
+            .map_err(|_| ExtensionError::Timeout {
+                extension: self.extension.to_string(),
+                operation: format!("{} (waiting for the process)", call.capability),
+                millis: timeout_ms,
+            })?;
+        if guard.is_none() {
+            *guard = Some(self.start_with_retry().await?);
+        }
+        let session = guard.as_mut().expect("session was just started");
+        let mut params = serde_json::to_value(&call).map_err(|error| ExtensionError::Protocol {
+            extension: self.extension.to_string(),
+            message: error.to_string(),
+        })?;
+        if let Value::Object(object) = &mut params {
+            object.insert(
+                "protocol".to_string(),
+                Value::String(CAPABILITY_PROTOCOL_VERSION.to_string()),
+            );
+        }
+        let invocation_id = call.context.invocation_id.clone();
+        let host_context = capability_context_from_runtime(&call.context);
+        let result = session
+            .request_with_notifications(
+                "capability/invoke",
+                params,
+                timeout_ms,
+                &self.extension,
+                None,
+                Some((invocation_id.as_str(), observer)),
+                Some(&self.artifacts),
+                Some(&host_context),
+            )
+            .await;
+        match result {
+            Ok(value) => {
+                let bytes = serde_json::to_vec(&value)
+                    .map(|bytes| bytes.len())
+                    .unwrap_or(0);
+                if bytes as u64 > self.max_output_bytes {
+                    *guard = None;
+                    return Err(ExtensionError::Limit {
+                        extension: self.extension.to_string(),
+                        message: format!(
+                            "capability result is {bytes} bytes; the ceiling is {}",
+                            self.max_output_bytes
+                        ),
+                    });
+                }
+                Ok(value)
+            }
+            Err(error @ ExtensionError::Remote { .. }) => Err(error),
+            Err(error) => {
+                *guard = None;
+                Err(error)
+            }
+        }
+    }
+
+    async fn cancel_capability(&self, invocation_id: &str) -> Result<bool, ExtensionError> {
+        self.ensure_live()?;
+        let stdin = self.live_stdin.lock().ok().and_then(|slot| slot.clone());
+        let Some(stdin) = stdin else {
+            return Ok(false);
+        };
+        let notification = json!({
+            "jsonrpc": "2.0",
+            "method": "$/capability.cancel",
+            "params": {
+                "protocol": CAPABILITY_PROTOCOL_VERSION,
+                "invocationId": invocation_id,
+            }
+        });
+        let mut line =
+            serde_json::to_vec(&notification).map_err(|error| ExtensionError::Protocol {
+                extension: self.extension.to_string(),
+                message: error.to_string(),
+            })?;
+        line.push(b'\n');
+        let mut stdin = stdin.lock().await;
+        stdin
+            .write_all(&line)
+            .await
+            .map_err(|source| ExtensionError::Io {
+                path: PathBuf::from("<process stdin>"),
+                source,
+            })?;
+        stdin.flush().await.map_err(|source| ExtensionError::Io {
+            path: PathBuf::from("<process stdin>"),
+            source,
+        })?;
+        Ok(true)
     }
 
     async fn pump(&self) -> Result<(), ExtensionError> {

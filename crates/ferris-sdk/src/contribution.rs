@@ -22,6 +22,8 @@ pub mod kinds {
     pub const PRESET: &str = "preset";
     /// Model provider descriptor.
     pub const MODEL_PROVIDER: &str = "model-provider";
+    /// Executable capability provider.
+    pub const CAPABILITY_PROVIDER: &str = "capability-provider";
     /// Agent role descriptor.
     pub const AGENT_PROVIDER: &str = "agent-provider";
     /// Language service descriptor.
@@ -112,6 +114,22 @@ impl ContributionSpec {
     /// A model provider descriptor.
     pub fn model_provider(id: impl Into<String>) -> Self {
         Self::new(kinds::MODEL_PROVIDER, id)
+    }
+
+    /// An executable capability provider contribution.
+    pub fn capability_provider(
+        id: impl Into<String>,
+        handler: impl Into<String>,
+        descriptor: impl Into<String>,
+    ) -> Self {
+        let mut payload = toml::map::Map::new();
+        payload.insert(
+            "descriptor".to_string(),
+            toml::Value::String(descriptor.into()),
+        );
+        payload.insert("handler".to_string(), toml::Value::String(handler.into()));
+        payload.insert("protocol".to_string(), toml::Value::String("1".to_string()));
+        Self::new(kinds::CAPABILITY_PROVIDER, id).payload(toml::Value::Table(payload))
     }
 
     /// An agent role descriptor.
