@@ -790,8 +790,6 @@ pub(crate) struct Shell {
     pub(crate) skills_save_error: Option<String>,
     /// Why the Web search pane's key write was refused, if it was.
     pub(crate) web_search_key_error: Option<&'static str>,
-    /// Why the Decision pane's key write was refused, if it was.
-    pub(crate) decision_key_error: Option<&'static str>,
     /// The Skills pane's own sub-view: whether the browse-all list and the
     /// executor-dirs list are open. Both are disclosures over the card grid, so
     /// they are pane state rather than settings.
@@ -2073,7 +2071,6 @@ impl Shell {
             market_sources_open: false,
             skills_save_error: None,
             web_search_key_error: None,
-            decision_key_error: None,
             skill_search,
             skill_query: String::new(),
             skill_add_open: false,
@@ -3019,7 +3016,6 @@ impl Shell {
         // A write failure belongs to the visit that saw it, like the filter.
         self.skills_save_error = None;
         self.web_search_key_error = None;
-        self.decision_key_error = None;
         // A confirmation names the save that produced it, so a fresh visit
         // starts with none: the toast never outlives the action it reports.
         self.settings_toast = None;

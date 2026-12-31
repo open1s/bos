@@ -180,7 +180,6 @@ pub(crate) struct SettingsInputs {
     /// Decision provider fields edited from the Decision pane.
     decision_provider_id: Entity<InputState>,
     decision_url: Entity<InputState>,
-    decision_api_key: Entity<InputState>,
     decision_api_key_env: Entity<InputState>,
     decision_model_id: Entity<InputState>,
     decision_model_version: Entity<InputState>,
@@ -218,11 +217,6 @@ impl SettingsInputs {
             }),
             decision_provider_id: cx.new(|cx| InputState::new(window, cx)),
             decision_url: cx.new(|cx| InputState::new(window, cx)),
-            decision_api_key: cx.new(|cx| {
-                InputState::new(window, cx)
-                    .masked(true)
-                    .placeholder(tr(lang, "settings.decisionKeyPlaceholder"))
-            }),
             decision_api_key_env: cx.new(|cx| InputState::new(window, cx)),
             decision_model_id: cx.new(|cx| InputState::new(window, cx)),
             decision_model_version: cx.new(|cx| InputState::new(window, cx)),
@@ -7801,9 +7795,6 @@ impl Shell {
         )
         .into_any_element();
         rows.push(key_row);
-        if !unlocked {
-            rows.push(self.settings_note("settings.vaultLockedHint", true));
-        }
         rows.push(self.settings_note("settings.webSearchNotice", false));
         if let Some(error) = self.web_search_key_error {
             rows.insert(
@@ -7824,9 +7815,6 @@ impl Shell {
     ) -> (&'static str, &'static str, Vec<AnyElement>) {
         let lang = self.state.lang;
         let draft = self.state.draft().global.decision.clone();
-        let entry = draft.vault_entry().to_string();
-        let configured = self.state.vault.contains(&entry);
-        let unlocked = self.state.vault.is_unlocked();
         let mut rows: Vec<AnyElement> = Vec::new();
         rows.push(
             hairline_bottom(
@@ -7965,7 +7953,6 @@ impl Shell {
                                 pick.update(cx, |this, cx| {
                                     this.state.draft_mut().global.decision.api_key_vault =
                                         value.clone();
-                                    this.decision_key_error = None;
                                     cx.notify();
                                 });
                             }),
@@ -7978,101 +7965,6 @@ impl Shell {
             Some("settings.decisionApiKeySelectHint"),
             control,
         ));
-        let key_input = self.settings_inputs.decision_api_key.clone();
-        let key_row = hairline_bottom(
-            div()
-                .debug_selector(|| "field-settings.decisionApiKey".to_string())
-                .py(px(12.0))
-                .flex()
-                .flex_col()
-                .gap(px(6.0))
-                .border_color(rgb(theme::border_soft()))
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(8.0))
-                        .child(
-                            txt(tr(lang, "settings.decisionApiKeyNew"), 13.0, theme::text())
-                                .font_weight(FontWeight::MEDIUM)
-                                .flex_1()
-                                .min_w(px(0.0)),
-                        )
-                        .child(txt(
-                            tr(
-                                lang,
-                                if configured {
-                                    "settings.decisionKeySet"
-                                } else {
-                                    "settings.decisionKeyMissing"
-                                },
-                            ),
-                            12.0,
-                            if configured {
-                                theme::success()
-                            } else {
-                                theme::warn()
-                            },
-                        )),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(8.0))
-                        .child(hairline_all(
-                            div()
-                                .debug_selector(|| "field-decision-api-key".to_string())
-                                .min_h(px(34.0))
-                                .rounded(px(12.0))
-                                .px(px(12.0))
-                                .flex()
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .items_center()
-                                .bg(rgb(theme::new_session_fill()))
-                                .border_color(rgb(theme::border()))
-                                .child(
-                                    Input::new(&key_input)
-                                        .appearance(false)
-                                        .content_type(InputContentType::Password)
-                                        .mask_toggle(),
-                                ),
-                        ))
-                        .child(
-                            div()
-                                .id("decision-key-save")
-                                .debug_selector(|| "decision-key-save".to_string())
-                                .h(px(34.0))
-                                .px(px(14.0))
-                                .rounded(px(12.0))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .cursor_pointer()
-                                .when(!unlocked, |button| button.opacity(0.5))
-                                .border_1()
-                                .border_color(rgb(theme::border()))
-                                .bg(rgb(theme::page()))
-                                .hover(|style| style.opacity(0.9))
-                                .child(txt(
-                                    tr(lang, "settings.decisionKeySave"),
-                                    13.0,
-                                    theme::text(),
-                                ))
-                                .on_click(cx.listener(|this, _event, window, cx| {
-                                    this.decision_api_key_save(window, cx)
-                                })),
-                        ),
-                ),
-        )
-        .into_any_element();
-        rows.push(key_row);
-        if !unlocked {
-            rows.push(self.settings_note("settings.vaultLockedHint", true));
-        }
         rows.push(self.input_row(
             "settings.decisionModelId",
             Some("settings.decisionModelIdHint"),
@@ -8176,15 +8068,6 @@ impl Shell {
             cx,
         ));
         rows.push(self.settings_note("settings.decisionNotice", false));
-        if let Some(error) = self.decision_key_error {
-            rows.insert(
-                0,
-                div()
-                    .debug_selector(|| "decision-key-error".to_string())
-                    .child(self.market_banner(tr(lang, error)))
-                    .into_any_element(),
-            );
-        }
         ("settings.decision", "settings.decisionHint", rows)
     }
 
@@ -14741,36 +14624,6 @@ impl Shell {
             Err(error) => {
                 self.vault_error = Some(error.locale_key());
             }
-        }
-        cx.notify();
-    }
-
-    /// Write the Web search pane's key to the vault.
-    fn decision_api_key_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let value = zeroize::Zeroizing::new(
-            self.settings_inputs
-                .decision_api_key
-                .read(cx)
-                .value()
-                .trim()
-                .to_string(),
-        );
-        if value.is_empty() {
-            self.decision_key_error = Some("settings.decisionKeyRequired");
-            cx.notify();
-            return;
-        }
-        let entry = self.state.draft().global.decision.vault_entry().to_string();
-        match self.state.vault.put(&entry, &value) {
-            Ok(()) => {
-                self.decision_key_error = None;
-                self.settings_inputs
-                    .decision_api_key
-                    .update(cx, |state, cx| state.set_value("", window, cx));
-                self.state
-                    .notice(tr(self.state.lang, "settings.decisionKeySaved").to_string());
-            }
-            Err(error) => self.decision_key_error = Some(error.locale_key()),
         }
         cx.notify();
     }
