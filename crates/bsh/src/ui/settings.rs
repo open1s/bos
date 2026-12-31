@@ -178,7 +178,6 @@ pub(crate) struct SettingsInputs {
     /// The API key being staged for the vault. Never read into the draft.
     web_search_key: Entity<InputState>,
     /// Decision provider fields edited from the Decision pane.
-    decision_provider_kind: Entity<InputState>,
     decision_provider_id: Entity<InputState>,
     decision_url: Entity<InputState>,
     decision_api_key: Entity<InputState>,
@@ -217,7 +216,6 @@ impl SettingsInputs {
                     .masked(true)
                     .placeholder(tr(lang, "settings.webSearchKeyPlaceholder"))
             }),
-            decision_provider_kind: cx.new(|cx| InputState::new(window, cx)),
             decision_provider_id: cx.new(|cx| InputState::new(window, cx)),
             decision_url: cx.new(|cx| InputState::new(window, cx)),
             decision_api_key: cx.new(|cx| {
@@ -323,12 +321,6 @@ impl SettingsInputs {
             cx,
         );
         let decision = &settings.global.decision;
-        set(
-            &self.decision_provider_kind,
-            decision.provider_kind.clone(),
-            window,
-            cx,
-        );
         set(
             &self.decision_provider_id,
             decision.provider_id.clone(),
@@ -471,15 +463,6 @@ impl SettingsInputs {
                 parsed.clamp(1, crate::web::MAX_RESULTS);
         }
         let decision = &mut settings.global.decision;
-        decision.provider_kind = self
-            .decision_provider_kind
-            .read(cx)
-            .value()
-            .trim()
-            .to_ascii_lowercase();
-        if decision.provider_kind.is_empty() {
-            decision.provider_kind = "http".to_string();
-        }
         decision.provider_id = self
             .decision_provider_id
             .read(cx)
@@ -487,6 +470,14 @@ impl SettingsInputs {
             .trim()
             .to_string();
         decision.url = self.decision_url.read(cx).value().trim().to_string();
+        if matches!(decision.provider_kind.trim(), "nemotron" | "systemone") {
+            if decision.url.is_empty() {
+                decision.url = "https://integrate.api.nvidia.com/v1/systemone".to_string();
+            }
+            if decision.model_id.trim().is_empty() {
+                decision.model_id = "nvidia/nemotron-3.5-decision-8b".to_string();
+            }
+        }
         decision.api_key_env = self
             .decision_api_key_env
             .read(cx)
@@ -1041,6 +1032,12 @@ fn decision_mode_action(shell: &mut Shell, key: &str, cx: &mut Context<Shell>) {
     }
 }
 
+/// Choose the Decision provider adapter kind.
+fn decision_provider_kind_action(shell: &mut Shell, key: &str, cx: &mut Context<Shell>) {
+    shell.state.draft_mut().global.decision.provider_kind = key.to_string();
+    cx.notify();
+}
+
 /// Whether the Decision journal records redacted inputs or only digests.
 fn decision_journal_inputs_action(shell: &mut Shell, on: bool, cx: &mut Context<Shell>) {
     shell
@@ -1187,7 +1184,6 @@ enum Field {
     /// The code font family.
     CodeFont,
     /// Decision provider fields.
-    DecisionProviderKind,
     DecisionProviderId,
     DecisionUrl,
     DecisionApiKeyEnv,
@@ -1228,7 +1224,6 @@ impl Field {
             Field::WebSearchResults => default.global.web_search.results_per_search.to_string(),
             Field::UiFont => default.global.general.ui_font_family.clone(),
             Field::CodeFont => default.global.general.code_font_family.clone(),
-            Field::DecisionProviderKind => default.global.decision.provider_kind.clone(),
             Field::DecisionProviderId => default.global.decision.provider_id.clone(),
             Field::DecisionUrl => default.global.decision.url.clone(),
             Field::DecisionApiKeyEnv => default.global.decision.api_key_env.clone(),
@@ -7886,11 +7881,25 @@ impl Shell {
             },
             cx,
         ));
-        rows.push(self.input_row(
-            "settings.decisionProviderKind",
-            Some("settings.decisionProviderKindHint"),
-            &self.settings_inputs.decision_provider_kind,
-            Field::DecisionProviderKind,
+        rows.push(self.select_row(
+            SelectRow {
+                id: "set-decision-provider-kind",
+                title: "settings.decisionProviderKind",
+                desc: Some("settings.decisionProviderKindHint"),
+                current: draft.provider_kind.clone(),
+                options: vec![
+                    ("http", tr(lang, "settings.decisionProviderHttp")),
+                    ("nemotron", tr(lang, "settings.decisionProviderNemotron")),
+                    ("systemone", tr(lang, "settings.decisionProviderSystemone")),
+                    ("jev", tr(lang, "settings.decisionProviderJev")),
+                    (
+                        "deterministic",
+                        tr(lang, "settings.decisionProviderDeterministic"),
+                    ),
+                    ("mock", tr(lang, "settings.decisionProviderMock")),
+                ],
+                action: decision_provider_kind_action,
+            },
             cx,
         ));
         rows.push(self.input_row(
@@ -7914,6 +7923,61 @@ impl Shell {
             Field::DecisionApiKeyEnv,
             cx,
         ));
+        // Pick an existing vault entry instead of pasting over it. The menu is
+        // dynamic (vault entry names), so it is built here rather than through
+        // SelectRow's static option list.
+        let vault_entries: Vec<String> = self
+            .state
+            .vault
+            .entries()
+            .map(|list| list.into_iter().map(|entry| entry.name).collect())
+            .unwrap_or_default();
+        let selected_entry = draft.vault_entry().to_string();
+        let shell = cx.entity();
+        let entries_for_menu = vault_entries.clone();
+        let selected = selected_entry.clone();
+        let empty_label = tr(lang, "settings.decisionKeyNone");
+        let control = Button::new(SharedString::from("decision-api-key-vault"))
+            .ghost()
+            .h(px(36.0))
+            .px(px(14.0))
+            .rounded(px(12.0))
+            .flex()
+            .items_center()
+            .gap(px(12.0))
+            .bg(rgb(theme::selected_row()))
+            .cursor_pointer()
+            .child(txt(selected_entry.clone(), 14.0, theme::text()))
+            .child(icon(IconName::ChevronDown, 12.0, theme::caption()))
+            .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
+                let mut menu = menu.min_w(px(240.0));
+                if entries_for_menu.is_empty() {
+                    return menu.item(PopupMenuItem::new(empty_label.clone()));
+                }
+                for entry in entries_for_menu.iter() {
+                    let pick = shell.clone();
+                    let value = entry.clone();
+                    let name = entry.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(name)
+                            .checked(selected == *entry)
+                            .on_click(move |_, _, cx| {
+                                pick.update(cx, |this, cx| {
+                                    this.state.draft_mut().global.decision.api_key_vault =
+                                        value.clone();
+                                    this.decision_key_error = None;
+                                    cx.notify();
+                                });
+                            }),
+                    );
+                }
+                menu
+            });
+        rows.push(self.preference_row(
+            "settings.decisionApiKey",
+            Some("settings.decisionApiKeySelectHint"),
+            control,
+        ));
         let key_input = self.settings_inputs.decision_api_key.clone();
         let key_row = hairline_bottom(
             div()
@@ -7930,7 +7994,7 @@ impl Shell {
                         .items_center()
                         .gap(px(8.0))
                         .child(
-                            txt(tr(lang, "settings.decisionApiKey"), 13.0, theme::text())
+                            txt(tr(lang, "settings.decisionApiKeyNew"), 13.0, theme::text())
                                 .font_weight(FontWeight::MEDIUM)
                                 .flex_1()
                                 .min_w(px(0.0)),
