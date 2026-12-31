@@ -31,6 +31,7 @@ impl<A: ReActApp> ReActEngineBuilder<A> {
             bus: None,
             agent_name: String::new(),
             decision_hooks: None,
+            tools_schema_chars: Arc::new(AtomicUsize::new(0)),
             _phantom: std::marker::PhantomData,
         }
     }
@@ -187,6 +188,13 @@ impl<A: ReActApp> ReActEngineBuilder<A> {
         self.decision_hooks = Some(hooks);
         self
     }
+
+    /// Share the serialized tool-schema byte count of each model request with
+    /// the host's context meter.
+    pub fn tools_schema_counter(mut self, counter: Arc<AtomicUsize>) -> Self {
+        self.tools_schema_chars = counter;
+        self
+    }
 }
 
 impl<A: ReActApp + Default> ReActEngineBuilder<A> {
@@ -248,6 +256,7 @@ impl<A: ReActApp + Default> ReActEngineBuilder<A> {
             stop_flag: Arc::new(AtomicBool::new(false)),
             run_manager,
             decision_hooks: self.decision_hooks,
+            tools_schema_chars: self.tools_schema_chars,
         })
     }
 }

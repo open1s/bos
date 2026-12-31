@@ -476,3 +476,80 @@ fn a_per_tool_result_cap_keeps_its_payload_whole() {
         "the per-tool cap does not cut the payload: {per_tool}"
     );
 }
+
+#[test]
+fn tools_schema_counter_tracks_actual_request_tools() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct OneShotLlm(Arc<Mutex<usize>>);
+    #[async_trait]
+    impl LlmClient<LlmSession, LlmContext> for OneShotLlm {
+        async fn complete(
+            &self,
+            _persona: Option<String>,
+            request: LlmRequest,
+            _session: &mut LlmSession,
+            _context: &mut LlmContext,
+        ) -> LlmResponseResult {
+            let sent = request
+                .provider_request
+                .as_ref()
+                .map(|provider| {
+                    serde_json::to_string(&provider.tools)
+                        .unwrap()
+                        .chars()
+                        .count()
+                })
+                .unwrap_or(0);
+            *self.0.lock().unwrap() = sent;
+            Ok(make_text_response("Final Answer: ok".to_string(), true))
+        }
+        async fn stream_complete(
+            &self,
+            _persona: Option<String>,
+            _request: LlmRequest,
+            _session: &mut LlmSession,
+            _context: &mut LlmContext,
+        ) -> Result<TokenStream, LlmError> {
+            Ok(Box::pin(futures::stream::empty()))
+        }
+        fn supports_tools(&self) -> bool {
+            true
+        }
+        fn provider_name(&self) -> &'static str {
+            "mock"
+        }
+    }
+
+    let counter = Arc::new(AtomicUsize::new(0));
+    let sent = Arc::new(Mutex::new(0usize));
+    let mut engine = ReActEngineBuilder::<TestApp>::new()
+        .llm(Box::new(OneShotLlm(Arc::clone(&sent))))
+        .tools_schema_counter(Arc::clone(&counter))
+        .max_steps(1)
+        .build()
+        .expect("Failed to build engine");
+
+    let tool = react::llm::LlmTool::function("lookup", "Looks up a record", serde_json::json!({"type": "object"}));
+    let mut session = LlmSession::default();
+    let mut context = LlmContext::default();
+    context.tools.push(tool);
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        engine
+            .react(
+                None,
+                LlmRequest::new("test-model"),
+                &mut session,
+                &mut context,
+            )
+            .await
+    })
+    .unwrap();
+    assert_eq!(
+        counter.load(Ordering::Relaxed),
+        *sent.lock().unwrap(),
+        "counter must equal the serialized tools on the provider request"
+    );
+    assert!(counter.load(Ordering::Relaxed) > 0);
+}

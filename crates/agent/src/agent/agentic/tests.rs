@@ -180,9 +180,12 @@ async fn the_system_prompt_is_the_persona_the_request_carries() {
         .unwrap()
         .clone()
         .expect("the request carried a persona");
-    assert_eq!(persona, AgentConfig::default().system_prompt);
     assert!(persona.starts_with(crate::agent::prompts::HARNESS_IDENTITY));
     assert!(persona.contains(crate::agent::prompts::WORKFLOW_GUIDANCE));
+    assert!(
+        persona.contains("find_skill"),
+        "the always-advertised skill search is announced in the prompt"
+    );
 }
 
 /// Retrieved memory is context, not system policy (issues #439/#440).
@@ -1413,8 +1416,12 @@ fn nothing_is_deferred_by_default() {
         .map(|tool| tool.name)
         .collect();
     assert!(
-        !names.iter().any(|name| name == "find_tool"),
-        "no withheld tool means no discovery search: {names:?}"
+        names.iter().any(|name| name == "find_tool"),
+        "the tool search is always advertised: {names:?}"
+    );
+    assert!(
+        names.iter().any(|name| name == "find_skill"),
+        "the skill search is always advertised: {names:?}"
     );
 }
 
@@ -1625,11 +1632,11 @@ fn tool_names(tools: Vec<react::llm::LlmTool>) -> Vec<String> {
     tools.into_iter().map(|tool| tool.name).collect()
 }
 
-/// A classified conversation advertises discovery only. Every execution tool
-/// stays registered and callable, and the admission report names each one so
-/// find_tool can reach it.
+/// A classified conversation carries the host core plus discovery. Every
+/// specialist stays registered and callable, and the admission report names
+/// each one so find_tool can reach it.
 #[test]
-fn a_conversation_carries_only_the_discovery_surface() {
+fn a_conversation_carries_the_core_and_discovery_surface() {
     let agent = scoped_agent(&[
         "read_file",
         "bash",
@@ -1642,8 +1649,8 @@ fn a_conversation_carries_only_the_discovery_surface() {
     let admission = agent.tool_admission();
     assert_eq!(
         tool_names(admission.tools.clone()),
-        vec!["find_tool"],
-        "ordinary conversation carries no execution tools"
+        vec!["bash", "find_tool", "poll_job", "read_file"],
+        "ordinary conversation carries the core plus discovery"
     );
     let withheld: Vec<&str> = admission
         .withheld
@@ -1652,14 +1659,8 @@ fn a_conversation_carries_only_the_discovery_surface() {
         .collect();
     assert_eq!(
         withheld,
-        vec![
-            "bash",
-            "federation_search",
-            "poll_job",
-            "read_file",
-            "spawn_schedule"
-        ],
-        "every withheld definition is reported, not dropped"
+        vec!["federation_search", "spawn_schedule"],
+        "every withheld specialist is reported, not dropped"
     );
     assert!(
         admission
@@ -1946,8 +1947,8 @@ async fn consecutive_turns_recompute_the_tool_array() {
         "conversation carries discovery: {conversation:?}"
     );
     assert!(
-        !conversation.iter().any(|name| name == "read_file"),
-        "conversation carries no workspace reader: {conversation:?}"
+        conversation.iter().any(|name| name == "read_file"),
+        "conversation carries the core workspace reader: {conversation:?}"
     );
 
     let work: Vec<String> = requests
@@ -1961,11 +1962,9 @@ async fn consecutive_turns_recompute_the_tool_array() {
         work.iter().any(|name| name == "read_file"),
         "the work turn carries the core: {work:?}"
     );
-    // Nothing specialist is registered here, so the work turn needs no
-    // discovery surface: the core alone is the whole array.
     assert!(
-        work.iter().all(|name| name != "find_tool"),
-        "no withheld tool means no search: {work:?}"
+        work.iter().any(|name| name == "find_tool"),
+        "the tool search is always advertised: {work:?}"
     );
 }
 
@@ -2034,8 +2033,8 @@ fn an_unclassified_agent_keeps_the_broad_safe_fallback() {
     let names = tool_names(agent.model_tools());
     assert_eq!(
         names,
-        vec!["federation_search", "read_file"],
-        "the safe fallback keeps every definition"
+        vec!["federation_search", "find_tool", "read_file"],
+        "the safe fallback keeps every definition plus the always-on search"
     );
     assert!(!agent.tool_admission().has_withheld());
 }
@@ -3841,8 +3840,8 @@ async fn the_discovery_paragraph_appears_only_when_a_tool_is_withheld() {
     let _ = agent.react("task".to_string()).await;
     let plain = seen.lock().unwrap().clone().expect("a persona");
     assert!(
-        !plain.contains("find_tool"),
-        "nothing is withheld, so nothing points at find_tool"
+        plain.contains("find_tool") && plain.contains("find_skill"),
+        "the discovery pair is always named in the prompt"
     );
 
     let seen = Arc::new(std::sync::Mutex::new(None));
@@ -3925,8 +3924,8 @@ async fn the_skill_paragraph_opens_the_prompt_when_skills_are_searched() {
     );
     assert!(guided.contains(crate::agent::prompts::SKILL_DISCOVERY_GUIDANCE));
     assert!(
-        !guided.contains(crate::agent::prompts::DISCOVERY_GUIDANCE),
-        "nothing is withheld, so find_tool is not named"
+        guided.contains(crate::agent::prompts::DISCOVERY_GUIDANCE),
+        "the tool search is always named alongside the skill search"
     );
     assert!(
         guided.contains(crate::agent::prompts::WORKFLOW_GUIDANCE),

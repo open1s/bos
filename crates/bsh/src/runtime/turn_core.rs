@@ -140,9 +140,6 @@ pub(crate) async fn run_turn<O: TurnObserver>(
     if let Some(intent) = spec.intent {
         agent.set_action_intent(intent);
     }
-    // Price the tools the request will actually advertise: intent scoping and
-    // discovery can make this far smaller than the build's broad catalogue.
-    observer.tools_schema(crate::caps::tools_schema_chars(&agent.model_tools()));
 
     // Acquire the Ferris snapshot and every represented Generation request pin
     // as one host operation. This local remains alive through the whole stream.
@@ -184,9 +181,16 @@ pub(crate) async fn run_turn<O: TurnObserver>(
     let mut steps = 0u64;
     let mut terminal = None;
 
+    let tools_schema_counter = agent.tools_schema_counter();
+    let mut tools_schema_chars = 0usize;
     {
         let mut stream = agent.stream_with_view(input, request_view.clone());
         while let Some(item) = stream.next().await {
+            let latest = tools_schema_counter.load(Ordering::Relaxed);
+            if latest != tools_schema_chars {
+                tools_schema_chars = latest;
+                observer.tools_schema(tools_schema_chars);
+            }
             if spec.stop.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
                 terminal = Some(TurnTerminal::Cancelled);
                 break;

@@ -191,30 +191,36 @@ impl Agent {
         context: &mut AgentReactContext,
         request_view: Option<&crate::agent::contributions::AgentRequestView>,
     ) {
-        context.tools = request_view.map_or_else(
+        context.tools = self.advertised_model_tools_for_view(request_view);
+    }
+
+    /// The tool definitions the next provider request advertises: the admitted
+    /// core/discovered tools, hosted web search when offered, and the skill
+    /// search in search mode.
+    pub fn advertised_model_tools(&self) -> Vec<react::llm::LlmTool> {
+        self.advertised_model_tools_for_view(None)
+    }
+
+    fn advertised_model_tools_for_view(
+        &self,
+        request_view: Option<&crate::agent::contributions::AgentRequestView>,
+    ) -> Vec<react::llm::LlmTool> {
+        let mut tools = request_view.map_or_else(
             || self.model_tools(),
             |view| self.model_tools_for_view(view),
         );
-
         let conversation = self.classified_action_intent() == Some(ActionIntent::Unknown);
         if !conversation && offers_web_search(self.config.web_search, &self.config.api_mode) {
-            context.tools.push(react::llm::LlmTool::web_search(None));
+            tools.push(react::llm::LlmTool::web_search(None));
         }
-
-        // The discovery search is already part of model_tools when anything is
-        // withheld; only the skill search is added here.
-        let skill_search = request_view.map_or_else(
-            || self.skill_search(),
-            |view| self.skill_search_for_view(view),
-        );
-        if skill_search {
-            context
-                .tools
-                .push(super::discovery::find_skill_definition());
+        // The tool search is already part of model_tools when anything is
+        // withheld; the skill search rides on every search-mode request.
+        if !self.skill_catalogue {
+            tools.push(super::discovery::find_skill_definition());
         }
-
-        context.tools.sort_by(|a, b| a.name.cmp(&b.name));
-        context.tools.dedup_by(|a, b| a.name == b.name);
+        tools.sort_by(|a, b| a.name.cmp(&b.name));
+        tools.dedup_by(|a, b| a.name == b.name);
+        tools
     }
 
     /// Build a ReActEngine with the standard adapter stack (LLM, tools, skills).
@@ -329,6 +335,7 @@ impl Agent {
         };
         let mut builder = ReActEngineBuilder::<AgentReActApp>::new()
             .llm(react_llm)
+            .tools_schema_counter(Arc::clone(&self.last_tools_schema_chars))
             .resilience(self.resilience.clone())
             .llm_timeout(llm_timeout)
             .max_retries(self.config.max_retries)

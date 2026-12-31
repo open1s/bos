@@ -9844,10 +9844,10 @@ mod tests {
         }
     }
 
-    /// A classified conversation advertises only the discovery surface: the
-    /// captured 39-tool greeting request is the failure this closes (issue #435).
+    /// A classified conversation carries the host core plus the discovery
+    /// surface; specialists stay withheld (issue #435's 39-tool greeting fix).
     #[test]
-    fn a_conversation_carries_only_the_discovery_surface() {
+    fn a_conversation_carries_the_core_and_discovery_surface() {
         let built = build(&bare());
         built
             .agent
@@ -9858,19 +9858,30 @@ mod tests {
             .into_iter()
             .map(|t| t.name)
             .collect();
-        assert_eq!(
-            names,
-            vec!["find_tool".to_string()],
-            "ordinary conversation carries no execution tools: {names:?}"
-        );
+        for core in ["bash", "read_file", "find_tool"] {
+            assert!(
+                names.iter().any(|name| name == core),
+                "{core} stays on a conversation turn: {names:?}"
+            );
+        }
         let withheld = built.agent.tool_admission().withheld_names();
         assert!(
-            withheld.iter().any(|name| name == "bash"),
-            "the shell left the array and is discoverable: {withheld:?}"
+            !withheld.iter().any(|name| name == "bash" || name == "read_file"),
+            "core tools are not withheld: {withheld:?}"
         );
         assert!(
-            withheld.iter().any(|name| name == "read_file"),
-            "the file reader left the array too: {withheld:?}"
+            withheld.iter().any(|name| name == "poll_federation_status"),
+            "a specialist left the array and is discoverable: {withheld:?}"
+        );
+        let advertised: Vec<String> = built
+            .agent
+            .advertised_model_tools()
+            .into_iter()
+            .map(|tool| tool.name)
+            .collect();
+        assert!(
+            advertised.iter().any(|name| name == "find_skill"),
+            "the skill search stays advertised: {advertised:?}"
         );
         assert!(
             built
@@ -9975,10 +9986,14 @@ mod tests {
         let work =
             react::telemetry::RequestComposition::measure(system, &work_tools, None, None, &input);
 
+        assert_eq!(
+            chat.total_bytes, work.total_bytes,
+            "the core is carried on every intent: chat {} == work {}",
+            chat.total_bytes, work.total_bytes
+        );
         assert!(
-            chat.total_bytes < work.total_bytes && work.total_bytes < before.total_bytes,
-            "scope narrows the request: chat {} < work {} < broad {}",
-            chat.total_bytes,
+            work.total_bytes < before.total_bytes,
+            "scope narrows the request: work {} < broad {}",
             work.total_bytes,
             before.total_bytes
         );

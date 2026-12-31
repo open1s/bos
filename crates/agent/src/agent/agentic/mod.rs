@@ -473,6 +473,9 @@ pub struct Agent {
     /// Enabled Decision Intelligence runtime, when explicitly configured.
     #[rkyv(with = qserde::rkyv::with::Skip)]
     decision_runtime: Option<Arc<react::decision::DecisionRuntime>>,
+    /// Serialized tool-schema bytes the last model request carried.
+    #[rkyv(with = qserde::rkyv::with::Skip)]
+    last_tools_schema_chars: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl Agent {
@@ -559,6 +562,7 @@ impl Agent {
             generation_policy: Arc::new(crate::agent::generation::GenerationPipeline::shipped()),
             decision_hooks: None,
             decision_runtime: None,
+            last_tools_schema_chars: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         }
     }
 
@@ -599,6 +603,12 @@ impl Agent {
     /// Whether decision hooks are installed.
     pub fn has_decision_hooks(&self) -> bool {
         self.decision_hooks.is_some()
+    }
+
+    /// Shared counter of the serialized tool-schema bytes the last model
+    /// request actually carried (including core tools, discovery and reveals).
+    pub fn tools_schema_counter(&self) -> Arc<std::sync::atomic::AtomicUsize> {
+        Arc::clone(&self.last_tools_schema_chars)
     }
 
     /// Create an agent from a programmatic [`AgentConfig`], constructing the
@@ -1865,18 +1875,12 @@ impl Agent {
         withheld: &HashSet<String>,
     ) -> react::tool::admission::Admission {
         let (mut candidates, mut intent_withheld) = self.scope_candidates_from(all_tools, withheld);
-        let search = !withheld.is_empty() || !intent_withheld.is_empty();
-        let mut policy = self.admission_policy(search);
-        if search {
-            candidates.push(discovery::find_tool_definition());
-        }
+        // Discovery is always available: core definitions stay in the array,
+        // specialists remain reachable through find_tool even when nothing is
+        // currently withheld.
+        let policy = self.admission_policy(true);
+        candidates.push(discovery::find_tool_definition());
         let mut admission = react::tool::admission::admit(candidates, &policy);
-        if !search && admission.has_withheld() {
-            policy.required.insert(discovery::FIND_TOOL.to_string());
-            let (mut candidates, _) = self.scope_candidates_from(all_tools, withheld);
-            candidates.push(discovery::find_tool_definition());
-            admission = react::tool::admission::admit(candidates, &policy);
-        }
         admission.withheld.append(&mut intent_withheld);
         admission
             .withheld
@@ -2852,6 +2856,7 @@ impl Clone for Agent {
             generation_policy: Arc::clone(&self.generation_policy),
             decision_hooks: self.decision_hooks.clone(),
             decision_runtime: self.decision_runtime.clone(),
+            last_tools_schema_chars: Arc::clone(&self.last_tools_schema_chars),
         }
     }
 }

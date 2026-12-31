@@ -24,7 +24,7 @@ use log::info;
 use serde_json::Value;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 use thiserror::Error;
 use tokio::time::{Duration, timeout};
@@ -306,6 +306,9 @@ pub struct ReActEngine<A: ReActApp> {
     run_manager: Arc<ToolRunManager>,
     /// Optional decision hooks; `None` keeps the original LLM and tool path.
     decision_hooks: Option<Arc<dyn crate::decision::DecisionHooks>>,
+    /// Serialized bytes of the tool definitions the last model request carried;
+    /// shared with the host so its meter prices the real request.
+    tools_schema_chars: Arc<AtomicUsize>,
 }
 
 /// Builder for [`ReActEngine`].
@@ -331,6 +334,7 @@ pub struct ReActEngineBuilder<A: ReActApp> {
     bus: Option<Bus>,
     agent_name: String,
     decision_hooks: Option<Arc<dyn crate::decision::DecisionHooks>>,
+    tools_schema_chars: Arc<AtomicUsize>,
     _phantom: std::marker::PhantomData<A>,
 }
 /// Price every tool definition the request already carries.
@@ -370,6 +374,7 @@ fn emit_request_composition<S: ReactSession, C: ReactContext>(
     request: &LlmRequest,
     session: &S,
     context: &C,
+    tools_schema_chars: &AtomicUsize,
 ) {
     let composition = crate::telemetry::RequestComposition::measure_with_guidance(
         persona,
@@ -379,6 +384,15 @@ fn emit_request_composition<S: ReactSession, C: ReactContext>(
         &request.input,
         &request.host_guidance,
     );
+    let chars = context
+        .tools()
+        .map(|tools| {
+            serde_json::to_string(tools)
+                .map(|json| json.chars().count())
+                .unwrap_or(0)
+        })
+        .unwrap_or(0);
+    tools_schema_chars.store(chars, Ordering::Relaxed);
     telemetry.emit(&TelemetryEvent::RequestComposition {
         turn,
         composition,
@@ -410,9 +424,12 @@ fn action_nudge_due<C: ReactContext>(
 /// Whether the request carries a tool that can act on the workspace.
 fn can_act<C: ReactContext>(context: &C) -> bool {
     context.tools().is_some_and(|tools| {
-        tools
-            .iter()
-            .any(|tool| tool.name != "load_skill" && tool.name != "find_skill")
+        tools.iter().any(|tool| {
+            !matches!(
+                tool.name.as_str(),
+                "load_skill" | "find_skill" | "find_tool"
+            )
+        })
     })
 }
 
@@ -843,6 +860,7 @@ impl<A: ReActApp> ReActEngine<A> {
                 &request,
                 &*session,
                 &*context,
+                &self.tools_schema_chars,
             );
 
             let mut llm_response = match timeout(
@@ -1763,6 +1781,7 @@ impl<A: ReActApp> ReActEngine<A> {
                     &request,
                     &*session,
                     &*context,
+                    &self.tools_schema_chars,
                 );
 
                 let llm_stream = match self.call_llm_stream(persona.clone(),request.clone(), session, context).await {

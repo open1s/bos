@@ -131,16 +131,19 @@ impl InitialToolScope {
 }
 
 /// Split the candidate definitions by the turn's intent.
+///
+/// The host-declared core scope is carried on every turn, including
+/// conversation and explanation turns; every specialist function definition
+/// outside it is withheld and stays reachable through `find_tool`.
 pub fn split_for_intent(
-    intent: ActionIntent,
+    _intent: ActionIntent,
     tools: Vec<LlmTool>,
     scope: &InitialToolScope,
 ) -> (Vec<LlmTool>, Vec<WithheldTool>) {
-    let work = intent == ActionIntent::Action;
     let mut kept: Vec<LlmTool> = Vec::with_capacity(tools.len());
     let mut withheld: Vec<WithheldTool> = Vec::new();
     for tool in tools {
-        if tool.kind != LlmToolKind::Function || (work && scope.admits(&tool.name)) {
+        if tool.kind != LlmToolKind::Function || scope.admits(&tool.name) {
             kept.push(tool);
         } else {
             withheld.push(WithheldTool {
@@ -531,7 +534,7 @@ mod tests {
     }
 
     #[test]
-    fn a_conversation_keeps_no_execution_tools_and_work_keeps_the_core() {
+    fn the_core_scope_is_carried_on_every_intent() {
         let tools = vec![
             tool("read_file", 100),
             tool("bash", 100),
@@ -540,41 +543,28 @@ mod tests {
         ];
         let scope = InitialToolScope::new(["read_file", "bash"], ["poll_"]);
 
-        let (kept, withheld) = split_for_intent(ActionIntent::Unknown, tools.clone(), &scope);
-        let kept_names: Vec<&str> = kept.iter().map(|tool| tool.name.as_str()).collect();
-        assert_eq!(
-            kept_names,
-            vec!["web_search"],
-            "conversation keeps only provider-owned definitions"
-        );
-        assert_eq!(
-            withheld
-                .iter()
-                .map(|tool| tool.name.as_str())
-                .collect::<Vec<_>>(),
-            vec!["read_file", "bash", "federation_search"]
-        );
-        assert!(
-            withheld
-                .iter()
-                .all(|tool| tool.reason == WithheldReason::IntentScope)
-        );
-
-        let (kept, withheld) = split_for_intent(ActionIntent::Action, tools, &scope);
-        let kept_names: Vec<&str> = kept.iter().map(|tool| tool.name.as_str()).collect();
-        assert_eq!(
-            kept_names,
-            vec!["read_file", "bash", "web_search"],
-            "work keeps the core plus provider-owned definitions"
-        );
-        assert_eq!(
-            withheld
-                .iter()
-                .map(|tool| tool.name.as_str())
-                .collect::<Vec<_>>(),
-            vec!["federation_search"],
-            "a specialist stays discoverable"
-        );
+        for intent in [ActionIntent::Unknown, ActionIntent::Explanation, ActionIntent::Action] {
+            let (kept, withheld) = split_for_intent(intent, tools.clone(), &scope);
+            let kept_names: Vec<&str> = kept.iter().map(|tool| tool.name.as_str()).collect();
+            assert_eq!(
+                kept_names,
+                vec!["read_file", "bash", "web_search"],
+                "the core plus provider-owned definitions stay on {intent:?}"
+            );
+            assert_eq!(
+                withheld
+                    .iter()
+                    .map(|tool| tool.name.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["federation_search"],
+                "a specialist stays discoverable on {intent:?}"
+            );
+            assert!(
+                withheld
+                    .iter()
+                    .all(|tool| tool.reason == WithheldReason::IntentScope)
+            );
+        }
     }
 
     #[test]
