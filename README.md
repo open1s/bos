@@ -41,12 +41,12 @@
 
 ---
 
-> **Release 4.1.50 — a rebuild replaces what it removes.** A graph merge queued
-> by a save could reach the store after a `remove` had already dropped the
-> generations it was queued for, and put an empty shard back into the removed
-> path. The pass now finds the shard gone and leaves it gone, which is also what
-> failed the v4.1.49 core-workspace lane. See the [changelog](CHANGELOG.md) for
-> details.
+> **Release 4.1.56 — optional Decision Intelligence.** Finite decisions — tool
+> ranking, model routing and pre-tool action safety — can now use pluggable
+> decision models configured in **Settings > Decision**. Disabled by default,
+> with shadow/flagged modes, calibration-aware evaluation, a redacted journal
+> and offline benchmarks. See the [changelog](CHANGELOG.md) and
+> [Decision Intelligence](docs/decision-intelligence.md).
 
 ## What is BOS?
 
@@ -651,6 +651,7 @@ contract is in the [settings spec](docs/bsh-settings-spec.md).
 | [BOS / BSH textbook](docs/BOS-BSH-Textbook.md) | In-depth guide to the runtime, desktop host and extension framework |
 | [Architecture](ARCHITECTURE.md) | Current component responsibilities and architecture |
 | [BSH 2.0 workspace acceptance](docs/bsh-2.0-e2e-acceptance.md) | Code-backed implementation gap, golden-path demo and end-to-end security acceptance |
+| [Decision Intelligence](docs/decision-intelligence.md) · [RFC](docs/rfc/decision-intelligence.md) | Optional finite-decision runtime, provider adapters and Settings > Decision configuration |
 | [Rust user guide](docs/rust-user-guide.md) | Embed and use BOS from Rust |
 | [Python user guide](docs/python-user-guide.md) | Use BOS from Python |
 | [JavaScript user guide](docs/javascript-user-guide.md) | Use BOS from Node.js and JavaScript |

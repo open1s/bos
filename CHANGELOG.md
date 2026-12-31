@@ -1,5 +1,29 @@
 # Changelog
 
+## v4.1.56 (2026-12-31)
+
+Decision Intelligence is now an optional, provider-neutral runtime for finite
+candidate decisions, configured in BSH settings and disabled by default.
+
+- **Decision runtime (`react::decision`).** Versioned decision contracts and a
+  pluggable `DecisionProviderAdapter` registry, evaluator with validation,
+  calibration/threshold profiles, abstention/escalation/fallback, a bounded
+  redacted journal, and an offline benchmark runner. Core ships
+  `deterministic`, `mock` and generic JSON-over-HTTP adapters; Jev and NVIDIA
+  SystemOne/Nemotron (`noul`) are optional host plugins.
+- **ReAct integration.** Opt-in hooks for tool ranking (shadow, or flagged
+  low-risk reordering), model routing shadow, and pre-tool `action.safety`
+  which can block an unsafe tool call in flagged mode without granting
+  permissions or bypassing policy/approval.
+- **BSH Settings > Decision.** `[decision]` in `~/.bos/bsh/settings.toml` is
+  editable in the UI with dropdowns for adoption mode, provider kind and the
+  vault API key entry. Absent or `enabled = false` keeps the existing LLM path
+  byte-identical; enabled config errors are surfaced as diagnostics.
+- **Composition boundary.** Decision ranking never bypasses
+  `capability::proposal::approve` or `resolve_approved`.
+
+See `docs/decision-intelligence.md` and `docs/rfc/decision-intelligence.md`.
+
 ## v4.1.55 (2026-12-30)
 
 Extensions can now generate media: a capability provider declares text, image,

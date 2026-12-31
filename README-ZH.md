@@ -41,7 +41,7 @@
 
 ---
 
-> **4.1.50 版本 —— 重建会替换被移除的旧代。** save 排入后台的合并可能晚于 remove 抵达存储，此时它要合并的代已被删除；它打开的 shard 会重新创建目录，并在被移除的路径上发布一个空代。现在该合并会在发现 shard 已不存在时直接返回，不再把它重建回来 —— 这也正是 v4.1.49 核心工作区 CI 失败的原因。详见[更新日志](CHANGELOG.md)。
+> **4.1.56 版本 —— 可选决策智能。** 有限候选决策（工具排序、模型路由、工具调用前安全判断）现在可通过 **设置 > 决策智能** 接入可插拔的决策模型。默认关闭；支持 shadow/flagged 模式、校准与阈值评估、脱敏决策日志和离线基准测试。详见[更新日志](CHANGELOG.md) 与[决策智能](docs/decision-intelligence.md)。
 
 ## BOS 是什么？
 
@@ -527,6 +527,7 @@ model = "nvidia/your-model"
 | [BOS / BSH 实战手册](docs/BOS-BSH-Textbook.md) | Runtime、桌面宿主与扩展框架的深入指南 |
 | [总体架构](ARCHITECTURE.md) | 当前组件职责与架构说明 |
 | [BSH 2.0 Workspace 验收规范](docs/bsh-2.0-e2e-acceptance.md) | 基于现有代码的差距分析、端到端演示场景与安全验收标准 |
+| [决策智能](docs/decision-intelligence.md) · [RFC](docs/rfc/decision-intelligence.md) | 可选有限决策运行时、Provider 适配器与“设置 > 决策智能”配置 |
 | [Rust 使用指南](docs/rust-user-guide.md) | 在 Rust 中嵌入和使用 BOS |
 | [Python 使用指南](docs/python-user-guide.md) | 在 Python 中使用 BOS |
 | [JavaScript 使用指南](docs/javascript-user-guide.md) | 在 Node.js / JavaScript 中使用 BOS |
