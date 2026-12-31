@@ -1064,3 +1064,46 @@ const prompt = renderTemplate('You are {{role}}.', { role: 'a reviewer' });
 - Keep one `BusManager` instance per process
 - Use `session.saveFull()` / `session.restoreFull()` for conversation persistence
 - Use `streamCollect()` for simple token collection without manual iteration
+
+
+---
+
+## DecisionRuntime
+
+Optional Decision Intelligence runtime (issue #538). Configured with the same
+JSON shape as BSH `[decision]` settings; absent or `enabled = false` is a
+no-op (no provider is constructed or called). API keys may be passed as
+`apiKey`/`api_key` or through `apiKeyEnv`/`api_key_env`; the host registry
+includes deterministic, mock, generic HTTP, Jev and NVIDIA SystemOne/Nemotron
+adapters.
+
+```javascript
+import { DecisionRuntime } from '@open1s/jsbos';
+
+const runtime = new DecisionRuntime({
+  enabled: true,
+  mode: 'shadow',
+  provider: { kind: 'deterministic', preference: ['read_file', 'bash'] },
+  enabled_contracts: ['tool.ranking'],
+});
+const run = await runtime.decide({
+  request_id: 'req-1',
+  contract: { id: 'tool.ranking', version: '1.0.0' },
+  decision_type: 'choice',
+  input: { task: 'inspect the build' },
+  candidates: [
+    { id: 'read_file', description: 'read one file' },
+    { id: 'bash', description: 'run a shell command' },
+  ],
+});
+const records = runtime.journal({ contract_id: 'tool.ranking' });
+```
+
+| Member | Description | Returns |
+|--------|-------------|---------|
+| `new DecisionRuntime(config?)` | Build from a `[decision]` object (or a full config tree containing `decision`) | `DecisionRuntime` |
+| `DecisionRuntime.fromConfig(config?)` | Alias of the constructor | `DecisionRuntime` |
+| `enabled` | Whether the runtime is enabled | `boolean` |
+| `decide(request, mode?)` | Run one decision request (`mode`: `'shadow'` default or `'flagged'`) | `Promise<object>` |
+| `journal(query?, access?)` | Query the bounded redacted journal; optional `JournalQuery` / `JournalAccess` objects | `Array<object>` |
+| `contracts()` | Registered decision contracts (empty when disabled) | `Array<object>` |

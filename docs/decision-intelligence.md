@@ -335,6 +335,30 @@ Built-in contracts (v1.0.0): `tool.ranking`, `model.routing`,
 `loop.progress`. Call sites only trigger when hooks are installed and (when
 `enabled_contracts` is set) the contract is enabled.
 
+## Bindings (`nbos` / `jsbos`)
+
+The Decision runtime is available from both bindings with the same surface:
+`DecisionRuntime(config?)` / `from_config` (`fromConfig`), `enabled`,
+`decide(request, mode?)` (async), `journal(query?, access?)`, and `contracts()`.
+Configuration uses the same JSON shape as the `[decision]` settings section;
+the host adapter registry is used, so deterministic, mock, generic HTTP, Jev and
+NVIDIA SystemOne/Nemotron are selectable. Absent or `enabled = false` is a
+no-op.
+
+```python
+from nbos import DecisionRuntime
+runtime = DecisionRuntime({"enabled": True, "provider": {"kind": "deterministic"}})
+run = await runtime.decide(request_dict)
+```
+
+```javascript
+import { DecisionRuntime } from '@open1s/jsbos';
+const runtime = new DecisionRuntime({ enabled: true, provider: { kind: 'deterministic' } });
+const run = await runtime.decide(requestObj);
+```
+
+See `docs/api-reference/nbos-api.md` and `docs/api-reference/jsbos-api.md`.
+
 ## ReAct engine integration
 
 - `ReActEngineBuilder::decision_hooks(Arc<dyn DecisionHooks>)`; default `None`.

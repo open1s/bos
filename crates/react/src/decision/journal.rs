@@ -47,7 +47,8 @@ impl Default for JournalConfig {
 }
 
 /// Access scope for journal queries.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct JournalAccess {
     /// Only records in this workspace are visible; `None` is unrestricted.
     pub workspace: Option<String>,
@@ -93,7 +94,8 @@ impl JournalAccess {
 }
 
 /// Query filter over journal records.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct JournalQuery {
     /// Trace id.
     pub trace_id: Option<String>,

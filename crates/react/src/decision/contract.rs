@@ -262,6 +262,14 @@ impl DecisionContractRegistry {
         self.get(&contract_ref.id, contract_ref.version)
     }
 
+    /// All registered contracts, ordered by id and version.
+    pub fn list(&self) -> Vec<DecisionContract> {
+        self.contracts
+            .values()
+            .map(|entry| entry.contract.clone())
+            .collect()
+    }
+
     /// All registered versions of one contract id, ascending.
     pub fn versions(&self, id: &DecisionContractId) -> Vec<DecisionContractVersion> {
         self.contracts

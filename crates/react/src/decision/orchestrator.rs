@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::calibration::ThresholdTable;
@@ -37,7 +38,7 @@ pub fn system_clock_ms() -> u64 {
 }
 
 /// Result of one orchestrated decision.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DecisionRun {
     /// Unique decision id.
     pub decision_id: DecisionId,

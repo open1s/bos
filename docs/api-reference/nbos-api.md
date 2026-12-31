@@ -1159,3 +1159,46 @@ into a prompt.
 - Keep one `Bus` instance per process
 - Use `session.save_full()` / `session.restore_full()` for conversation persistence
 - Hooks and plugins can also be async — use for rate limiting, logging, request/response enrichment
+
+
+---
+
+## DecisionRuntime
+
+Optional Decision Intelligence runtime (issue #538). Configured with the same
+JSON shape as BSH `[decision]` settings; absent or `enabled = false` is a
+no-op (no provider is constructed or called). API keys may be passed as
+`api_key` or through `api_key_env`; the host registry includes deterministic,
+mock, generic HTTP, Jev and NVIDIA SystemOne/Nemotron adapters.
+
+```python
+import asyncio
+from nbos import DecisionRuntime
+
+runtime = DecisionRuntime({
+    "enabled": True,
+    "mode": "shadow",              # "shadow" | "flagged"
+    "provider": {"kind": "deterministic", "preference": ["read_file", "bash"]},
+    "enabled_contracts": ["tool.ranking"],
+})
+run = asyncio.run(runtime.decide({
+    "request_id": "req-1",
+    "contract": {"id": "tool.ranking", "version": "1.0.0"},
+    "decision_type": "choice",
+    "input": {"task": "inspect the build"},
+    "candidates": [
+        {"id": "read_file", "description": "read one file"},
+        {"id": "bash", "description": "run a shell command"},
+    ],
+}))
+records = runtime.journal({"contract_id": "tool.ranking"})
+```
+
+| Member | Description | Returns |
+|--------|-------------|---------|
+| `DecisionRuntime(config=None)` | Build from a `[decision]` mapping (or a full config tree containing `decision`) | `DecisionRuntime` |
+| `DecisionRuntime.from_config(config=None)` | Alias of the constructor | `DecisionRuntime` |
+| `enabled` | Whether the runtime is enabled | `bool` |
+| `decide(request, mode=None)` | Run one decision request (`mode`: `"shadow"` default or `"flagged"`) | awaitable `dict` |
+| `journal(query=None, access=None)` | Query the bounded redacted journal; optional `JournalQuery` / `JournalAccess` mappings | `list[dict]` |
+| `contracts()` | Registered decision contracts (empty when disabled) | `list[dict]` |

@@ -10,6 +10,7 @@ mod agent;
 mod bus;
 mod caller;
 mod config;
+mod decision;
 mod ferris;
 #[cfg(feature = "ferris-host")]
 mod ferris_host;
@@ -37,6 +38,7 @@ pub use agent::{
 pub use bus::{PyBus, PyBusConfig};
 pub use caller::{PyCallable, PyCaller};
 pub use config::PyConfigLoader;
+pub use decision::PyDecisionRuntime;
 pub use ferris::{PyFerrisHarness, PyFerrisManifest, PyFerrisManifestBuilder};
 #[cfg(feature = "ferris-host")]
 pub use ferris_host::PyFerrisHost;
@@ -59,6 +61,7 @@ pub use subscriber::PySubscriber;
 #[pymodule]
 fn nbos_native(_py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyConfigLoader>()?;
+    m.add_class::<PyDecisionRuntime>()?;
     m.add_class::<PyBusConfig>()?;
     m.add_class::<PyBus>()?;
     m.add_class::<PyPublisher>()?;

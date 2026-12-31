@@ -31,11 +31,7 @@ export declare class Agent {
   setPlan(items: any): void
   /** Forget the whole working plan. */
   clearPlan(): void
-  /**
-   * Register the `update_plan` tool against this agent's plan store.
-   *
-   * Returns false when the tool was already registered.
-   */
+  /** Register the `update_plan` tool against this agent's plan store. */
   addPlanTool(): boolean
   /** Queue a message for the running turn's next step, tagged with `ticket`. */
   steer(content: string, ticket: number): boolean
@@ -73,17 +69,9 @@ export declare class Agent {
   skillCatalogue(): boolean
   /** Choose between the skill catalogue and on-demand `find_skill`. */
   setSkillCatalogue(enabled: boolean): void
-  /**
-   * Register the `get_goal` and `update_goal` tools against `store`.
-   *
-   * Returns how many tools were registered: 0 when both already exist.
-   */
+  /** Register the `get_goal` and `update_goal` tools against `store`. */
   addGoalTools(store: GoalStore): number
-  /**
-   * Register the `poll_job` and `kill_job` tools against `jobs`.
-   *
-   * Returns how many tools were registered: 0 when both already exist.
-   */
+  /** Register the `poll_job` and `kill_job` tools against `jobs`. */
   addJobTools(jobs: JobRegistry, session: string): number
   /** Register `hook` for `event`. */
   registerHook(event: HookEvent, callback: ((err: Error | null, arg: HookContextData) => unknown)): void
@@ -99,12 +87,7 @@ export declare class Agent {
   addTool(name: string, description: string, parameters: string, schema: string, callback: ((err: Error | null, arg: JSAny) => unknown), cancelable: boolean, cancelCallback?: (((err: Error | null, arg: string) => unknown)) | undefined | null, metadata?: string | undefined | null): Promise<string>
   /** Register a tool that a running turn can see immediately. */
   addLiveTool(name: string, description: string, parameters: string, schema: string, callback: ((err: Error | null, arg: JSAny) => unknown), cancelable: boolean, cancelCallback?: (((err: Error | null, arg: string) => unknown)) | undefined | null, metadata?: string | undefined | null): Promise<string>
-  /**
-   * Register a sandboxed bash tool.
-   *
-   * Pass `jobs` and `session` to enable `run_in_background` and route the
-   * resulting jobs into that registry.
-   */
+  /** Register a sandboxed bash tool. */
   addBashTool(name: string, workspaceRoot?: string | undefined | null, jobs?: JobRegistry | undefined | null, session?: string | undefined | null): Promise<void>
   /** Register skills discovered in `dir_path`. */
   registerSkillsFromDir(dirPath: string): Promise<void>
@@ -152,12 +135,7 @@ export declare class Agent {
   setSessionContext(context: any): void
   /** Reset the opaque session context to null. */
   clearSessionContext(): void
-  /**
-   * Ask the model to compact the session into a checkpoint now.
-   *
-   * Resolves to null when there is nothing worth folding, or to an object
-   * with replaced/before_tokens/after_tokens/summary when a checkpoint landed.
-   */
+  /** Ask the model to compact the session into a checkpoint now. */
   compactNow(retainTokens: number): Promise<any | null>
   /** Compact the session mechanically without a model call. */
   compactSession(keepRecent: number, maxSummaryChars: number): void
@@ -270,6 +248,31 @@ export declare class ConfigLoader {
   reloadSync(): string
 }
 
+/**
+ * Provider-neutral decision runtime. Construct from the BSH `[decision]`
+ * configuration object (or a full config tree containing `decision`).
+ */
+export declare class DecisionRuntime {
+  /**
+   * Create a runtime from an optional `[decision]` configuration object.
+   * Absent or `enabled = false` yields a disabled runtime (no provider work).
+   */
+  constructor(config?: any | undefined | null)
+  /** Create a runtime from a configuration object (alias of the constructor). */
+  static fromConfig(config?: any | undefined | null): DecisionRuntime
+  /** Whether Decision Intelligence is enabled. */
+  get enabled(): boolean
+  /** Run one decision request and return the decision run JSON. */
+  decide(request: any, mode?: string | undefined | null): Promise<any>
+  /**
+   * Query the decision journal. `query` and `access` are optional objects
+   * matching `JournalQuery` / `JournalAccess`.
+   */
+  journal(query?: any | undefined | null, access?: any | undefined | null): any
+  /** Built-in and registered decision contracts. */
+  contracts(): any
+}
+
 /** A parsed, validated schema-2.0 extension manifest. */
 export declare class FerrisManifest {
   /** Parse and validate a `extension.toml` document. */
@@ -284,12 +287,7 @@ export declare class FerrisManifest {
   get runtimeKind(): string
 }
 
-/**
- * A chainable builder for a schema-2.0 manifest.
- *
- * Every method returns a new builder, so calls compose in JavaScript and
- * Python without a second native object per step.
- */
+/** A chainable builder for a schema-2.0 manifest. */
 export declare class FerrisManifestBuilder {
   /** Start a manifest with the required identity fields. */
   constructor(id: string, name: string, version: string, description: string)
@@ -339,12 +337,7 @@ export declare class FerrisManifestBuilder {
   build(): FerrisManifest
 }
 
-/**
- * A durable working goal.
- *
- * Every field is sanitized on construction, so a host can pass whatever a
- * person typed and still get a value every other host can render.
- */
+/** A durable working goal. */
 export declare class Goal {
   /** Create an active, armed goal. Throws when the objective is blank. */
   static create(objective: string, maxRounds?: number | undefined | null): Goal
@@ -392,12 +385,7 @@ export declare class Goal {
   sanitize(): void
 }
 
-/**
- * The goal handle one running turn's tools write to.
- *
- * A host seeds it with the session's current goal, hands it to
- * `Agent.addGoalTools`, and applies `takeSettle` when the turn ends.
- */
+/** The goal handle one running turn's tools write to. */
 export declare class GoalStore {
   /** Seed a store from `goal`. */
   constructor(goal: Goal)
@@ -421,12 +409,7 @@ export declare class HookRegistry {
   register(event: HookEvent, callback: ((err: Error | null, arg: HookContextData) => unknown)): Promise<void>
 }
 
-/**
- * The live roster of background jobs.
- *
- * Share one instance between the bash tool that spawns jobs, the job tools
- * that read them, and the host that draws the list.
- */
+/** The live roster of background jobs. */
 export declare class JobRegistry {
   /** Create a roster with bounded job and output capacities. */
   constructor(jobCap?: number | undefined | null, outputCap?: number | undefined | null)
@@ -478,21 +461,9 @@ export declare class McpClient {
   healthStatus(): any
 }
 
-/**
- * An in-process Ferris extension harness.
- *
- * This is the JavaScript equivalent of the SDK's `TestHarness`: it starts the
- * extension, returns its contributions, and forwards `invoke` calls. It does
- * not install or activate packages; that is the host runtime surface.
- */
+/** An in-process Ferris extension harness. */
 export declare class NativeFerrisHarness {
-  /**
-   * Build a harness around JavaScript extension callbacks.
-   *
-   * `start(ctx)` receives the start context and returns an array of
-   * `{ kind, id, payload }` contributions. `invoke(call)` receives
-   * `{ contribution, input, context }` and returns the call result.
-   */
+  /** Build a harness around JavaScript extension callbacks. */
   constructor(manifest: string, root: string, start: JsCall, invoke: JsCall, shutdown?: JsCall | undefined | null)
   /** Start the extension and return its contributions. */
   start(): Promise<any>
@@ -510,14 +481,7 @@ export declare class NativeFerrisHarness {
   get root(): string
 }
 
-/**
- * A Ferris package store and runtime host.
- *
- * The host owns one canonical store rooted at `root`, installs packages into
- * it, plans them in dependency order, and activates the standard runtimes.
- * Contributions are exposed as JSON and invocations are forwarded to the
- * owning runtime.
- */
+/** A Ferris package store and runtime host. */
 export declare class NativeFerrisHost {
   /** Open a host over `root`. */
   constructor(root: string, workspace?: string | undefined | null, trust?: string | undefined | null, policyMode?: string | undefined | null, onContributions?: JsCall | undefined | null, onRevoke?: JsCall | undefined | null, processSandbox?: boolean | undefined | null)
@@ -555,12 +519,7 @@ export declare class NativeFerrisHost {
   reload(): Promise<any>
   /** Shut down every activation and revoke its contributions. */
   unload(): Promise<void>
-  /**
-   * Register an in-process JavaScript extension as a linked package.
-   *
-   * The extension starts immediately and its contributions are recorded. It
-   * is not part of the installed store or the dependency plan.
-   */
+  /** Register an in-process JavaScript extension as a linked package. */
   registerExtension(manifest: string, root: string, start: JsCall, invoke: JsCall, shutdown?: JsCall | undefined | null): Promise<any>
   /** Invoke one contribution on a started extension. */
   invoke(extension: string, kind: string, id: string, input: any): Promise<any>
@@ -720,15 +679,7 @@ export interface AgentConfig {
   contextBudget?: number
   /** Advertise skills as a catalogue instead of searching them. */
   skillCatalogue?: boolean
-  /**
-   * Workspace root whose `MODEL.md` tune applies to this agent's sampling.
-   *
-   * The repository's own answer, written over the settings for this build: a
-   * temperature the work wants, a smaller token cap. Only sampling is tuned -
-   * a `MODEL.md` never picks a model or an endpoint. Omit it and the settings
-   * alone decide; a workspace with no file is given a commented-out template,
-   * so nothing changes until a line is uncommented.
-   */
+  /** Workspace root whose `MODEL.md` tune applies to this agent's sampling. */
   workspaceRoot?: string
 }
 
@@ -956,13 +907,7 @@ export interface PromptTokensDetails {
   cachedTokens?: number
 }
 
-/**
- * Substitute `{{name}}` placeholders in `template`.
- *
- * Whitespace inside the braces is ignored. An unknown variable or an
- * unclosed `{{` is an error, so a typo is reported instead of shipped
- * literally into a prompt.
- */
+/** Substitute `{{name}}` placeholders in `template`. */
 export declare function renderTemplate(template: string, variables: any): string
 
 export interface StopOptions {
@@ -994,12 +939,7 @@ export interface TokenUsage {
 /** Return the binding version. */
 export declare function version(): string
 
-/**
- * Place a recalled-memory block into a system prompt.
- *
- * `{{memory}}` is replaced in place when present; otherwise the block is
- * appended after a blank line. A null or empty block leaves the prompt alone.
- */
+/** Place a recalled-memory block into a system prompt. */
 export declare function withMemory(template: string, memory?: string | undefined | null): string
 
 /* High-level API types (tsc auto-generated from index.js) */
@@ -1357,6 +1297,7 @@ export class Config {
     toJSON(): any;
     isLoaded(): boolean;
 }
+export const DecisionRuntime: typeof jsbos.DecisionRuntime;
 export function extractTools(instance: any): ToolDef[];
 export function defineTool(name: any, description: any): (paramSchema: any) => {
     (callback: any): ToolDef;
