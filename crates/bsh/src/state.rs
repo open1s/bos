@@ -3726,8 +3726,8 @@ impl AppState {
         }
         if let AgentEvent::ToolResult { name, output, .. } = &event
             && name == "ask_user"
-            && output.contains("presented")
             && let Some(block) = self.pending_questions.remove(id)
+            && !react::tool::ToolResult::text_is_error(output)
             && let Some(session) = self.store.session_mut(id)
             && let Some(last) = session.messages.last_mut()
             && last.role == Role::Assistant

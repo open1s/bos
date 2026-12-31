@@ -1479,7 +1479,7 @@ fn ask_user_events_land_the_question_on_the_assistant_row() {
         &id,
         crate::runner::AgentEvent::ToolResult {
             name: "ask_user".to_string(),
-            output: "{\"status\":\"presented\"}".to_string(),
+            output: "{\"status\":\"ok\",\"data\":{\"questions\":1,\"note\":\"The reader sees the questions as steps with the options as buttons.\"}}".to_string(),
             ms: 1,
         },
     );

@@ -642,18 +642,17 @@ impl SessionRepo {
         // An ask_user call presents its questions on the assistant row, the
         // same fact the window records when the tool result says it landed.
         if row.question.is_none() {
-            let question = row
-                .tools
-                .iter()
-                .rev()
-                .find(|tool| {
-                    tool.name == "ask_user"
-                        && tool
-                            .output
-                            .as_deref()
-                            .is_some_and(|output| output.contains("presented"))
-                })
-                .and_then(|tool| crate::model::QuestionBlock::from_tool_args(&tool.args));
+            let question =
+                row.tools
+                    .iter()
+                    .rev()
+                    .find(|tool| {
+                        tool.name == "ask_user"
+                            && tool.output.as_deref().is_some_and(|output| {
+                                !react::tool::ToolResult::text_is_error(output)
+                            })
+                    })
+                    .and_then(|tool| crate::model::QuestionBlock::from_tool_args(&tool.args));
             row.question = question;
         }
         if let Some(usage) = usage {
@@ -2188,7 +2187,10 @@ mod tests {
         assistant.tools.push(crate::model::ToolEvent {
             name: "ask_user".to_string(),
             args: r#"{"questions":[{"question":"Ship?","options":["yes","no"]}]}"#.to_string(),
-            output: Some("questions presented".to_string()),
+            output: Some(
+                "{\"status\":\"ok\",\"data\":{\"questions\":1,\"note\":\"The reader sees the questions as steps with the options as buttons.\"}}"
+                    .to_string(),
+            ),
             ms: None,
             at: None,
         });
