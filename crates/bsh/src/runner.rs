@@ -67,6 +67,11 @@ pub(crate) enum AgentEvent {
         /// The injected blocks: persona, runtime context, workspace instructions.
         injections: Vec<crate::model::ContextInjection>,
     },
+    /// Serialized bytes of the tool definitions this turn's request carries.
+    ToolSchema {
+        /// Length of the admitted tool schema array.
+        chars: usize,
+    },
     /// A steered message was taken by the running turn's next step.
     Steered {
         /// The host ticket the message was queued with.
@@ -115,6 +120,10 @@ impl TurnObserver for EventObserver {
         self.send(AgentEvent::ContextInjected {
             injections: injections.to_vec(),
         });
+    }
+
+    fn tools_schema(&mut self, chars: usize) {
+        self.send(AgentEvent::ToolSchema { chars });
     }
 
     fn text(&mut self, text: &str) {

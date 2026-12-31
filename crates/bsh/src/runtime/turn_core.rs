@@ -63,6 +63,8 @@ pub(crate) trait TurnObserver {
     fn auxiliary_usage(&mut self, prompt: u64, completion: u64, cached: u64) {}
     /// The turn's context/persona was injected into the request.
     fn context_injected(&mut self, injections: &[ContextInjection]) {}
+    /// The actual serialized tool-schema bytes this turn's request carries.
+    fn tools_schema(&mut self, chars: usize) {}
     /// More visible assistant text arrived.
     fn text(&mut self, text: &str) {}
     /// More reasoning text arrived.
@@ -138,6 +140,9 @@ pub(crate) async fn run_turn<O: TurnObserver>(
     if let Some(intent) = spec.intent {
         agent.set_action_intent(intent);
     }
+    // Price the tools the request will actually advertise: intent scoping and
+    // discovery can make this far smaller than the build's broad catalogue.
+    observer.tools_schema(crate::caps::tools_schema_chars(&agent.model_tools()));
 
     // Acquire the Ferris snapshot and every represented Generation request pin
     // as one host operation. This local remains alive through the whole stream.

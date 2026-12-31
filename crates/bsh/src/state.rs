@@ -3710,6 +3710,9 @@ impl AppState {
         {
             self.land_automatic_compaction(id, *before, *dropped, summary.clone());
         }
+        if let AgentEvent::ToolSchema { chars } = &event {
+            self.tools_schema_chars = *chars;
+        }
         // The auto-injected context/persona is a transcript event, not a stream
         // delta: record it on the prompt row before the store borrow below.
         if let AgentEvent::ContextInjected { injections } = &event {
@@ -3865,7 +3868,8 @@ impl AppState {
                 | AgentEvent::Steered { .. }
                 | AgentEvent::SteerWithdrawn { .. }
                 | AgentEvent::ActionMissed { .. }
-                | AgentEvent::ContextInjected { .. } => {}
+                | AgentEvent::ContextInjected { .. }
+                | AgentEvent::ToolSchema { .. } => {}
                 AgentEvent::Done => {
                     if let Some(message) = session.messages.last_mut()
                         && message.text.is_empty()
