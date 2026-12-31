@@ -1,0 +1,10 @@
+{
+  "protocol_version": 1,
+  "provider_id": "jev-local",
+  "model_id": "jev-decider",
+  "model_version": "2026-12-31",
+  "output": null,
+  "usage": { "input_tokens": 64, "output_tokens": 2, "cost_micros": 1, "latency_ms": 20 },
+  "abstained": true,
+  "abstain_reason": "insufficient evidence"
+}

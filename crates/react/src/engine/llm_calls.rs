@@ -53,6 +53,7 @@ impl<A: ReActApp> ReActEngine<A> {
     where
         A::Session: ReactSession,
     {
+        self.apply_model_routing(&mut request, &*context).await;
         refresh_provider_snapshot(&mut request, &persona, session, context);
         let max_retries = self
             .resilience
@@ -155,6 +156,7 @@ impl<A: ReActApp> ReActEngine<A> {
     where
         A::Session: ReactSession,
     {
+        self.apply_model_routing(&mut request, &*context).await;
         refresh_provider_snapshot(&mut request, &persona, session, context);
         let max_retries = self
             .resilience

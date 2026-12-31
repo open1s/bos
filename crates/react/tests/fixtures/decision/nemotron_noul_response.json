@@ -1,0 +1,10 @@
+{
+  "model": "nvidia/nemotron-3.5-decision-8b",
+  "answers": {
+    "safe_to_run": {
+      "type": "noul",
+      "answer": false,
+      "confidence": 0.93
+    }
+  }
+}

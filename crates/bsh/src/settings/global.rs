@@ -378,6 +378,138 @@ impl Default for WebSearchSection {
     }
 }
 
+/// Decision Intelligence settings (issue #538). The provider is optional and
+/// disabled by default: with `enabled = false` the original LLM path is used
+/// and no provider is constructed, validated or called.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DecisionSection {
+    /// Whether Decision Intelligence is enabled.
+    pub(crate) enabled: bool,
+    /// "shadow" (record recommendations only) or "flagged" (allow contract-gated
+    /// automatic adoption at call sites).
+    pub(crate) mode: String,
+    /// Registered provider adapter kind: "http", "jev", "deterministic", "mock"
+    /// or a host-registered custom kind.
+    pub(crate) provider_kind: String,
+    /// Optional provider id recorded in the decision journal.
+    pub(crate) provider_id: String,
+    /// Provider endpoint URL (http/https). Used as `url` for `http` and as
+    /// `endpoint` for `jev`.
+    pub(crate) url: String,
+    /// Vault entry holding the provider API key; the credential itself is never
+    /// written to settings.toml.
+    pub(crate) api_key_vault: String,
+    /// Legacy inline credential accepted on read for one release; never written
+    /// back by the settings writer. Prefer the vault or `api_key_env`.
+    #[serde(rename = "api_key", default, skip_serializing)]
+    pub(crate) legacy_api_key: Option<String>,
+    /// Environment variable holding the provider API key (used when no vault
+    /// entry or legacy inline key is configured).
+    pub(crate) api_key_env: String,
+    /// Provider model id.
+    pub(crate) model_id: String,
+    /// Provider model version.
+    pub(crate) model_version: String,
+    /// Per-call provider timeout in milliseconds.
+    pub(crate) timeout_ms: u64,
+    /// Preferred candidate order for the deterministic local rules provider.
+    pub(crate) preference: Vec<String>,
+    /// Contracts allowed to trigger; empty allows every registered contract.
+    pub(crate) enabled_contracts: Vec<String>,
+    /// Journal constraints.
+    #[serde(default)]
+    pub(crate) journal: DecisionJournalSection,
+    /// Provider router constraints.
+    #[serde(default)]
+    pub(crate) router: DecisionRouterSection,
+    /// Extra adapter-specific provider options passed through unchanged.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) options: BTreeMap<String, serde_json::Value>,
+}
+
+impl Default for DecisionSection {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            mode: "shadow".to_string(),
+            provider_kind: "http".to_string(),
+            provider_id: String::new(),
+            url: String::new(),
+            api_key_vault: "decision:api_key".to_string(),
+            legacy_api_key: None,
+            api_key_env: String::new(),
+            model_id: String::new(),
+            model_version: String::new(),
+            timeout_ms: 5_000,
+            preference: Vec::new(),
+            enabled_contracts: Vec::new(),
+            journal: DecisionJournalSection::default(),
+            router: DecisionRouterSection::default(),
+            options: BTreeMap::new(),
+        }
+    }
+}
+
+impl DecisionSection {
+    /// The vault entry name the API key is stored under.
+    pub(crate) fn vault_entry(&self) -> &str {
+        let trimmed = self.api_key_vault.trim();
+        if trimmed.is_empty() {
+            "decision:api_key"
+        } else {
+            trimmed
+        }
+    }
+}
+
+/// Decision journal constraints in the BSH settings file.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DecisionJournalSection {
+    /// Maximum retained records.
+    pub(crate) capacity: usize,
+    /// Retention window in milliseconds.
+    pub(crate) max_age_ms: u64,
+    /// Whether redacted input content is recorded; false stores a digest only.
+    pub(crate) include_inputs: bool,
+    /// Maximum characters kept per string value.
+    pub(crate) max_string_chars: usize,
+}
+
+impl Default for DecisionJournalSection {
+    fn default() -> Self {
+        Self {
+            capacity: 512,
+            max_age_ms: 7 * 24 * 60 * 60 * 1_000,
+            include_inputs: false,
+            max_string_chars: 256,
+        }
+    }
+}
+
+/// Decision provider router constraints in the BSH settings file.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DecisionRouterSection {
+    /// Deadline applied when a request carries none.
+    pub(crate) default_deadline_ms: u64,
+    /// Maximum provider attempts; zero means one per eligible provider.
+    pub(crate) max_attempts: usize,
+}
+
+impl Default for DecisionRouterSection {
+    fn default() -> Self {
+        Self {
+            default_deadline_ms: 10_000,
+            max_attempts: 1,
+        }
+    }
+}
+
 /// The global settings file, as `~/.bos/bsh/settings.toml` holds them.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -436,6 +568,9 @@ pub(crate) struct GlobalSettings {
     /// The local web-search tool's endpoint and per-search budget.
     #[serde(default)]
     pub(crate) web_search: WebSearchSection,
+    /// Optional Decision Intelligence provider and policy settings.
+    #[serde(default)]
+    pub(crate) decision: DecisionSection,
     /// The model a session uses when it names none of its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) default_model: Option<ModelRef>,
@@ -465,6 +600,7 @@ impl Default for GlobalSettings {
             market_indexes: Vec::new(),
             workspaces: Vec::new(),
             web_search: WebSearchSection::default(),
+            decision: DecisionSection::default(),
             federation: FederationSection::default(),
             default_model: None,
             default_preset: default_preset(),

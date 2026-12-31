@@ -1,0 +1,18 @@
+{
+  "protocol": "jev-decision-v1",
+  "request_id": "req-jev-binary-1",
+  "contract": { "id": "result.evaluation", "version": "1.0.0" },
+  "decision_type": "binary",
+  "input": { "criteria": "all tests pass", "result": "cargo test exited 0" },
+  "candidates": [
+    { "id": "result", "description": "the execution result under evaluation", "attributes": {} }
+  ],
+  "context": {
+    "items": [],
+    "workspace": null,
+    "principal": null,
+    "truncated": false
+  },
+  "budget": { "max_tokens": null, "max_cost_micros": null, "max_latency_ms": null },
+  "data_classification": "internal"
+}

@@ -357,6 +357,9 @@ impl Agent {
                 .bus(bus.clone())
                 .agent_name(self.config.name.clone());
         }
+        if let Some(hooks) = self.decision_hooks.as_ref() {
+            builder = builder.decision_hooks(hooks.clone());
+        }
 
         if let Some(ref registry) = self.registry {
             for (_name, tool) in registry.iter() {

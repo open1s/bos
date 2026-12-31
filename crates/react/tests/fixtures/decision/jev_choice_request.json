@@ -1,0 +1,29 @@
+{
+  "protocol": "jev-decision-v1",
+  "request_id": "req-jev-choice-1",
+  "contract": { "id": "tool.ranking", "version": "1.0.0" },
+  "decision_type": "choice",
+  "input": { "task": "inspect the failed build" },
+  "candidates": [
+    { "id": "read_file", "description": "read one file", "attributes": {}, "risk": "low" },
+    { "id": "bash", "description": "run one shell command", "attributes": { "shell": "bash" } }
+  ],
+  "context": {
+    "items": [
+      {
+        "key": "workspace_root",
+        "value": "/repo",
+        "trust": "runtime_fact",
+        "classification": "internal"
+      }
+    ],
+    "workspace": "ws-1",
+    "principal": null,
+    "truncated": false
+  },
+  "deadline_ms": 2000,
+  "budget": { "max_tokens": 512, "max_cost_micros": 100, "max_latency_ms": 500 },
+  "data_classification": "internal",
+  "principal": "user-1",
+  "workspace": "ws-1"
+}

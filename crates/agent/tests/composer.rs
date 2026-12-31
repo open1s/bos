@@ -196,3 +196,49 @@ fn a_peer_binding_parses_to_a_required_remote() {
         capability::composition::RemotePolicy::Required(_)
     ));
 }
+
+#[test]
+fn decision_ranking_still_requires_approve_and_resolve_approved() {
+    use capability::proposal::{approve, resolve_approved};
+    use react::decision::types::DecisionCandidate;
+
+    let catalogue = catalogue();
+    let allowed = approved("read_file");
+    let ranked = DecisionCandidate::new("builtin/write_file", "ranked first by a decision model");
+    let proposal = json!({
+        "requirements": [{ "capability": ranked.id, "version": "*", "remote": "forbidden" }]
+    });
+
+    let spec = parse(&proposal, &catalogue, &[]).expect("a catalogue capability parses");
+    let refused = approve(&spec, &catalogue, &[], &policy(&allowed)).unwrap_err();
+    assert!(
+        matches!(refused, ProposalError::NotApproved { .. }),
+        "decision ranking cannot add an unapproved capability"
+    );
+
+    let allowed_write = approved("write_file");
+    let refused = compose(
+        &proposal,
+        &catalogue,
+        &[],
+        &scope(&catalogue),
+        &policy(&allowed_write),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(refused, ComposeError::Refused(ProposalError::Risk { .. })),
+        "decision ranking cannot override the risk ceiling"
+    );
+
+    let read_proposal = json!({
+        "requirements": [{ "capability": "builtin/read_file", "version": "*", "remote": "forbidden" }]
+    });
+    let spec = parse(&read_proposal, &catalogue, &[]).expect("spec");
+    let policy = ProposalPolicy {
+        allowed: &allowed,
+        max_risk: Risk::Medium,
+        allow_remote: false,
+    };
+    let approved = approve(&spec, &catalogue, &[], &policy).expect("deterministic approval");
+    assert!(resolve_approved(approved, &catalogue, &[], &scope(&catalogue)).is_ok());
+}

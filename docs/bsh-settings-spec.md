@@ -172,6 +172,49 @@ The search is LOCAL network access: the workspace egress allowlist and the
 preset's own `egress` decide whether the tool may reach the endpoint, and the
 read-only preset declines search for exactly that reason.
 
+### Decision Intelligence
+
+Optional Decision Intelligence provider settings live in the global BSH settings
+file (`~/.bos/bsh/settings.toml`), under `[decision]`, and are editable from
+**Settings > Decision**. They are not read from the BOS config file
+(`~/.bos/conf/config.toml`). Absent or `enabled = false` is a no-op: no provider
+is constructed, validated, connected or called, and the existing LLM/tool path
+is unchanged.
+
+```toml
+[decision]
+enabled = false                   # default; true requires valid provider settings
+mode = "shadow"                   # "shadow" (record only) | "flagged"
+provider_kind = "http"            # "http" | "jev" | "deterministic" | "mock" | custom adapter kind
+provider_id = "my-decision-model" # optional provider id in the journal
+url = "http://127.0.0.1:8080/decision"  # provider URL (endpoint for jev)
+api_key_vault = "decision:api_key"      # vault entry written from the UI key field
+# api_key = "sk-..."              # inline key accepted on read, never written back
+# api_key_env = "DECISION_MODEL_API_KEY"
+model_id = "my-decision-model"
+model_version = "2026-12-31"
+timeout_ms = 5000
+preference = ["read_file", "grep", "bash"]   # deterministic provider order
+enabled_contracts = ["tool.ranking"]         # empty = all registered contracts
+
+[decision.journal]                # optional
+capacity = 512
+max_age_ms = 604800000
+include_inputs = false
+max_string_chars = 256
+
+[decision.router]                 # optional
+default_deadline_ms = 10000
+max_attempts = 1
+
+[decision.options]                # optional adapter-specific passthrough options
+# endpoint = "https://my-model.example/decide"
+```
+
+The `http` kind speaks generic JSON-over-HTTP: it POSTs the serialized
+`DecisionRequest` and expects a `ProviderResult`-shaped JSON response; the API
+key, when present, is sent as `Authorization: Bearer <key>`.
+
 Two rules about the switch above the fields:
 
 - The workspace's `web_tools_enabled` is the MASTER switch and a preset may only

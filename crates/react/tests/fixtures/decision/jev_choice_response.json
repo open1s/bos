@@ -1,0 +1,22 @@
+{
+  "protocol_version": 1,
+  "provider_id": "jev-local",
+  "model_id": "jev-decider",
+  "model_version": "2026-12-31",
+  "output": {
+    "kind": "choice",
+    "ranked": [
+      { "candidate_id": "read_file", "score": null, "rank": 1, "explanation": null },
+      { "candidate_id": "bash", "score": null, "rank": 2, "explanation": null }
+    ],
+    "probabilities": [
+      { "candidate_id": "read_file", "probability": 0.82 },
+      { "candidate_id": "bash", "probability": 0.18 }
+    ]
+  },
+  "claimed_confidence": 0.82,
+  "usage": { "input_tokens": 120, "output_tokens": 12, "cost_micros": 3, "latency_ms": 45 },
+  "abstained": false,
+  "abstain_reason": null,
+  "future_field": "ignored"
+}

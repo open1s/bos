@@ -32,7 +32,7 @@ const INSTALL_DEADLINE_SECS: u64 = 600;
 
 /// The rail, in display order; the index is the section number narrowest the
 /// state stores. Public within the crate so the command line can deep-link.
-pub(crate) const SECTIONS: [&str; 18] = [
+pub(crate) const SECTIONS: [&str; 19] = [
     "settings.account",
     "settings.vault",
     "settings.general",
@@ -51,10 +51,11 @@ pub(crate) const SECTIONS: [&str; 18] = [
     "settings.policy",
     "settings.web-search",
     "settings.extensions",
+    "settings.decision",
 ];
 
 /// The rail's cells: the reference's five, plus the Vault and Web search.
-pub(crate) const NAV: [&str; 8] = [
+pub(crate) const NAV: [&str; 9] = [
     "account",
     "vault",
     "general",
@@ -63,6 +64,7 @@ pub(crate) const NAV: [&str; 8] = [
     "agent-loop",
     "extensions",
     "agent-presets",
+    "decision",
 ];
 
 /// The host the shortcut row's key labels are drawn for.
@@ -110,6 +112,7 @@ fn settings_hero_meta(section: usize) -> (IconName, u32, IconName) {
         7 => (IconName::RefreshCw, theme::warn(), IconName::RotateCw),
         16 => (IconName::Globe, TEAL, IconName::Search),
         17 => (IconName::Puzzle, AMBER, IconName::Boxes),
+        18 => (IconName::SlidersHorizontal, 0x0EA5E9, IconName::Sparkles),
         12 => (IconName::Sparkles, 0x8B5CF6, IconName::Wand),
         _ => (
             IconName::PanelsTopLeft,
@@ -129,6 +132,7 @@ fn nav_meta(index: usize) -> (IconName, &'static str) {
         7 => (IconName::RefreshCw, "settings.agentLoopSub"),
         16 => (IconName::Globe, "settings.webSearchSub"),
         17 => (IconName::Puzzle, "settings.extensionsSub"),
+        18 => (IconName::SlidersHorizontal, "settings.decisionSub"),
         12 => (IconName::Sparkles, "settings.agentPresetsSub"),
         _ => (IconName::PanelsTopLeft, "settings.accountSub"),
     }
@@ -173,6 +177,21 @@ pub(crate) struct SettingsInputs {
     pub(crate) web_search_results: Entity<InputState>,
     /// The API key being staged for the vault. Never read into the draft.
     web_search_key: Entity<InputState>,
+    /// Decision provider fields edited from the Decision pane.
+    decision_provider_kind: Entity<InputState>,
+    decision_provider_id: Entity<InputState>,
+    decision_url: Entity<InputState>,
+    decision_api_key: Entity<InputState>,
+    decision_api_key_env: Entity<InputState>,
+    decision_model_id: Entity<InputState>,
+    decision_model_version: Entity<InputState>,
+    decision_timeout: Entity<InputState>,
+    decision_preference: Entity<InputState>,
+    decision_contracts: Entity<InputState>,
+    decision_journal_capacity: Entity<InputState>,
+    decision_journal_max_chars: Entity<InputState>,
+    decision_router_deadline: Entity<InputState>,
+    decision_router_attempts: Entity<InputState>,
     /// The interface font family; empty keeps the platform default.
     ui_font_family: Entity<InputState>,
     /// The code font family; empty keeps the platform monospace default.
@@ -198,6 +217,24 @@ impl SettingsInputs {
                     .masked(true)
                     .placeholder(tr(lang, "settings.webSearchKeyPlaceholder"))
             }),
+            decision_provider_kind: cx.new(|cx| InputState::new(window, cx)),
+            decision_provider_id: cx.new(|cx| InputState::new(window, cx)),
+            decision_url: cx.new(|cx| InputState::new(window, cx)),
+            decision_api_key: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .masked(true)
+                    .placeholder(tr(lang, "settings.decisionKeyPlaceholder"))
+            }),
+            decision_api_key_env: cx.new(|cx| InputState::new(window, cx)),
+            decision_model_id: cx.new(|cx| InputState::new(window, cx)),
+            decision_model_version: cx.new(|cx| InputState::new(window, cx)),
+            decision_timeout: cx.new(|cx| InputState::new(window, cx)),
+            decision_preference: cx.new(|cx| InputState::new(window, cx)),
+            decision_contracts: cx.new(|cx| InputState::new(window, cx)),
+            decision_journal_capacity: cx.new(|cx| InputState::new(window, cx)),
+            decision_journal_max_chars: cx.new(|cx| InputState::new(window, cx)),
+            decision_router_deadline: cx.new(|cx| InputState::new(window, cx)),
+            decision_router_attempts: cx.new(|cx| InputState::new(window, cx)),
             ui_font_family: cx.new(|cx| {
                 InputState::new(window, cx).placeholder(tr(lang, "settings.uiFontPlaceholder"))
             }),
@@ -285,6 +322,80 @@ impl SettingsInputs {
             window,
             cx,
         );
+        let decision = &settings.global.decision;
+        set(
+            &self.decision_provider_kind,
+            decision.provider_kind.clone(),
+            window,
+            cx,
+        );
+        set(
+            &self.decision_provider_id,
+            decision.provider_id.clone(),
+            window,
+            cx,
+        );
+        set(&self.decision_url, decision.url.clone(), window, cx);
+        set(
+            &self.decision_api_key_env,
+            decision.api_key_env.clone(),
+            window,
+            cx,
+        );
+        set(
+            &self.decision_model_id,
+            decision.model_id.clone(),
+            window,
+            cx,
+        );
+        set(
+            &self.decision_model_version,
+            decision.model_version.clone(),
+            window,
+            cx,
+        );
+        set(
+            &self.decision_timeout,
+            decision.timeout_ms.to_string(),
+            window,
+            cx,
+        );
+        set(
+            &self.decision_preference,
+            decision.preference.join(", "),
+            window,
+            cx,
+        );
+        set(
+            &self.decision_contracts,
+            decision.enabled_contracts.join(", "),
+            window,
+            cx,
+        );
+        set(
+            &self.decision_journal_capacity,
+            decision.journal.capacity.to_string(),
+            window,
+            cx,
+        );
+        set(
+            &self.decision_journal_max_chars,
+            decision.journal.max_string_chars.to_string(),
+            window,
+            cx,
+        );
+        set(
+            &self.decision_router_deadline,
+            decision.router.default_deadline_ms.to_string(),
+            window,
+            cx,
+        );
+        set(
+            &self.decision_router_attempts,
+            decision.router.max_attempts.to_string(),
+            window,
+            cx,
+        );
         set(
             &self.ui_font_family,
             settings.global.general.ui_font_family.clone(),
@@ -358,6 +469,111 @@ impl SettingsInputs {
         if let Ok(parsed) = results.parse::<usize>() {
             settings.global.web_search.results_per_search =
                 parsed.clamp(1, crate::web::MAX_RESULTS);
+        }
+        let decision = &mut settings.global.decision;
+        decision.provider_kind = self
+            .decision_provider_kind
+            .read(cx)
+            .value()
+            .trim()
+            .to_ascii_lowercase();
+        if decision.provider_kind.is_empty() {
+            decision.provider_kind = "http".to_string();
+        }
+        decision.provider_id = self
+            .decision_provider_id
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        decision.url = self.decision_url.read(cx).value().trim().to_string();
+        decision.api_key_env = self
+            .decision_api_key_env
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        decision.model_id = self.decision_model_id.read(cx).value().trim().to_string();
+        decision.model_version = self
+            .decision_model_version
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let timeout = self.decision_timeout.read(cx).value().trim().to_string();
+        if timeout.is_empty() {
+            decision.timeout_ms = 5_000;
+        } else {
+            match timeout.parse::<u64>() {
+                Ok(parsed) if parsed > 0 => decision.timeout_ms = parsed,
+                _ => refused.push("settings.decisionTimeoutInvalid"),
+            }
+        }
+        let split_list = |text: String| -> Vec<String> {
+            text.split(',')
+                .map(str::trim)
+                .filter(|item| !item.is_empty())
+                .map(str::to_string)
+                .collect()
+        };
+        decision.preference = split_list(self.decision_preference.read(cx).value().to_string());
+        decision.enabled_contracts =
+            split_list(self.decision_contracts.read(cx).value().to_string());
+        let capacity = self
+            .decision_journal_capacity
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        if capacity.is_empty() {
+            decision.journal.capacity = 512;
+        } else {
+            match capacity.parse::<usize>() {
+                Ok(parsed) if parsed > 0 => decision.journal.capacity = parsed,
+                _ => refused.push("settings.decisionJournalCapacityInvalid"),
+            }
+        }
+        let max_chars = self
+            .decision_journal_max_chars
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        if max_chars.is_empty() {
+            decision.journal.max_string_chars = 256;
+        } else {
+            match max_chars.parse::<usize>() {
+                Ok(parsed) if parsed > 0 => decision.journal.max_string_chars = parsed,
+                _ => refused.push("settings.decisionJournalMaxCharsInvalid"),
+            }
+        }
+        let deadline = self
+            .decision_router_deadline
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        if deadline.is_empty() {
+            decision.router.default_deadline_ms = 10_000;
+        } else {
+            match deadline.parse::<u64>() {
+                Ok(parsed) if parsed > 0 => decision.router.default_deadline_ms = parsed,
+                _ => refused.push("settings.decisionRouterDeadlineInvalid"),
+            }
+        }
+        let attempts = self
+            .decision_router_attempts
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        if attempts.is_empty() {
+            decision.router.max_attempts = 1;
+        } else {
+            match attempts.parse::<usize>() {
+                Ok(parsed) => decision.router.max_attempts = parsed,
+                Err(_) => refused.push("settings.decisionRouterAttemptsInvalid"),
+            }
         }
         let ui_font = self.ui_font_family.read(cx).value().trim().to_string();
         let code_font = self.code_font_family.read(cx).value().trim().to_string();
@@ -811,6 +1027,32 @@ fn web_search_method_action(shell: &mut Shell, key: &str, cx: &mut Context<Shell
     cx.notify();
 }
 
+/// Turn Decision Intelligence on or off.
+fn decision_enabled_action(shell: &mut Shell, on: bool, cx: &mut Context<Shell>) {
+    shell.state.draft_mut().global.decision.enabled = on;
+    cx.notify();
+}
+
+/// Choose the Decision adoption mode.
+fn decision_mode_action(shell: &mut Shell, key: &str, cx: &mut Context<Shell>) {
+    if matches!(key, "shadow" | "flagged") {
+        shell.state.draft_mut().global.decision.mode = key.to_string();
+        cx.notify();
+    }
+}
+
+/// Whether the Decision journal records redacted inputs or only digests.
+fn decision_journal_inputs_action(shell: &mut Shell, on: bool, cx: &mut Context<Shell>) {
+    shell
+        .state
+        .draft_mut()
+        .global
+        .decision
+        .journal
+        .include_inputs = on;
+    cx.notify();
+}
+
 /// The document that owns the persona in force, as the persona row names it.
 pub(crate) fn persona_owner_label(
     effective: &crate::settings::Effective,
@@ -944,6 +1186,20 @@ enum Field {
     UiFont,
     /// The code font family.
     CodeFont,
+    /// Decision provider fields.
+    DecisionProviderKind,
+    DecisionProviderId,
+    DecisionUrl,
+    DecisionApiKeyEnv,
+    DecisionModelId,
+    DecisionModelVersion,
+    DecisionTimeout,
+    DecisionPreference,
+    DecisionContracts,
+    DecisionJournalCapacity,
+    DecisionJournalMaxChars,
+    DecisionRouterDeadline,
+    DecisionRouterAttempts,
 }
 
 impl Field {
@@ -972,6 +1228,28 @@ impl Field {
             Field::WebSearchResults => default.global.web_search.results_per_search.to_string(),
             Field::UiFont => default.global.general.ui_font_family.clone(),
             Field::CodeFont => default.global.general.code_font_family.clone(),
+            Field::DecisionProviderKind => default.global.decision.provider_kind.clone(),
+            Field::DecisionProviderId => default.global.decision.provider_id.clone(),
+            Field::DecisionUrl => default.global.decision.url.clone(),
+            Field::DecisionApiKeyEnv => default.global.decision.api_key_env.clone(),
+            Field::DecisionModelId => default.global.decision.model_id.clone(),
+            Field::DecisionModelVersion => default.global.decision.model_version.clone(),
+            Field::DecisionTimeout => default.global.decision.timeout_ms.to_string(),
+            Field::DecisionPreference => default.global.decision.preference.join(", "),
+            Field::DecisionContracts => default.global.decision.enabled_contracts.join(", "),
+            Field::DecisionJournalCapacity => default.global.decision.journal.capacity.to_string(),
+            Field::DecisionJournalMaxChars => {
+                default.global.decision.journal.max_string_chars.to_string()
+            }
+            Field::DecisionRouterDeadline => default
+                .global
+                .decision
+                .router
+                .default_deadline_ms
+                .to_string(),
+            Field::DecisionRouterAttempts => {
+                default.global.decision.router.max_attempts.to_string()
+            }
         }
     }
 }
@@ -1453,6 +1731,7 @@ impl Shell {
             15 => self.section_policy(cx),
             16 => self.section_web_search(cx),
             17 => self.section_extensions(cx),
+            18 => self.section_decision(cx),
             _ => self.section_policy(cx),
         };
 
@@ -7541,6 +7820,308 @@ impl Shell {
             );
         }
         ("settings.webToolsTitle", "settings.webSearchHint", rows)
+    }
+
+    /// Decision Intelligence: the optional decision provider and policy.
+    fn section_decision(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> (&'static str, &'static str, Vec<AnyElement>) {
+        let lang = self.state.lang;
+        let draft = self.state.draft().global.decision.clone();
+        let entry = draft.vault_entry().to_string();
+        let configured = self.state.vault.contains(&entry);
+        let unlocked = self.state.vault.is_unlocked();
+        let mut rows: Vec<AnyElement> = Vec::new();
+        rows.push(
+            hairline_bottom(
+                div()
+                    .debug_selector(|| "settings-decision-enabled-row".to_string())
+                    .py(px(12.0))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(24.0))
+                    .border_color(rgb(theme::border_soft()))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .gap(px(4.0))
+                            .min_w(px(0.0))
+                            .pr(px(48.0))
+                            .child(txt(
+                                tr(lang, "settings.decisionEnabledTitle"),
+                                14.0,
+                                theme::text(),
+                            ))
+                            .child(txt(
+                                tr(lang, "settings.decisionEnabledHint"),
+                                12.0,
+                                theme::faint(),
+                            )),
+                    )
+                    .child(self.switch(
+                        "settings-decision-enabled",
+                        draft.enabled,
+                        true,
+                        decision_enabled_action,
+                        cx,
+                    )),
+            )
+            .into_any_element(),
+        );
+        rows.push(self.select_row(
+            SelectRow {
+                id: "set-decision-mode",
+                title: "settings.decisionMode",
+                desc: Some("settings.decisionModeHint"),
+                current: draft.mode.clone(),
+                options: vec![
+                    ("shadow", tr(lang, "settings.decisionModeShadow")),
+                    ("flagged", tr(lang, "settings.decisionModeFlagged")),
+                ],
+                action: decision_mode_action,
+            },
+            cx,
+        ));
+        rows.push(self.input_row(
+            "settings.decisionProviderKind",
+            Some("settings.decisionProviderKindHint"),
+            &self.settings_inputs.decision_provider_kind,
+            Field::DecisionProviderKind,
+            cx,
+        ));
+        rows.push(self.input_row(
+            "settings.decisionProviderId",
+            Some("settings.decisionProviderIdHint"),
+            &self.settings_inputs.decision_provider_id,
+            Field::DecisionProviderId,
+            cx,
+        ));
+        rows.push(self.input_row(
+            "settings.decisionUrl",
+            Some("settings.decisionUrlHint"),
+            &self.settings_inputs.decision_url,
+            Field::DecisionUrl,
+            cx,
+        ));
+        rows.push(self.input_row(
+            "settings.decisionApiKeyEnv",
+            Some("settings.decisionApiKeyEnvHint"),
+            &self.settings_inputs.decision_api_key_env,
+            Field::DecisionApiKeyEnv,
+            cx,
+        ));
+        let key_input = self.settings_inputs.decision_api_key.clone();
+        let key_row = hairline_bottom(
+            div()
+                .debug_selector(|| "field-settings.decisionApiKey".to_string())
+                .py(px(12.0))
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .border_color(rgb(theme::border_soft()))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            txt(tr(lang, "settings.decisionApiKey"), 13.0, theme::text())
+                                .font_weight(FontWeight::MEDIUM)
+                                .flex_1()
+                                .min_w(px(0.0)),
+                        )
+                        .child(txt(
+                            tr(
+                                lang,
+                                if configured {
+                                    "settings.decisionKeySet"
+                                } else {
+                                    "settings.decisionKeyMissing"
+                                },
+                            ),
+                            12.0,
+                            if configured {
+                                theme::success()
+                            } else {
+                                theme::warn()
+                            },
+                        )),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(hairline_all(
+                            div()
+                                .debug_selector(|| "field-decision-api-key".to_string())
+                                .min_h(px(34.0))
+                                .rounded(px(12.0))
+                                .px(px(12.0))
+                                .flex()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .items_center()
+                                .bg(rgb(theme::new_session_fill()))
+                                .border_color(rgb(theme::border()))
+                                .child(
+                                    Input::new(&key_input)
+                                        .appearance(false)
+                                        .content_type(InputContentType::Password)
+                                        .mask_toggle(),
+                                ),
+                        ))
+                        .child(
+                            div()
+                                .id("decision-key-save")
+                                .debug_selector(|| "decision-key-save".to_string())
+                                .h(px(34.0))
+                                .px(px(14.0))
+                                .rounded(px(12.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .when(!unlocked, |button| button.opacity(0.5))
+                                .border_1()
+                                .border_color(rgb(theme::border()))
+                                .bg(rgb(theme::page()))
+                                .hover(|style| style.opacity(0.9))
+                                .child(txt(
+                                    tr(lang, "settings.decisionKeySave"),
+                                    13.0,
+                                    theme::text(),
+                                ))
+                                .on_click(cx.listener(|this, _event, window, cx| {
+                                    this.decision_api_key_save(window, cx)
+                                })),
+                        ),
+                ),
+        )
+        .into_any_element();
+        rows.push(key_row);
+        if !unlocked {
+            rows.push(self.settings_note("settings.vaultLockedHint", true));
+        }
+        rows.push(self.input_row(
+            "settings.decisionModelId",
+            Some("settings.decisionModelIdHint"),
+            &self.settings_inputs.decision_model_id,
+            Field::DecisionModelId,
+            cx,
+        ));
+        rows.push(self.input_row(
+            "settings.decisionModelVersion",
+            Some("settings.decisionModelVersionHint"),
+            &self.settings_inputs.decision_model_version,
+            Field::DecisionModelVersion,
+            cx,
+        ));
+        rows.push(self.input_row(
+            "settings.decisionTimeout",
+            Some("settings.decisionTimeoutHint"),
+            &self.settings_inputs.decision_timeout,
+            Field::DecisionTimeout,
+            cx,
+        ));
+        rows.push(self.input_row(
+            "settings.decisionPreference",
+            Some("settings.decisionPreferenceHint"),
+            &self.settings_inputs.decision_preference,
+            Field::DecisionPreference,
+            cx,
+        ));
+        rows.push(self.input_row(
+            "settings.decisionContracts",
+            Some("settings.decisionContractsHint"),
+            &self.settings_inputs.decision_contracts,
+            Field::DecisionContracts,
+            cx,
+        ));
+        rows.push(self.input_row(
+            "settings.decisionJournalCapacity",
+            Some("settings.decisionJournalCapacityHint"),
+            &self.settings_inputs.decision_journal_capacity,
+            Field::DecisionJournalCapacity,
+            cx,
+        ));
+        rows.push(
+            hairline_bottom(
+                div()
+                    .debug_selector(|| "settings-decision-journal-inputs-row".to_string())
+                    .py(px(12.0))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(24.0))
+                    .border_color(rgb(theme::border_soft()))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .gap(px(4.0))
+                            .min_w(px(0.0))
+                            .pr(px(48.0))
+                            .child(txt(
+                                tr(lang, "settings.decisionJournalIncludeInputs"),
+                                14.0,
+                                theme::text(),
+                            ))
+                            .child(txt(
+                                tr(lang, "settings.decisionJournalIncludeInputsHint"),
+                                12.0,
+                                theme::faint(),
+                            )),
+                    )
+                    .child(self.switch(
+                        "settings-decision-journal-include-inputs",
+                        draft.journal.include_inputs,
+                        true,
+                        decision_journal_inputs_action,
+                        cx,
+                    )),
+            )
+            .into_any_element(),
+        );
+        rows.push(self.input_row(
+            "settings.decisionJournalMaxChars",
+            Some("settings.decisionJournalMaxCharsHint"),
+            &self.settings_inputs.decision_journal_max_chars,
+            Field::DecisionJournalMaxChars,
+            cx,
+        ));
+        rows.push(self.input_row(
+            "settings.decisionRouterDeadline",
+            Some("settings.decisionRouterDeadlineHint"),
+            &self.settings_inputs.decision_router_deadline,
+            Field::DecisionRouterDeadline,
+            cx,
+        ));
+        rows.push(self.input_row(
+            "settings.decisionRouterAttempts",
+            Some("settings.decisionRouterAttemptsHint"),
+            &self.settings_inputs.decision_router_attempts,
+            Field::DecisionRouterAttempts,
+            cx,
+        ));
+        rows.push(self.settings_note("settings.decisionNotice", false));
+        if let Some(error) = self.decision_key_error {
+            rows.insert(
+                0,
+                div()
+                    .debug_selector(|| "decision-key-error".to_string())
+                    .child(self.market_banner(tr(lang, error)))
+                    .into_any_element(),
+            );
+        }
+        ("settings.decision", "settings.decisionHint", rows)
     }
 
     /// Agent loop: what a turn is bounded by.
@@ -14101,6 +14682,35 @@ impl Shell {
     }
 
     /// Write the Web search pane's key to the vault.
+    fn decision_api_key_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let value = zeroize::Zeroizing::new(
+            self.settings_inputs
+                .decision_api_key
+                .read(cx)
+                .value()
+                .trim()
+                .to_string(),
+        );
+        if value.is_empty() {
+            self.decision_key_error = Some("settings.decisionKeyRequired");
+            cx.notify();
+            return;
+        }
+        let entry = self.state.draft().global.decision.vault_entry().to_string();
+        match self.state.vault.put(&entry, &value) {
+            Ok(()) => {
+                self.decision_key_error = None;
+                self.settings_inputs
+                    .decision_api_key
+                    .update(cx, |state, cx| state.set_value("", window, cx));
+                self.state
+                    .notice(tr(self.state.lang, "settings.decisionKeySaved").to_string());
+            }
+            Err(error) => self.decision_key_error = Some(error.locale_key()),
+        }
+        cx.notify();
+    }
+
     fn web_search_key_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let value = zeroize::Zeroizing::new(
             self.settings_inputs

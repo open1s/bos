@@ -593,7 +593,13 @@ impl TurnExecutor for ReactExecutor {
         } else {
             config.system_prompt = self.settings.system_prompt.clone();
         }
-        let agent = agent::Agent::from_config(config);
+        let global = crate::settings::global::GlobalSettings::load(
+            &crate::settings::global::GlobalSettings::path(),
+        )
+        .unwrap_or_default();
+        let decision = crate::settings::decision::runtime_from_section(&global.decision, None)
+            .map_err(TurnError::new)?;
+        let agent = agent::Agent::from_config(config).with_decision_runtime(&decision);
         let task = render_task(&context);
         let text = agent
             .react(task)

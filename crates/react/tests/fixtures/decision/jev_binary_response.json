@@ -1,0 +1,10 @@
+{
+  "protocol_version": 1,
+  "provider_id": "jev-local",
+  "model_id": "jev-decider",
+  "model_version": "2026-12-31",
+  "output": { "kind": "binary", "label": true, "score": 0.91 },
+  "claimed_confidence": 0.91,
+  "usage": { "input_tokens": 80, "output_tokens": 5, "cost_micros": 2, "latency_ms": 30 },
+  "abstained": false
+}

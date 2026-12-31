@@ -440,6 +440,9 @@ pub(crate) struct BuiltAgent {
     pub(crate) snapshot: Option<Arc<agent::capability::CompositionSnapshot>>,
     /// Why the provider credential could not be resolved, if it could not.
     pub(crate) credential_error: Option<VaultError>,
+    /// Why an explicitly enabled `[decision]` configuration was rejected.
+    #[allow(dead_code)]
+    pub(crate) decision_error: Option<String>,
     /// The tool-boundary policy this turn's tools ask before they act.
     #[allow(dead_code)]
     pub(crate) policy: Arc<PolicySet>,
@@ -736,7 +739,19 @@ fn build_agent_for_session_inner(
         tune.apply_sampling(&mut config);
     }
 
-    let mut agent = Agent::from_config(config).with_context_budget(mid_turn_budget);
+    let (decision_state, decision_error) = match crate::settings::decision::runtime_from_section(
+        &settings.global.decision,
+        Some(vault),
+    ) {
+        Ok(state) => (state, None),
+        Err(error) => {
+            log::error!("decision configuration error: {error}");
+            (react::decision::DecisionRuntimeState::Disabled, Some(error))
+        }
+    };
+    let mut agent = Agent::from_config(config)
+        .with_context_budget(mid_turn_budget)
+        .with_decision_runtime(&decision_state);
     agent.add_plugin(Arc::new(DispatcherPlugin));
     let user_temperature = settings.workspace.agent.temperature.is_some()
         || workspace_tune
@@ -1627,6 +1642,7 @@ fn build_agent_for_session_inner(
         tools_schema_chars: schema_chars,
         persona_complete,
         credential_error,
+        decision_error,
         policy,
         effective: eff,
         goal: goal_store,

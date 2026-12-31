@@ -30,6 +30,7 @@ impl<A: ReActApp> ReActEngineBuilder<A> {
             react_app: None,
             bus: None,
             agent_name: String::new(),
+            decision_hooks: None,
             _phantom: std::marker::PhantomData,
         }
     }
@@ -179,6 +180,13 @@ impl<A: ReActApp> ReActEngineBuilder<A> {
         self.agent_name = name;
         self
     }
+
+    /// Install optional decision hooks. Without hooks the engine never
+    /// constructs a decision request or touches the decision runtime.
+    pub fn decision_hooks(mut self, hooks: Arc<dyn crate::decision::DecisionHooks>) -> Self {
+        self.decision_hooks = Some(hooks);
+        self
+    }
 }
 
 impl<A: ReActApp + Default> ReActEngineBuilder<A> {
@@ -239,6 +247,7 @@ impl<A: ReActApp + Default> ReActEngineBuilder<A> {
             tool_time_nanos: AtomicU64::new(0),
             stop_flag: Arc::new(AtomicBool::new(false)),
             run_manager,
+            decision_hooks: self.decision_hooks,
         })
     }
 }

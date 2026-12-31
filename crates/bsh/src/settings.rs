@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 
 pub(crate) mod capability;
 pub(crate) mod context_window;
+pub(crate) mod decision;
 pub(crate) mod edit;
 pub(crate) mod global;
 pub(crate) mod mcp;

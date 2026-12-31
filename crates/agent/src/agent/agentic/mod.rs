@@ -467,6 +467,12 @@ pub struct Agent {
     /// snapshot and the record of what it decided.
     #[rkyv(with = qserde::rkyv::with::Skip)]
     generation_policy: Arc<crate::agent::generation::GenerationPipeline>,
+    /// Optional Decision Intelligence hooks; `None` keeps the LLM-only path.
+    #[rkyv(with = qserde::rkyv::with::Skip)]
+    decision_hooks: Option<Arc<dyn react::decision::DecisionHooks>>,
+    /// Enabled Decision Intelligence runtime, when explicitly configured.
+    #[rkyv(with = qserde::rkyv::with::Skip)]
+    decision_runtime: Option<Arc<react::decision::DecisionRuntime>>,
 }
 
 impl Agent {
@@ -551,7 +557,48 @@ impl Agent {
             tool_spill: None,
             tool_result_sink: None,
             generation_policy: Arc::new(crate::agent::generation::GenerationPipeline::shipped()),
+            decision_hooks: None,
+            decision_runtime: None,
         }
+    }
+
+    /// Attach explicit Decision Intelligence hooks. The hooks run only at
+    /// their defined call sites and never execute tools or grant permissions.
+    pub fn with_decision_hooks(mut self, hooks: Arc<dyn react::decision::DecisionHooks>) -> Self {
+        self.decision_hooks = Some(hooks);
+        self
+    }
+
+    /// Attach the enabled Decision Intelligence runtime from startup config.
+    /// A disabled state is a no-op: no hooks are installed and no decision
+    /// request is ever constructed.
+    pub fn with_decision_runtime(mut self, state: &react::decision::DecisionRuntimeState) -> Self {
+        let Some(runtime) = state.runtime() else {
+            return self;
+        };
+        let engine: Arc<dyn react::decision::DecisionEngine> =
+            Arc::clone(runtime) as Arc<dyn react::decision::DecisionEngine>;
+        let integration = match runtime.config().mode {
+            react::decision::AdoptionMode::Shadow => {
+                react::decision::DecisionIntegration::shadow(engine)
+            }
+            react::decision::AdoptionMode::Flagged => {
+                react::decision::DecisionIntegration::flagged(engine)
+            }
+        };
+        self.decision_hooks = Some(Arc::new(integration));
+        self.decision_runtime = Some(Arc::clone(runtime));
+        self
+    }
+
+    /// The attached Decision Intelligence runtime, when enabled.
+    pub fn decision_runtime(&self) -> Option<&Arc<react::decision::DecisionRuntime>> {
+        self.decision_runtime.as_ref()
+    }
+
+    /// Whether decision hooks are installed.
+    pub fn has_decision_hooks(&self) -> bool {
+        self.decision_hooks.is_some()
     }
 
     /// Create an agent from a programmatic [`AgentConfig`], constructing the
@@ -2803,6 +2850,8 @@ impl Clone for Agent {
             tool_spill: self.tool_spill.clone(),
             tool_result_sink: self.tool_result_sink.clone(),
             generation_policy: Arc::clone(&self.generation_policy),
+            decision_hooks: self.decision_hooks.clone(),
+            decision_runtime: self.decision_runtime.clone(),
         }
     }
 }

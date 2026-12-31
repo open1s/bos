@@ -17975,8 +17975,18 @@ fn the_settings_rail_is_the_measured_cells_plus_the_bsh_additions() {
             "agent-loop",
             "extensions",
             "agent-presets",
+            "decision",
         ],
-        "the measured settings.section registrations with the three BSH additions"
+        "the measured settings.section registrations with the BSH additions"
+    );
+    assert_eq!(
+        crate::i18n::tr(crate::i18n::Lang::En, "settings.decision"),
+        "Decision",
+        "the Decision cell is labelled, not the raw section key"
+    );
+    assert_eq!(
+        crate::i18n::tr(crate::i18n::Lang::Zh, "settings.decision"),
+        "决策智能",
     );
     // The rail renders each cell through `tr`, so a section key with no locale
     // entry draws the raw key: `settings.web-search` shipped that way once.

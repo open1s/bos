@@ -221,6 +221,47 @@ pub fn apply_model_defaults_from(config: &mut AgentConfig, home: &serde_json::Va
     }
 }
 
+/// Provider registry shipped by the Agent host.
+///
+/// Contains the core built-in adapters (`deterministic`, `mock`, `http`) plus
+/// the optional Jev and SystemOne/Nemotron (`nemotron`, `systemone`) protocol
+/// adapters as selectable plugins. The core runtime
+/// registry itself never bundles Jev; hosts that want a different decision
+/// model register their own adapter and pass the registry to
+/// [`decision_runtime_from_value_with_registry`].
+pub fn default_decision_registry() -> react::decision::DecisionProviderRegistry {
+    let mut registry = react::decision::DecisionProviderRegistry::with_builtins();
+    if let Err(error) = registry.register_adapter(react::decision::JevProviderAdapter) {
+        log::debug!("optional Jev decision adapter was not registered: {error}");
+    }
+    for kind in ["nemotron", "systemone"] {
+        if let Err(error) =
+            registry.register_adapter(react::decision::SystemOneProviderAdapter::new(kind))
+        {
+            log::debug!("SystemOne decision adapter `{kind}` was not registered: {error}");
+        }
+    }
+    registry
+}
+
+/// Builds the optional Decision Intelligence runtime from a loaded config tree.
+pub fn decision_runtime_from_value(
+    home: &serde_json::Value,
+) -> Result<react::decision::DecisionRuntimeState, AgentError> {
+    decision_runtime_from_value_with_registry(home, &default_decision_registry())
+}
+
+/// Builds the optional Decision Intelligence runtime with a host-supplied
+/// adapter registry, so deployments can plug in their own decision model
+/// providers (local, remote, extension-contributed).
+pub fn decision_runtime_from_value_with_registry(
+    home: &serde_json::Value,
+    registry: &react::decision::DecisionProviderRegistry,
+) -> Result<react::decision::DecisionRuntimeState, AgentError> {
+    react::decision::DecisionRuntime::from_config_with_registry(home.get("decision"), registry)
+        .map_err(|error| AgentError::Config(format!("invalid [decision] configuration: {error}")))
+}
+
 /// Loads the home config and applies per-model `[llm.*]` defaults to the given
 /// agent config. No-op when no config is discoverable.
 pub fn apply_model_defaults(config: &mut AgentConfig) {
@@ -348,5 +389,89 @@ mod tests {
             TomlAgentBuilder::deepseek_api_mode_default("deepseek/deepseek-v4-flash", Some("chat")),
             None
         );
+    }
+    #[test]
+    fn decision_runtime_config_gates_provider_creation_and_reports_errors() {
+        let disabled = super::decision_runtime_from_value(&serde_json::json!({})).expect("absent");
+        assert!(!disabled.is_enabled());
+        let disabled = super::decision_runtime_from_value(&serde_json::json!({
+            "decision": { "enabled": false, "provider": { "kind": "unknown" } }
+        }))
+        .expect("disabled ignores provider settings");
+        assert!(!disabled.is_enabled());
+
+        let invalid = super::decision_runtime_from_value(&serde_json::json!({
+            "decision": { "enabled": true }
+        }));
+        assert!(matches!(invalid, Err(crate::AgentError::Config(_))));
+        let unknown = super::decision_runtime_from_value(&serde_json::json!({
+            "decision": { "enabled": true, "provider": { "kind": "oracle" } }
+        }));
+        assert!(
+            matches!(unknown, Err(crate::AgentError::Config(_))),
+            "unknown provider kind is a config diagnostic"
+        );
+
+        let enabled = super::decision_runtime_from_value(&serde_json::json!({
+            "decision": { "enabled": true, "provider": { "kind": "deterministic" } }
+        }))
+        .expect("builtin deterministic adapter");
+        assert!(enabled.is_enabled());
+
+        let jev = super::decision_runtime_from_value(&serde_json::json!({
+            "decision": {
+                "enabled": true,
+                "provider": {
+                    "kind": "jev",
+                    "endpoint": "http://127.0.0.1:9999/decision",
+                    "model_id": "jev-decider"
+                }
+            }
+        }))
+        .expect("optional Jev plugin is selectable in the host registry");
+        assert!(jev.is_enabled());
+
+        let nemotron = super::decision_runtime_from_value(&serde_json::json!({
+            "decision": {
+                "enabled": true,
+                "provider": {
+                    "kind": "nemotron",
+                    "url": "https://integrate.api.nvidia.com/v1/systemone",
+                    "model_id": "nvidia/nemotron-3.5-decision-8b",
+                    "api_key": "test-key"
+                }
+            }
+        }))
+        .expect("SystemOne/Nemotron plugin is selectable in the host registry");
+        assert!(nemotron.is_enabled());
+
+        let core_only = react::decision::DecisionProviderRegistry::with_builtins();
+        let core_jev = super::decision_runtime_from_value_with_registry(
+            &serde_json::json!({
+                "decision": {
+                    "enabled": true,
+                    "provider": {
+                        "kind": "jev",
+                        "endpoint": "http://127.0.0.1:9999/decision",
+                        "model_id": "jev-decider"
+                    }
+                }
+            }),
+            &core_only,
+        );
+        assert!(
+            core_jev.is_err(),
+            "core registry does not bundle Jev by default"
+        );
+
+        let provider = std::sync::Arc::new(crate::agent::agentic::LlmProvider::new());
+        let agent = crate::agent::Agent::new(crate::agent::AgentConfig::default(), provider)
+            .with_decision_runtime(&disabled);
+        assert!(!agent.has_decision_hooks());
+        let provider = std::sync::Arc::new(crate::agent::agentic::LlmProvider::new());
+        let agent = crate::agent::Agent::new(crate::agent::AgentConfig::default(), provider)
+            .with_decision_runtime(&enabled);
+        assert!(agent.has_decision_hooks());
+        assert!(agent.decision_runtime().is_some());
     }
 }

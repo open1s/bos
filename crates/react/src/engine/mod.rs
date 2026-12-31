@@ -31,6 +31,7 @@ use tokio::time::{Duration, timeout};
 use uuid::Uuid;
 
 mod builder;
+mod decision_hooks;
 mod error;
 mod llm_calls;
 mod schema_budget;
@@ -303,6 +304,8 @@ pub struct ReActEngine<A: ReActApp> {
     tool_time_nanos: AtomicU64,
     stop_flag: Arc<AtomicBool>,
     run_manager: Arc<ToolRunManager>,
+    /// Optional decision hooks; `None` keeps the original LLM and tool path.
+    decision_hooks: Option<Arc<dyn crate::decision::DecisionHooks>>,
 }
 
 /// Builder for [`ReActEngine`].
@@ -327,6 +330,7 @@ pub struct ReActEngineBuilder<A: ReActApp> {
     react_app: Option<A>,
     bus: Option<Bus>,
     agent_name: String,
+    decision_hooks: Option<Arc<dyn crate::decision::DecisionHooks>>,
     _phantom: std::marker::PhantomData<A>,
 }
 /// Price every tool definition the request already carries.
@@ -1680,6 +1684,7 @@ impl<A: ReActApp> ReActEngine<A> {
 
             context.add_tool(load_skill_tool());
             price_initial_tools(&mut self.schema_budget, &*context);
+            self.apply_tool_ranking(&request, turn, context).await;
             let mut trace = TurnTrace::new(request.intent, &*context);
             let mut step_reasoning_blocks: Vec<(String, Option<ReasoningState>)> = Vec::new();
             let mut step_reasoning_text = String::new();

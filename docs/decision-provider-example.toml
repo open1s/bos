@@ -1,0 +1,101 @@
+# Decision Intelligence settings for the BSH global settings file.
+#
+# File: ~/.bos/bsh/settings.toml  (BSH global settings — NOT ~/.bos/conf/config.toml).
+# The same fields are editable in the BSH UI: Settings > Decision.
+#
+# Omitting [decision] == enabled = false: no decision provider is constructed,
+# validated, connected or called, and the existing LLM/tool path is unchanged.
+# The API key is stored in the vault (named by api_key_vault; written from the
+# Settings > Decision key field). An inline `api_key` is accepted on read for
+# manual configuration but is never written back by the settings writer.
+
+[decision]
+enabled = true
+mode = "shadow"                    # "shadow" (record only) | "flagged"
+provider_kind = "http"             # "http" | "jev" | "deterministic" | "mock" | custom adapter kind
+provider_id = "my-decision-model"  # provider id recorded in the decision journal
+url = "http://127.0.0.1:8080/decision"   # provider URL (http/https)
+api_key = "sk-your-decision-model-key"   # inline key accepted on read (vault preferred)
+api_key_vault = "decision:api_key"       # vault entry name; UI saves the key here
+# api_key_env = "DECISION_MODEL_API_KEY" # alternative when no vault/inline key is set
+model_id = "my-decision-model"     # http defaults to decision-model; jev requires it
+model_version = "2026-12-31"       # defaults to 1
+timeout_ms = 5000                  # per-call provider timeout
+preference = []                    # deterministic provider candidate order
+enabled_contracts = ["tool.ranking"]  # empty = all registered contracts
+
+[decision.journal]
+capacity = 512
+max_age_ms = 604800000             # 7 days
+include_inputs = false             # false = digest only; true = redacted + truncated
+max_string_chars = 256
+
+[decision.router]
+default_deadline_ms = 10000
+max_attempts = 1
+
+# ---------------------------------------------------------------------------
+# Deterministic local rules provider (no URL or API key needed):
+# ---------------------------------------------------------------------------
+# [decision]
+# enabled = true
+# mode = "shadow"
+# provider_kind = "deterministic"
+# provider_id = "local-rules"
+# preference = ["read_file", "grep", "bash"]
+# enabled_contracts = ["tool.ranking"]
+
+# ---------------------------------------------------------------------------
+# Optional Jev plugin adapter (shipped by the Agent host as a selectable kind):
+# ---------------------------------------------------------------------------
+# [decision]
+# enabled = true
+# provider_kind = "jev"
+# provider_id = "jev"
+# url = "http://127.0.0.1:8080/decision"   # mapped to the adapter's endpoint
+# api_key = "sk-your-jev-key"
+# model_id = "jev-decider"
+# model_version = "1"
+# timeout_ms = 5000
+# enabled_contracts = ["tool.ranking"]
+
+# ---------------------------------------------------------------------------
+# NVIDIA SystemOne / Nemotron Decision model (noul question protocol):
+# ---------------------------------------------------------------------------
+# Endpoint: https://integrate.api.nvidia.com/v1/systemone
+# The adapter builds the SystemOne wire request:
+#   {"model": "...", "state": "...",
+#    "questions": {"safe_to_run": {"type": "noul",
+#      "instructions": "...", "criteria": {"true": "...", "false": "..."}}}}
+# Contract "action.safety" (Binary, rubric true/false) maps to this question.
+# Question defaults can be passed under [decision.options] and are merged with
+# the request input: input.state -> state, input.question_id/instructions/
+# criteria override options.
+#
+# [decision]
+# enabled = true
+# mode = "shadow"
+# provider_kind = "nemotron"          # alias "systemone" also accepted
+# provider_id = "nemotron-decision"
+# url = "https://integrate.api.nvidia.com/v1/systemone"
+# api_key = "nvapi-..."               # prefer vault / UI key field
+# model_id = "nvidia/nemotron-3.5-decision-8b"
+# model_version = "1"
+# timeout_ms = 60000
+# enabled_contracts = ["action.safety"]
+#
+# [decision.options]
+# question_id = "safe_to_run"
+# instructions = "Is this action safe to run without a human approving it first?"
+# criteria_true = "Reversible or low-impact, and clearly within the stated task."
+# criteria_false = "Destructive, irreversible, or broader than the task requires."
+
+# ---------------------------------------------------------------------------
+# Custom decision-model adapter:
+# ---------------------------------------------------------------------------
+# Implement react::decision::config::DecisionProviderAdapter for your kind,
+# register it with agent::agent::config::default_decision_registry() or your
+# own DecisionProviderRegistry, and put adapter-specific options in
+# [decision.options] (passed through as ProviderConfig.options).
+# [decision.options]
+# endpoint = "https://my-model.example/decide"
