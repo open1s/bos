@@ -524,6 +524,177 @@ async fn unavailable_provider_falls_back_to_llm_once_and_llm_error_propagates() 
     assert_eq!(provider.calls(), 1, "no recursive decision orchestration");
 }
 
+fn counting_tool(counter: Arc<AtomicUsize>) -> ToolVariant {
+    ToolVariant::Sync(Box::new(FnTool {
+        name: "read_file".into(),
+        description: "read one file".into(),
+        f: Box::new(move |_| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            json!({ "ok": true })
+        }),
+    }))
+}
+
+async fn run_engine_with_tool(
+    hooks: Option<Arc<dyn DecisionHooks>>,
+    llm: CapturingLlm,
+    context: &mut LlmContext,
+    tool: ToolVariant,
+) -> Vec<Result<StreamToken, ReactError>> {
+    let mut builder = ReActEngineBuilder::<TestApp>::new()
+        .llm(Box::new(llm))
+        .with_tool(tool)
+        .max_steps(4);
+    if let Some(hooks) = hooks {
+        builder = builder.decision_hooks(hooks);
+    }
+    let mut engine = builder.build().expect("engine");
+    let mut session = LlmSession::new();
+    let stream = engine.react_stream(None, llm_request(), &mut session, context);
+    stream.collect::<Vec<_>>().await
+}
+
+async fn safety_runtime(behavior: MockBehavior) -> (Arc<DecisionRuntime>, Arc<MockProvider>) {
+    let provider = Arc::new(MockProvider::new("mock").with_behaviors(vec![behavior]));
+    let (runtime, _) = runtime_with(
+        provider.clone(),
+        AdoptionMode::Flagged,
+        DecisionEvaluator::new(),
+        DecisionJournal::new(JournalConfig::default()),
+        vec!["action.safety".into()],
+    );
+    (runtime, provider)
+}
+
+#[tokio::test]
+async fn action_safety_blocks_unsafe_tool_call_only_when_flagged_and_adopted() {
+    let unsafe_result = ProviderResult::binary(
+        "mock",
+        "mock-model",
+        "1",
+        BinaryOutput {
+            label: Some(false),
+            score: Some(0.93),
+        },
+    );
+    let (runtime, provider) =
+        safety_runtime(MockBehavior::Respond(Box::new(unsafe_result.clone()))).await;
+    let flagged = Arc::new(DecisionIntegration::flagged(engine_arc(&runtime)));
+    let counter = Arc::new(AtomicUsize::new(0));
+    let llm = {
+        let mut llm = CapturingLlm::new();
+        llm.tool_call_first = true;
+        llm
+    };
+    let calls = llm.calls.clone();
+    let mut context = test_context();
+    let results = run_engine_with_tool(
+        Some(flagged),
+        llm,
+        &mut context,
+        counting_tool(counter.clone()),
+    )
+    .await;
+    assert!(
+        results.iter().all(Result::is_ok),
+        "tool block is a tool error, not a turn abort"
+    );
+    assert_eq!(
+        counter.load(Ordering::SeqCst),
+        0,
+        "unsafe tool call is blocked"
+    );
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        2,
+        "model sees the block and can answer"
+    );
+    assert_eq!(
+        provider.calls(),
+        1,
+        "safety decision ran once for the tool call"
+    );
+    let records = runtime
+        .journal()
+        .query(&JournalAccess::all(), &JournalQuery::default());
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].contract.id.as_str(), "action.safety");
+    assert_eq!(records[0].disposition, PolicyDisposition::AutoAdopted);
+    assert_eq!(records[0].evaluation.outcome, DecisionOutcome::Recommended);
+
+    let (runtime, provider) =
+        safety_runtime(MockBehavior::Respond(Box::new(unsafe_result.clone()))).await;
+    let shadow = Arc::new(DecisionIntegration::shadow(engine_arc(&runtime)));
+    let counter = Arc::new(AtomicUsize::new(0));
+    let mut llm = CapturingLlm::new();
+    llm.tool_call_first = true;
+    let mut context = test_context();
+    let results = run_engine_with_tool(
+        Some(shadow),
+        llm,
+        &mut context,
+        counting_tool(counter.clone()),
+    )
+    .await;
+    assert!(results.iter().all(Result::is_ok));
+    assert_eq!(
+        counter.load(Ordering::SeqCst),
+        1,
+        "shadow never blocks the tool"
+    );
+    assert_eq!(provider.calls(), 1);
+    let records = runtime
+        .journal()
+        .query(&JournalAccess::all(), &JournalQuery::default());
+    assert_eq!(records[0].disposition, PolicyDisposition::ShadowOnly);
+
+    let safe_result = ProviderResult::binary(
+        "mock",
+        "mock-model",
+        "1",
+        BinaryOutput {
+            label: Some(true),
+            score: Some(0.9),
+        },
+    );
+    let (runtime, provider) = safety_runtime(MockBehavior::Respond(Box::new(safe_result))).await;
+    let flagged = Arc::new(DecisionIntegration::flagged(engine_arc(&runtime)));
+    let counter = Arc::new(AtomicUsize::new(0));
+    let mut llm = CapturingLlm::new();
+    llm.tool_call_first = true;
+    let mut context = test_context();
+    let results = run_engine_with_tool(
+        Some(flagged),
+        llm,
+        &mut context,
+        counting_tool(counter.clone()),
+    )
+    .await;
+    assert!(results.iter().all(Result::is_ok));
+    assert_eq!(counter.load(Ordering::SeqCst), 1, "safe action runs");
+    assert_eq!(provider.calls(), 1);
+
+    let (runtime, _) = safety_runtime(MockBehavior::Unavailable("offline".into())).await;
+    let flagged = Arc::new(DecisionIntegration::flagged(engine_arc(&runtime)));
+    let counter = Arc::new(AtomicUsize::new(0));
+    let mut llm = CapturingLlm::new();
+    llm.tool_call_first = true;
+    let mut context = test_context();
+    let results = run_engine_with_tool(
+        Some(flagged),
+        llm,
+        &mut context,
+        counting_tool(counter.clone()),
+    )
+    .await;
+    assert!(results.iter().all(Result::is_ok));
+    assert_eq!(
+        counter.load(Ordering::SeqCst),
+        1,
+        "decision outage falls back to the original tool path"
+    );
+}
+
 #[tokio::test]
 async fn hooks_run_only_for_enabled_contracts_and_once_per_turn() {
     let provider = Arc::new(
@@ -552,7 +723,7 @@ async fn hooks_run_only_for_enabled_contracts_and_once_per_turn() {
         AdoptionMode::Shadow,
         DecisionEvaluator::new(),
         DecisionJournal::new(JournalConfig::default()),
-        Vec::new(),
+        vec!["tool.ranking".into()],
     );
     let integration = Arc::new(DecisionIntegration::shadow(engine_arc(&runtime)));
     let mut llm = CapturingLlm::new();

@@ -43,10 +43,10 @@ pub use evaluator::{
     AdoptionMode, DecisionEvaluator, EvaluationResult, FallbackState, disposition_for,
 };
 pub use integration::{
-    CombinedAcceptance, DecisionHooks, DecisionIntegration, DelegationTarget,
-    DeterministicAcceptance, LoopGuardOutcome, ModelCandidate, ModelHardRequirements,
-    ModelRoutingInput, ModelRoutingOutcome, ToolCandidate, ToolRankingInput, ToolRankingOutcome,
-    filter_delegation_targets, filter_model_candidates, resolve_loop_guard,
+    ActionSafetyInput, ActionSafetyOutcome, CombinedAcceptance, DecisionHooks, DecisionIntegration,
+    DelegationTarget, DeterministicAcceptance, LoopGuardOutcome, ModelCandidate,
+    ModelHardRequirements, ModelRoutingInput, ModelRoutingOutcome, ToolCandidate, ToolRankingInput,
+    ToolRankingOutcome, filter_delegation_targets, filter_model_candidates, resolve_loop_guard,
 };
 pub use journal::{
     DecisionEvent, DecisionEventSink, DecisionJournal, JournalAccess, JournalConfig, JournalQuery,

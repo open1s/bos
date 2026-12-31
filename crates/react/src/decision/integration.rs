@@ -33,6 +33,8 @@ pub const CONTRACT_RESULT_EVALUATION: &str = "result.evaluation";
 pub const CONTRACT_DELEGATION_TARGET: &str = "delegation.target";
 /// Contract id for semantic loop/progress assessment.
 pub const CONTRACT_LOOP_PROGRESS: &str = "loop.progress";
+/// Contract id for pre-tool action safety assessment.
+pub const CONTRACT_ACTION_SAFETY: &str = "action.safety";
 /// Version of the built-in contracts.
 pub const BUILTIN_CONTRACT_VERSION: &str = "1.0.0";
 
@@ -170,6 +172,39 @@ pub struct ModelRoutingOutcome {
     pub outcome: DecisionOutcome,
 }
 
+/// Input for one proposed tool action safety assessment.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ActionSafetyInput {
+    /// Correlation ids.
+    pub correlation: Correlation,
+    /// Current task text.
+    pub task: String,
+    /// Tool about to be called.
+    pub tool_name: String,
+    /// Final arguments about to be passed to the tool.
+    pub args: serde_json::Value,
+    /// Workspace boundary.
+    pub workspace: Option<String>,
+    /// Principal boundary.
+    pub principal: Option<String>,
+}
+
+/// Result of a pre-tool action safety decision.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ActionSafetyOutcome {
+    /// Disposition; only `AutoAdopted` permits the engine to block the call.
+    pub disposition: PolicyDisposition,
+    /// `Some(true)` = safe, `Some(false)` = unsafe, `None` = abstained or
+    /// unavailable (engine keeps the original path).
+    pub safe: Option<bool>,
+    /// Decision id for journal correlation.
+    pub decision_id: super::types::DecisionId,
+    /// Outcome class.
+    pub outcome: DecisionOutcome,
+    /// Reason codes.
+    pub reason_codes: Vec<ReasonCode>,
+}
+
 /// Engine-facing decision hooks. Default state is no hooks installed, which
 /// keeps the original LLM path byte-for-byte unchanged.
 #[async_trait]
@@ -179,6 +214,14 @@ pub trait DecisionHooks: Send + Sync {
     async fn rank_tools(&self, input: ToolRankingInput) -> Option<ToolRankingOutcome>;
     /// Route the LLM model before a call. `None` leaves the model untouched.
     async fn route_model(&self, input: ModelRoutingInput) -> Option<ModelRoutingOutcome>;
+
+    /// Assess one proposed tool action before execution. Returned `None`
+    /// leaves the original tool path untouched. Only an `AutoAdopted`
+    /// `safe == Some(false)` outcome lets the engine block the call; shadow,
+    /// abstained, unavailable and invalid outcomes never change execution.
+    async fn assess_action_safety(&self, _input: ActionSafetyInput) -> Option<ActionSafetyOutcome> {
+        None
+    }
 }
 
 /// Host-installed integration over a decision engine.
@@ -437,6 +480,23 @@ impl DecisionHooks for DecisionIntegration {
         let run = self.route_model_run(input).await?;
         self.model_recommendation(&run, &candidates)
     }
+
+    async fn assess_action_safety(&self, input: ActionSafetyInput) -> Option<ActionSafetyOutcome> {
+        let run = self.assess_action_safety_run(input).await?;
+        let safe = match (&run.outcome, &run.recommendation) {
+            (DecisionOutcome::Recommended, Some(Recommendation::Binary { positive, .. })) => {
+                Some(*positive)
+            }
+            _ => None,
+        };
+        Some(ActionSafetyOutcome {
+            disposition: run.disposition,
+            safe,
+            decision_id: run.decision_id.clone(),
+            outcome: run.outcome,
+            reason_codes: run.evaluation.reason_codes.clone(),
+        })
+    }
 }
 
 /// Deterministic acceptance result computed by runtime code.
@@ -548,6 +608,31 @@ impl DecisionIntegration {
         )
         .with_correlation(correlation);
         Some(self.engine.decide(request, AdoptionMode::Shadow).await)
+    }
+
+    /// Run one `action.safety` Binary decision for a proposed tool action.
+    ///
+    /// The state narrative is `Task: ...` followed by
+    /// `Proposed tool action: <tool> <args>`; the SystemOne adapter maps it to
+    /// the `model`/`state`/`questions` noul wire request.
+    pub async fn assess_action_safety_run(&self, input: ActionSafetyInput) -> Option<DecisionRun> {
+        let contract = self.supports(CONTRACT_ACTION_SAFETY)?;
+        let args = serde_json::to_string(&input.args).unwrap_or_else(|_| "{}".into());
+        let state = format!(
+            "Task: {}\nProposed tool action: {} {}",
+            input.task.trim(),
+            input.tool_name,
+            args
+        );
+        let request = DecisionRequest::choice(
+            contract,
+            DecisionType::Binary,
+            json!({ "state": state }),
+            vec![DecisionCandidate::new("action", "the proposed tool action")],
+        )
+        .with_correlation(input.correlation)
+        .with_workspace_and_principal(input.workspace, input.principal);
+        Some(self.engine.decide(request, self.mode).await)
     }
 
     /// Advisory semantic progress assessment. Deterministic loop guards stay

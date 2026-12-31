@@ -998,8 +998,31 @@ impl<A: ReActApp> ReActEngine<A> {
                                 trace.note_tool_call(steps);
                             }
 
-                            let mut gates: Vec<Option<String>> = Vec::with_capacity(batch.len());
+                            let mut decision_gates: Vec<Option<String>> =
+                                Vec::with_capacity(batch.len());
                             for (name, call_id, args) in &batch {
+                                let observed = hook_names
+                                    .get(call_id)
+                                    .map(String::as_str)
+                                    .unwrap_or(name.as_str());
+                                decision_gates.push(
+                                    self.apply_action_safety(
+                                        &request,
+                                        observed,
+                                        &Self::strip_call_id(args),
+                                        Some(turn),
+                                        context,
+                                    )
+                                    .await,
+                                );
+                            }
+
+                            let mut gates: Vec<Option<String>> = Vec::with_capacity(batch.len());
+                            for (index, (name, call_id, args)) in batch.iter().enumerate() {
+                                if let Some(reason) = decision_gates.get(index).cloned().flatten() {
+                                    gates.push(Some(reason));
+                                    continue;
+                                }
                                 match safety.begin_tool_call(
                                     call_id,
                                     name,
@@ -1865,8 +1888,19 @@ impl<A: ReActApp> ReActEngine<A> {
                                     break 'turn;
                                 }
                             };
+                            let decision_block = self
+                                .apply_action_safety(
+                                    &request,
+                                    &observed,
+                                    &Self::strip_call_id(&args),
+                                    Some(turn),
+                                    context,
+                                )
+                                .await;
                             let tool_started = Instant::now();
-                            let mut result = if let Some(reason) = gate {
+                            let mut result = if let Some(reason) = decision_block {
+                                Err(ReactError::ToolError(reason))
+                            } else if let Some(reason) = gate {
                                 Err(ReactError::ToolError(reason))
                             } else if name == "load_skill" {
                                 let skill_name = args.get("name").and_then(|v| v.as_str()).unwrap_or("");

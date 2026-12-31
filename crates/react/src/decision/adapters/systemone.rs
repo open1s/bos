@@ -565,6 +565,33 @@ fn parse_answer(value: &Value) -> Option<ParsedAnswer> {
             }
         }
     }
+    // SystemOne noul answers carry `noul` as the probability of the positive
+    // (true/yes) label and `probabilities` as {yes, no}; pick the argmax label.
+    if label.is_none()
+        && let Some(probabilities) = map.get("probabilities").and_then(Value::as_object)
+    {
+        let yes = probabilities
+            .get("yes")
+            .or_else(|| probabilities.get("true"))
+            .and_then(Value::as_f64)
+            .filter(|value| value.is_finite());
+        let no = probabilities
+            .get("no")
+            .or_else(|| probabilities.get("false"))
+            .and_then(Value::as_f64)
+            .filter(|value| value.is_finite());
+        if let (Some(yes), Some(no)) = (yes, no) {
+            label = Some(yes >= no);
+        }
+    }
+    if label.is_none()
+        && let Some(noul) = map
+            .get("noul")
+            .and_then(Value::as_f64)
+            .filter(|value| value.is_finite())
+    {
+        label = Some(noul >= 0.5);
+    }
     if !explicit_abstain && label.is_none() {
         return None;
     }

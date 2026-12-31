@@ -222,13 +222,26 @@ preference = []              # deterministic provider candidate order
 
    The request input `state` becomes `state`; the contract's `true`/`false`
    rubric (or `criteria` input/options) becomes `criteria`. The adapter is
-   Binary (`noul`) only. Response parsing accepts a question map under
-   `answers`/`results`/`questions`/`outputs` (bool, `"true"`/`"false"`, or an
-   object with `answer`/`label`/`value` and optional `score`/`confidence`), a
-   top-level question-id map, an OpenAI-style
+   Binary (`noul`) only. The observed hosted response envelope is:
+
+   ```json
+   {"id":"decision-...","object":"structured_decision",
+    "model":"nvidia/nemotron-3.5-decision-8b",
+    "answers":{"safe_to_run":{"type":"noul","noul":0.0027,
+      "probabilities":{"yes":0.0027,"no":0.9973},
+      "confidence":0.9973}},
+    "usage":{"input_tokens":185,"output_tokens":1},
+    "diagnostics":{...},"joint":null}
+   ```
+
+   `noul` is the probability of the positive (true/yes) label; the adapter
+   picks the argmax of `probabilities.yes`/`no` (or `noul >= 0.5`) as the label
+   and uses `confidence` as confidence/score. It also accepts a question map
+   under `answers`/`results`/`questions`/`outputs` (bool, `"true"`/`"false"`,
+   or an object with `answer`/`label`/`value` and optional `score`/`confidence`),
+   a top-level question-id map, an OpenAI-style
    `choices[0].message.content` JSON payload, or the domain `ProviderResult`
-   shape. The exact hosted response envelope still needs confirmation with an
-   authenticated endpoint; missing answers are rejected as malformed.
+   shape; missing answers are rejected as malformed.
 
    Any other decision model: implement `DecisionProvider` and   Any other decision model: implement `DecisionProvider` and
    `DecisionProviderAdapter` (`kind = "my-model"`), register the adapter in a
@@ -253,6 +266,13 @@ preference = []              # deterministic provider candidate order
      reordering of existing names.
    - `model.routing` runs before each LLM call; hard constraints are filtered in
      code and the built-in contract remains shadow-only.
+   - `action.safety` runs once per proposed tool call **before dispatch** when
+     hooks are installed. The state narrative is `Task: ...` +
+     `Proposed tool action: <tool> <args>`. In `shadow` mode it is journaled
+     only; in `flagged` mode a `Recommended` Binary `false` (unsafe) blocks
+     that tool call with a tool-error result the model can see, while `true`,
+     abstention, invalid output and provider outage fall back to the original
+     tool path. It never grants permission or bypasses policy/approval hooks.
    - Other built-in contracts (`composition.suitability`, `result.evaluation`,
      `delegation.target`, `loop.progress`) are available via
      `DecisionIntegration` helpers and `DecisionRuntime::decide`; call sites

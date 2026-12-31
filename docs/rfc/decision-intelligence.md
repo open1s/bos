@@ -171,9 +171,10 @@ add capabilities, widen remote policy, lower risk ceilings or bypass approval
   and scoped queries; event sink is pluggable for host audit/bus. Persistent
   audit storage is host-owned. **Accepted, implemented (in-memory).**
 - **ADR-D9**: Integration in P2 is explicit call sites: ReAct tool ranking
-  (shadow, then flagged low-risk reordering) and model routing shadow. Other
-  scenarios expose helpers; wiring them live remains gated on review.
-  **Accepted, partially implemented.**
+  (shadow, then flagged low-risk reordering), model routing shadow, and
+  pre-tool `action.safety` (shadow records only; flagged may block an unsafe
+  tool call per contract policy). Other scenarios expose helpers; wiring them
+  live remains gated on review. **Accepted, partially implemented.**
 - **ADR-D10**: No self-trained models or online RL; offline benchmark and
   threshold fitting only. **Accepted.**
 

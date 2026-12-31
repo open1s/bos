@@ -1,5 +1,7 @@
 use super::*;
-use crate::decision::integration::{ModelRoutingInput, ToolCandidate, ToolRankingInput};
+use crate::decision::integration::{
+    ActionSafetyInput, ModelRoutingInput, ToolCandidate, ToolRankingInput,
+};
 use crate::decision::types::{Correlation, PolicyDisposition};
 use crate::llm::types::{Content, ContentPart, LlmTool, ReactContext};
 
@@ -105,6 +107,54 @@ impl<A: ReActApp> ReActEngine<A> {
             if let Some(tool) = visible.iter().find(|tool| tool.name == name) {
                 context.add_tool(tool.clone());
             }
+        }
+    }
+
+    /// Assess one proposed tool action before execution. Returns a block
+    /// reason only when the decision was explicitly adopted and recommended
+    /// unsafe; shadow, abstained, unavailable and invalid outcomes leave the
+    /// original tool path untouched.
+    pub(crate) async fn apply_action_safety(
+        &self,
+        request: &LlmRequest,
+        tool_name: &str,
+        args: &Value,
+        turn: Option<u64>,
+        context: &A::Context,
+    ) -> Option<String>
+    where
+        A::Context: ReactContext,
+    {
+        let Some(hooks) = &self.decision_hooks else {
+            return None;
+        };
+        let input = ActionSafetyInput {
+            correlation: Correlation {
+                trace_id: turn.map(|turn| format!("react-turn-{turn}")),
+                turn_id: turn.map(|turn| turn.to_string()),
+                session_id: Some(context.session_id()),
+                ..Correlation::default()
+            },
+            task: task_text(&request.input),
+            tool_name: tool_name.to_string(),
+            args: args.clone(),
+            workspace: None,
+            principal: None,
+        };
+        let outcome = hooks.assess_action_safety(input).await?;
+        if outcome.disposition == PolicyDisposition::AutoAdopted && outcome.safe == Some(false) {
+            Some(format!(
+                "Decision safety ({}): proposed action `{tool_name}` was blocked as unsafe",
+                outcome.decision_id
+            ))
+        } else {
+            log::debug!(
+                "[decision] action safety did not block (disposition={:?}, outcome={}, safe={:?})",
+                outcome.disposition,
+                outcome.outcome,
+                outcome.safe
+            );
+            None
         }
     }
 

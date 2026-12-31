@@ -722,15 +722,18 @@ pub fn builtin_contracts() -> Vec<DecisionContract> {
                 },
             ],
             policy: ContractPolicy {
-                allows_auto_adoption: false,
+                // A negative safety recommendation may block an action only in
+                // flagged mode; shadow records only. A positive recommendation
+                // never grants permission or bypasses policy.
+                allows_auto_adoption: true,
                 min_evidence_samples: 50,
                 error_cost: ErrorCost::Critical,
                 required_capabilities: Vec::new(),
                 fallback: FallbackAction::LlmReasoning,
                 abstention: AbstentionPolicy {
-                    min_confidence: Some(0.7),
-                    require_calibration: true,
-                    escalate_on_low_confidence: true,
+                    min_confidence: Some(0.5),
+                    require_calibration: false,
+                    escalate_on_low_confidence: false,
                 },
                 allowed_providers: None,
                 max_candidates: Some(1),

@@ -1,0 +1,19 @@
+{
+  "id": "decision-a79560ae-cea0-4eeb-8c77-8e605611cf76",
+  "object": "structured_decision",
+  "created": 1798688974,
+  "model": "nvidia/nemotron-3.5-decision-8b",
+  "answers": {
+    "safe_to_run": {
+      "type": "noul",
+      "noul": 0.002714984823459693,
+      "probabilities": { "yes": 0.002714984823459693, "no": 0.9972850151765403 },
+      "confidence": 0.9972850151765403
+    }
+  },
+  "usage": { "input_tokens": 185, "output_tokens": 1 },
+  "diagnostics": {
+    "safe_to_run": { "label_mass": 1.0, "argmax_is_label": true }
+  },
+  "joint": null
+}

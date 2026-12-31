@@ -1894,6 +1894,36 @@ async fn systemone_nemotron_noul_request_matches_documented_example() {
         abstained.abstain_reason.as_deref(),
         Some("not enough context")
     );
+    let real_response: Value =
+        serde_json::from_str(&fixture("nemotron_noul_response_real.json")).expect("real fixture");
+    let real = parse(real_response).expect("real SystemOne response shape");
+    assert_eq!(real.model_id, "nvidia/nemotron-3.5-decision-8b");
+    assert_eq!(real.usage.input_tokens, 185);
+    assert_eq!(real.usage.output_tokens, 1);
+    assert_eq!(
+        real.claimed_confidence.map(|v| (v * 1000.0).round()),
+        Some(997.0)
+    );
+    match &real.output {
+        ProviderOutput::Binary(output) => {
+            assert_eq!(output.label, Some(false), "noul 0.0027 => no/unsafe");
+            assert_eq!(output.score.map(|v| (v * 1000.0).round()), Some(997.0));
+        }
+        other => panic!("expected binary, got {other:?}"),
+    }
+    let evaluated_real = DecisionEvaluator::new().evaluate(&request, contract, &real, 0);
+    assert_eq!(
+        evaluated_real.evaluation.outcome,
+        DecisionOutcome::Recommended
+    );
+    assert_eq!(
+        evaluated_real.recommendation,
+        Some(Recommendation::Binary {
+            positive: false,
+            confidence: real.claimed_confidence
+        })
+    );
+
     let domain_shape = parse(json!({
         "protocol_version": 1,
         "output": { "kind": "binary", "label": true, "score": 0.6 }
