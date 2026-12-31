@@ -1766,6 +1766,82 @@ Which extras?: x, y";
     assert_eq!(last_user.as_deref(), Some(expected));
 }
 
+/// A question tab switches to any step in the batch, including one the
+/// reader has not visited yet.
+#[gpui::test]
+fn a_question_tab_switches_to_an_unvisited_step(cx: &mut TestAppContext) {
+    init_test_app(cx);
+    cx.dispatcher.allow_parking();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a loopback port");
+    let port = listener.local_addr().expect("the bound address").port();
+    let (_harness, cx) = cx.add_window_view(move |window, cx| {
+        let mut state = state_with_turns("question-tabs", 1);
+        let mut provider = crate::settings::global::Provider {
+            base_url: format!("http://127.0.0.1:{port}/v1"),
+            ..Default::default()
+        };
+        provider.models.insert(
+            "local".to_string(),
+            crate::settings::global::ModelEntry {
+                model: "local-id".to_string(),
+                ..Default::default()
+            },
+        );
+        state
+            .settings
+            .global
+            .providers
+            .insert("p".to_string(), provider);
+        state.select_model("local");
+        let id = state.active_id.clone().expect("a session");
+        if let Some(session) = state.store.session_mut(&id)
+            && let Some(last) = session.messages.last_mut()
+        {
+            last.question = Some(crate::model::QuestionBlock {
+                questions: vec![
+                    crate::model::QuestionItem {
+                        question: "Which approach?".to_string(),
+                        options: vec!["Fix the cause".to_string(), "Work around it".to_string()],
+                        multi_select: false,
+                    },
+                    crate::model::QuestionItem {
+                        question: "Which extras?".to_string(),
+                        options: vec!["x".to_string(), "y".to_string()],
+                        multi_select: true,
+                    },
+                ],
+                answered: None,
+            });
+        }
+        let shell = cx.new(|cx| Shell::build_for_test(window, None, state, cx));
+        Harness { shell }
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(
+        cx.debug_bounds("question-next-1").is_none(),
+        "the single-select first step has no Next button"
+    );
+    let tab = cx
+        .debug_bounds("question-step-1-1")
+        .expect("the second tab draws");
+    cx.simulate_click(tab.center(), Modifiers::default());
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(
+        cx.debug_bounds("question-next-1").is_some(),
+        "clicking the second tab switches to the unvisited multi-select step"
+    );
+    let first = cx
+        .debug_bounds("question-step-1-0")
+        .expect("the first tab draws");
+    cx.simulate_click(first.center(), Modifiers::default());
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(
+        cx.debug_bounds("question-next-1").is_none(),
+        "clicking the first tab switches back"
+    );
+}
+
 /// A multi-select first step toggles from an empty draft and sends its picks.
 #[gpui::test]
 fn a_question_card_multi_select_first_step_sends(cx: &mut TestAppContext) {

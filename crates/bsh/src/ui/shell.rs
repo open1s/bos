@@ -3399,7 +3399,7 @@ impl Shell {
         }
     }
 
-    /// Jump to a step the reader has already reached, keeping every pick.
+    /// Jump to any step in the card, keeping every pick.
     pub(crate) fn question_goto(&mut self, session: &str, index: usize, step: usize) {
         let total = self
             .state

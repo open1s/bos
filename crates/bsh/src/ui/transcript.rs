@@ -2673,7 +2673,6 @@ impl Shell {
                 let step_picks = progress.picks.get(i).cloned().unwrap_or_default();
                 let active = i == step;
                 let completed = !active && !step_picks.is_empty();
-                let enabled = active || completed || i < step;
                 let sess = session.to_string();
                 let mut badge = div()
                     .w(px(18.0))
@@ -2700,7 +2699,7 @@ impl Shell {
                         theme::faint(),
                     ));
                 }
-                let mut chip = div()
+                let chip = div()
                     .id(SharedString::from(format!("question-step-{index}-{i}")))
                     .debug_selector(move || format!("question-step-{index}-{i}"))
                     .flex()
@@ -2733,24 +2732,18 @@ impl Shell {
                                 theme::CHIP_SIZE,
                                 if active {
                                     theme::text()
-                                } else if completed {
-                                    theme::muted()
                                 } else {
-                                    theme::faint()
+                                    theme::muted()
                                 },
                             )),
                     );
-                if !enabled {
-                    chip = chip.opacity(0.55);
-                } else {
-                    chip = chip
-                        .cursor_pointer()
-                        .hover(|style| style.bg(rgb(theme::hover())))
-                        .on_click(cx.listener(move |this, _event, _window, cx| {
-                            this.question_goto(&sess, index, i);
-                            cx.notify();
-                        }));
-                }
+                let chip = chip
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(theme::hover())))
+                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                        this.question_goto(&sess, index, i);
+                        cx.notify();
+                    }));
                 rail = rail.child(chip);
             }
             card = card.child(rail);
