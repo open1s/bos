@@ -1,5 +1,24 @@
 # Changelog
 
+## v4.1.57 (2026-12-31)
+
+The Decision Intelligence runtime is now available from the Python and
+JavaScript bindings.
+
+- **Python (`nbos`).** `from nbos import DecisionRuntime` exposes the
+  runtime with constructor/`from_config`, `enabled`, async `decide(request, mode)`,
+  `journal(query, access)` and `contracts()`. Configuration uses the BSH
+  `[decision]` JSON shape and the host adapter registry (deterministic, mock,
+  generic HTTP, Jev, NVIDIA SystemOne/Nemotron); absent or `enabled = false`
+  is a no-op.
+- **JavaScript (`jsbos`).** `import { DecisionRuntime } from '@open1s/jsbos'`
+  exposes the same surface (`fromConfig`, `enabled`, `decide`, `journal`,
+  `contracts`), with generated TypeScript declarations.
+- **Core runtime.** `DecisionRun` and journal query/access now serialize for
+  binding use; the contract registry exposes its registered contracts.
+- API reference and Decision Intelligence docs updated; Python and JS tests
+  added.
+
 ## v4.1.56 (2026-12-31)
 
 Decision Intelligence is now an optional, provider-neutral runtime for finite

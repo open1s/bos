@@ -41,11 +41,13 @@
 
 ---
 
-> **Release 4.1.56 — optional Decision Intelligence.** Finite decisions — tool
-> ranking, model routing and pre-tool action safety — can now use pluggable
-> decision models configured in **Settings > Decision**. Disabled by default,
-> with shadow/flagged modes, calibration-aware evaluation, a redacted journal
-> and offline benchmarks. See the [changelog](CHANGELOG.md) and
+> **Release 4.1.57 — Decision Intelligence for Python and JavaScript too.**
+> Finite decisions — tool ranking, model routing and pre-tool action safety —
+> use pluggable decision models configured in **Settings > Decision**, and the
+> runtime is now exposed through `nbos.DecisionRuntime` and
+> `@open1s/jsbos` `DecisionRuntime`. Disabled by default, with shadow/flagged
+> modes, calibration-aware evaluation, a redacted journal and offline
+> benchmarks. See the [changelog](CHANGELOG.md) and
 > [Decision Intelligence](docs/decision-intelligence.md).
 
 ## What is BOS?
