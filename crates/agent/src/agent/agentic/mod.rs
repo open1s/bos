@@ -1036,8 +1036,8 @@ impl Agent {
         });
     }
 
-    /// Restrict the initial tool array to a host-declared core scope for work
-    /// turns (issue #435).
+    /// Restrict the initial tool array to a host-declared core scope.
+    /// Required tools remain available and specialists can be found on demand.
     pub fn set_initial_tool_scope(&mut self, scope: react::tool::admission::InitialToolScope) {
         self.initial_tool_scope = Some(scope);
         self.engine_cache.lock().unwrap().take();
@@ -1865,14 +1865,15 @@ impl Agent {
             })
             .cloned()
             .collect();
-        let (tools, mut scoped_withheld) = match (
-            self.classified_action_intent(),
-            self.initial_tool_scope.as_ref(),
-        ) {
-            (Some(intent), Some(scope)) => {
-                react::tool::admission::split_for_intent(intent, tools, scope)
+        // An explicit host scope applies even before intent classification.
+        // Required tools must survive both scoping and the later byte budget.
+        let (tools, mut scoped_withheld) = match self.initial_tool_scope.as_ref() {
+            Some(scope) => {
+                let mut scope = scope.clone();
+                scope.core.extend(self.required_tools.iter().cloned());
+                react::tool::admission::split_for_intent(self.action_intent(), tools, &scope)
             }
-            _ => (tools, Vec::new()),
+            None => (tools, Vec::new()),
         };
         scoped_withheld.append(&mut aged_withheld);
         scoped_withheld.sort_by(|left, right| left.name.cmp(&right.name));

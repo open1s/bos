@@ -11,7 +11,7 @@ use std::sync::{Arc, RwLock};
 pub const FIND_TOOL: &str = "find_tool";
 
 /// The description both the definition and the tool carry.
-const FIND_DESCRIPTION: &str = "Find a tool you were not given directly, by what you need to do or its name, by a regular expression, or by its exact name. Query and regex return only matching names and descriptions. Pass an exact name to get that tool's full JSON Schema for its arguments and add it to your tool list, then call it directly by name with args matching that schema. Tools already in your list are not returned. Use it before concluding a capability is missing, and before you script the work in bash: a dedicated tool may already exist.";
+const FIND_DESCRIPTION: &str = "Find available tools by query or regex. Use name for an exact match to load its schema, then call it directly.";
 
 /// Most matching tools one search lists with their descriptions.
 const FIND_LISTED: usize = 10;
@@ -36,19 +36,19 @@ pub fn find_tool_schema() -> Value {
         "properties": {
             "query": {
                 "type": "string",
-                "description": "What you need to do, in words, or a tool name; returns matching tool names and descriptions ranked by relevance. Use this for intent, purpose, or a name lookup."
+                "description": "Task or tool name to search."
             },
             "regex": {
                 "type": "string",
-                "description": "A case-insensitive regular expression matched against tool names and descriptions; returns only matching names and descriptions. Use this to match tool names or descriptions by pattern."
+                "description": "Case-insensitive regex over names and descriptions."
             },
             "name": {
                 "type": "string",
-                "description": "An exact tool name; returns just that one, with its full argument schema, and adds it to your tool list."
+                "description": "Exact name to load its schema."
             },
             "limit": {
                 "type": "integer",
-                "description": "How many matching tools to list with their descriptions (default 10, max 20)."
+                "description": "Max results (default 10, max 20)."
             }
         }
     })
@@ -58,7 +58,8 @@ pub fn find_tool_schema() -> Value {
 pub const FIND_SKILL: &str = "find_skill";
 
 /// The description both the definition and the tool carry.
-const FIND_SKILL_DESCRIPTION: &str = "Check this before starting work a skill might cover: find a skill by what you need to do or its name, by a regular expression, or by its exact name. Query and regex return only matching names and descriptions; read one with load_skill. Pass an exact name to get that skill's metadata.";
+const FIND_SKILL_DESCRIPTION: &str =
+    "Find skills by query or regex. Use name for exact metadata, then load_skill to read it.";
 
 /// Most matching skills one search lists with their descriptions.
 const FIND_SKILL_LISTED: usize = 10;
@@ -106,19 +107,19 @@ pub fn find_skill_schema() -> Value {
         "properties": {
             "query": {
                 "type": "string",
-                "description": "What you need to do, in words, or a skill name; returns matching skill names and descriptions ranked by relevance. Use this for intent, purpose, or a name lookup."
+                "description": "Task or skill name to search."
             },
             "regex": {
                 "type": "string",
-                "description": "A case-insensitive regular expression matched against skill names and descriptions; returns only matching names and descriptions. Use this to match skill names or descriptions by pattern."
+                "description": "Case-insensitive regex over names and descriptions."
             },
             "name": {
                 "type": "string",
-                "description": "An exact skill name; returns just that one with its metadata."
+                "description": "Exact skill name."
             },
             "limit": {
                 "type": "integer",
-                "description": "How many matching skills to list with their descriptions (default 10, max 20)."
+                "description": "Max results (default 10, max 20)."
             }
         }
     })

@@ -578,6 +578,39 @@ fn apply_recovery(
     }
 }
 
+/// Remove a duplicate schema from the model-facing result only when the
+/// identical definition is already available in the live tool array. The
+/// original result remains available to hooks, audit sinks and direct callers.
+fn compact_discovery_result(value: &mut Value, tools: Option<&[crate::llm::LlmTool]>) {
+    let Some(object) = value.as_object_mut() else {
+        return;
+    };
+    let Some(name) = object.get("name").and_then(Value::as_str) else {
+        return;
+    };
+    let Some(parameters) = object.get("parameters") else {
+        return;
+    };
+    let description = object
+        .get("description")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if !tools.is_some_and(|tools| {
+        tools.iter().any(|tool| {
+            tool.name == name && tool.parameters == *parameters && tool.description == description
+        })
+    }) {
+        return;
+    }
+    let name = name.to_string();
+    object.remove("parameters");
+    object.remove("description");
+    object.insert(
+        "hint".to_string(),
+        Value::String(format!("Call {name} directly using its tool definition.")),
+    );
+}
+
 /// What one discovery did to the live tool array.
 struct SchemaReveal {
     /// The model-facing note when anything was refused.
@@ -600,11 +633,19 @@ impl<A: ReActApp> ReActEngine<A> {
     }
 
     /// The projection of one result the model may read.
-    fn model_payload(&self, tool: &str, result: &Result<Value, ReactError>) -> Option<Value> {
-        result
-            .as_ref()
-            .ok()
-            .map(|value| self.tools.model_view(tool, value))
+    fn model_payload(
+        &self,
+        tool: &str,
+        result: &Result<Value, ReactError>,
+        context: &A::Context,
+    ) -> Option<Value> {
+        result.as_ref().ok().map(|value| {
+            let mut projected = self.tools.model_view(tool, value);
+            if tool == "find_tool" {
+                compact_discovery_result(&mut projected, context.tools());
+            }
+            projected
+        })
     }
 
     /// Start configuring an engine.
@@ -719,6 +760,17 @@ impl<A: ReActApp> ReActEngine<A> {
                 .get("description")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
+            // Exact lookups can also name an already advertised tool. Its
+            // definition is already priced and must not be added a second time.
+            if context.tools().is_some_and(|tools| {
+                tools.iter().any(|tool| {
+                    tool.name == name
+                        && tool.parameters == *parameters
+                        && tool.description == description
+                })
+            }) {
+                continue;
+            }
             let schema_json = parameters.to_string();
             let definition =
                 crate::llm::types::LlmTool::function(name, description, parameters.clone());
@@ -1164,7 +1216,7 @@ impl<A: ReActApp> ReActEngine<A> {
                                     }
                                 }
 
-                                let projected = self.model_payload(&observed, &result);
+                                let projected = self.model_payload(&observed, &result, context);
                                 let result_text = render_tool_result(
                                     &observed,
                                     &result,
@@ -1534,7 +1586,7 @@ impl<A: ReActApp> ReActEngine<A> {
                                     }
                                 }
 
-                                let projected = self.model_payload(&observed, &result);
+                                let projected = self.model_payload(&observed, &result, context);
                                 let result_text = render_tool_result(
                                     &observed,
                                     &result,
@@ -2020,7 +2072,7 @@ impl<A: ReActApp> ReActEngine<A> {
                             }
                             // The same envelope the batch paths use, so a
                             // streamed turn and a collected one read alike.
-                            let projected = self.model_payload(&observed, &result);
+                            let projected = self.model_payload(&observed, &result, context);
                             let result_text = render_tool_result(
                                 &observed,
                                 &result,

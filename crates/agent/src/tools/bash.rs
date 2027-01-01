@@ -507,17 +507,10 @@ impl Tool for BashTool {
             .map(|runtime| runtime.dialect().to_string())
             .unwrap_or_else(|_| "no POSIX shell installed".to_string());
         let mut description = format!(
-            "Run one shell command in the {dialect} dialect; returns stdout, stderr and exit \
-             code. Pass the WHOLE command line in `command`; pipes, redirection and `&&` are \
-             supported. Relative paths resolve from the workspace root. Commands are NOT \
-             reinterpreted as CMD or PowerShell. Use file tools for inspection and changes, \
-             not cat, sed or shell redirection."
+            "Run a {dialect} shell command from the workspace root. Returns stdout, stderr and exit code. Use file tools for file operations."
         );
         if self.background {
-            description.push_str(
-                " With run_in_background it returns a job id at once; read it with poll_job, \
-                 stop it with kill_job.",
-            );
+            description.push_str(" Background jobs return an id for poll_job or kill_job.");
         }
         description
     }

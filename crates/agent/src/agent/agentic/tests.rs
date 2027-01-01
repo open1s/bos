@@ -2024,19 +2024,48 @@ fn specialist_capabilities_are_discoverable_and_invokable() {
     }
 }
 
-/// A host that has not classified the turn keeps the broad historical array:
-/// an unclassified turn must not silently lose a capability.
+/// An explicit host scope applies before classification, while specialists
+/// remain discoverable. Hosts without a scope retain the broad fallback.
 #[test]
-fn an_unclassified_agent_keeps_the_broad_safe_fallback() {
+fn an_unclassified_agent_respects_an_explicit_scope() {
     let agent = scoped_agent(&["read_file", "federation_search"]);
-    // No set_action_intent call: this is a build-time read.
     let names = tool_names(agent.model_tools());
-    assert_eq!(
-        names,
-        vec!["federation_search", "find_tool", "read_file"],
-        "the safe fallback keeps every definition plus the always-on search"
+    assert_eq!(names, vec!["find_tool", "read_file"]);
+    assert!(agent.tool_admission().has_withheld());
+    assert!(
+        agent
+            .all_tools()
+            .iter()
+            .any(|tool| tool.name == "federation_search")
     );
-    assert!(!agent.tool_admission().has_withheld());
+}
+
+#[test]
+fn required_tools_survive_an_explicit_scope_before_classification() {
+    let mut agent = scoped_agent(&["read_file", "federation_search"]);
+    agent.require_tool("federation_search");
+    let names = tool_names(agent.model_tools());
+    assert!(
+        names.iter().any(|name| name == "federation_search"),
+        "{names:?}"
+    );
+    assert!(names.iter().any(|name| name == "find_tool"), "{names:?}");
+}
+
+#[test]
+fn agents_without_a_scope_keep_the_broad_fallback() {
+    let mut agent = Agent::new(AgentConfig::default(), Arc::new(make_llm_provider()));
+    agent.add_tool(Arc::new(FunctionTool::new(
+        "federation_search",
+        "Search federation",
+        serde_json::json!({"type": "object"}),
+        |_args| Ok(serde_json::json!("ok")),
+    )));
+    assert!(
+        tool_names(agent.model_tools())
+            .iter()
+            .any(|name| name == "federation_search")
+    );
 }
 
 /// Intent scoping changes the serialized request, not only the tool count: the

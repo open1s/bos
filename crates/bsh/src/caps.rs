@@ -4245,14 +4245,14 @@ pub(crate) fn glob_tool(
 ) -> FunctionTool {
     FunctionTool::new(
         "glob",
-        "Find files by path pattern (not contents). Ignored, hidden, and dependency/build trees are skipped unless include_ignored; a pattern without '/' matches basenames at any depth. Returns up to limit paths, sorted; truncated means more matched.",
+        "Find paths by glob. Skips ignored/hidden files by default; patterns without '/' match basenames at any depth.",
         serde_json::json!({
             "type": "object",
             "properties": {
-                "pattern": { "type": "string", "minLength": 1, "description": "Glob pattern matched against workspace-relative file paths, not file contents. A pattern without '/' matches basenames at any depth." },
-                "path": { "type": "string", "description": "Directory to search, relative to the workspace or absolute inside the allowed workspace. Defaults to the workspace root." },
-                "limit": { "type": "integer", "minimum": 1, "maximum": 1000, "description": "Maximum number of paths to return. The result reports whether more matches were omitted." },
-                "include_ignored": { "type": "boolean", "description": "Include hidden, ignored, dependency and build paths normally skipped. Use only when the default search is insufficient." }
+                "pattern": { "type": "string", "minLength": 1, "description": "Path glob." },
+                "path": { "type": "string", "description": "Search directory (default workspace root)." },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 1000, "description": "Maximum paths." },
+                "include_ignored": { "type": "boolean", "description": "Include hidden and ignored paths." }
             },
             "required": ["pattern"],
             "additionalProperties": false
@@ -4348,19 +4348,19 @@ pub(crate) fn grep_tool(
 ) -> FunctionTool {
     FunctionTool::new(
         "grep",
-        "Search file contents with a ripgrep regex; rows carry path, 1-based line and text. A named file is always searched; directories skip ignored/hidden/build trees unless include_ignored. Case-sensitive unless case_insensitive. context adds kind=context rows and counts toward limit; truncated and hint report a cut.",
+        "Search file contents with ripgrep regex. Returns paths, lines and text. Directories skip ignored/hidden files by default.",
         serde_json::json!({
             "type": "object",
             "properties": {
-                "pattern": { "type": "string", "minLength": 1, "description": "Ripgrep regular expression; escape metacharacters to search them literally." },
-                "path": { "type": "string", "description": "File or directory to search; directories recurse. Defaults to the workspace root." },
-                "case_insensitive": { "type": "boolean", "description": "Match without case sensitivity. Defaults to false." },
-                "include_ignored": { "type": "boolean", "description": "Also search hidden, ignored and dependency/build paths." },
-                "limit": { "type": "integer", "minimum": 1, "maximum": 2000, "description": "Max rows returned (matches plus context); check truncated." },
-                "invert": { "type": "boolean", "description": "Return non-matching lines instead of matching ones." },
-                "context": { "type": "integer", "minimum": 0, "maximum": 2000, "description": "0-2000 lines each side; context rows count toward limit." },
-                "files_without_match": { "type": "boolean", "description": "Return paths of files with no match instead of rows." },
-                "include": { "type": "string", "description": "One glob filter, e.g. '*.rs'; negation unsupported." },
+                "pattern": { "type": "string", "minLength": 1, "description": "Ripgrep regex." },
+                "path": { "type": "string", "description": "File or recursive directory (default workspace root)." },
+                "case_insensitive": { "type": "boolean", "description": "Ignore case." },
+                "include_ignored": { "type": "boolean", "description": "Include hidden and ignored paths." },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 2000, "description": "Max rows including context." },
+                "invert": { "type": "boolean", "description": "Return non-matching lines." },
+                "context": { "type": "integer", "minimum": 0, "maximum": 2000, "description": "Lines of context on each side." },
+                "files_without_match": { "type": "boolean", "description": "List files with no match." },
+                "include": { "type": "string", "description": "File glob, e.g. '*.rs'." },
                 "text": { "type": "boolean", "description": "Search binary files as text." }
             },
             "required": ["pattern"],
@@ -5527,17 +5527,17 @@ impl agent::tools::Tool for RunCodeTool {
     }
 
     fn description(&self) -> String {
-        "Run one Python program over the workspace. Use it to batch reads, greps and filtering into one step; print only the compact result the next step needs.".to_string()
+        "Run Python in the workspace to batch reads, searches and filtering. Return a final expression.".to_string()
     }
 
     fn json_schema(&self) -> serde_json::Value {
         serde_json::json!({
             "type": "object",
             "properties": {
-                "code": { "type": "string", "description": "Python source, run inside the workspace; print only the evidence you need." },
-                "description": { "type": "string", "description": "Short summary of this program for the transcript." },
-                "capture_output": { "type": "boolean", "description": "With no final expression, use stdout as the result (valid JSON becomes structured)." },
-                "timeout_secs": { "type": "integer", "minimum": 1, "maximum": 600, "description": "Optional timeout; defaults to the shell timeout." }
+                "code": { "type": "string", "description": "Python source." },
+                "description": { "type": "string", "description": "Short program summary." },
+                "capture_output": { "type": "boolean", "description": "Use stdout as result if no final expression." },
+                "timeout_secs": { "type": "integer", "minimum": 1, "maximum": 600, "description": "Timeout in seconds." }
             },
             "required": ["code"],
             "additionalProperties": false
@@ -5919,13 +5919,13 @@ pub(crate) fn read_file_tool(
     let cursor: ReadCursor = Arc::new(Mutex::new(HashMap::new()));
     FunctionTool::new(
         "read_file",
-        "Read a UTF-8 text file. With only path it starts at line 1; after a partial read the same call continues from next_offset (offset=1 restarts). limit is at least 2048 lines; a smaller value is raised. Paths are workspace-relative or absolute inside the workspace; ignored paths are refused. Returns start_line, end_line, total_lines and next_offset (null when done).",
+        "Read a UTF-8 file. Path-only calls continue partial reads; offset=1 restarts. Returns next_offset or null when done. Minimum page: 2048 lines.",
         serde_json::json!({
             "type": "object",
             "properties": {
-                "path": { "type": "string", "description": "Path of the UTF-8 text file, relative to the workspace or absolute inside it." },
-                "offset": { "type": "integer", "minimum": 1, "description": "Optional 1-based starting line; defaults to 1. Pass the previous result's next_offset to continue." },
-                "limit": { "type": "integer", "minimum": 1, "description": "Maximum lines from offset; the minimum page is 2048 (a smaller value is raised). A cut window returns next_offset." }
+                "path": { "type": "string", "description": "Workspace file path." },
+                "offset": { "type": "integer", "minimum": 1, "description": "1-based starting line." },
+                "limit": { "type": "integer", "minimum": 1, "description": "Max lines (minimum page 2048)." }
             },
             "required": ["path"],
             "additionalProperties": false
@@ -6068,7 +6068,7 @@ pub(crate) fn read_files_tool(
 ) -> FunctionTool {
     FunctionTool::new(
         "read_files",
-        "Read up to 10 UTF-8 files in one call; each is permission-checked and returns its own start_line, end_line, total_lines and next_offset (null when done). Each page is at least 2048 lines; combined content is capped at 1 MiB; inspect each entry's error field.",
+        "Read up to 10 UTF-8 files. Each returns next_offset and errors. Pages start at 2048 lines; combined content is capped at 1 MiB.",
         serde_json::json!({
             "type": "object",
             "properties": {
@@ -6080,19 +6080,19 @@ pub(crate) fn read_files_tool(
                         "type": "string",
                         "minLength": 1,
                         "maxLength": 4096,
-                        "description": "A path relative to the workspace or absolute inside it."
+                        "description": "Workspace file path."
                     },
-                    "description": "One to ten distinct UTF-8 text file paths; results keep this order."
+                    "description": "Distinct file paths in result order."
                 },
                 "offset": {
                     "type": "integer",
                     "minimum": 1,
-                    "description": "Applied to every file; to continue a cut file, pass only its path and next_offset."
+                    "description": "1-based starting line for each file."
                 },
                 "limit": {
                     "type": "integer",
                     "minimum": 1,
-                    "description": "Maximum lines per file; the minimum page is 2048 (a smaller value is raised). A cut file returns next_offset."
+                    "description": "Max lines per file (minimum page 2048)."
                 }
             },
             "required": ["paths"],
@@ -7015,12 +7015,12 @@ fn write_file_tool(
 ) -> FunctionTool {
     FunctionTool::new(
         "write_file",
-        "Write a UTF-8 text file, creating parent directories. A path excluded by .bsh/.ignore is refused. The write is atomic and a byte-identical write is a no-op, so it cannot wake a build watcher for nothing.",
+        "Write a UTF-8 file, creating parents. Replaces the entire file atomically.",
         serde_json::json!({
             "type": "object",
             "properties": {
-                "path": { "type": "string", "description": "Destination path, relative to the workspace or absolute inside it." },
-                "content": { "type": "string", "description": "Complete UTF-8 contents; replaces the file. Prefer edit_file for a targeted change." }
+                "path": { "type": "string", "description": "Workspace destination path." },
+                "content": { "type": "string", "description": "Complete file contents." }
             },
             "required": ["path", "content"],
             "additionalProperties": false
@@ -7087,14 +7087,14 @@ fn edit_file_tool(
 ) -> FunctionTool {
     FunctionTool::new(
         "edit_file",
-        "Replace an exact string in one existing UTF-8 text file. Read it first and copy old_string verbatim, including indentation; add surrounding lines when the snippet may repeat. It must occur exactly once unless replace_all=true.",
+        "Replace exact text in an existing UTF-8 file. Read first. old_string must be unique unless replace_all=true.",
         serde_json::json!({
             "type": "object",
             "properties": {
-                "path": { "type": "string", "description": "Path of the existing UTF-8 file to edit, relative to the workspace or absolute inside it." },
-                "old_string": { "type": "string", "minLength": 1, "description": "Exact non-empty text to find; by default it must occur exactly once (add context to make it unique)." },
-                "new_string": { "type": "string", "description": "Replacement text; empty deletes the matched text." },
-                "replace_all": { "type": "boolean", "description": "Replace every occurrence of old_string." }
+                "path": { "type": "string", "description": "Workspace file path." },
+                "old_string": { "type": "string", "minLength": 1, "description": "Exact text to replace, including whitespace." },
+                "new_string": { "type": "string", "description": "Replacement text; empty deletes." },
+                "replace_all": { "type": "boolean", "description": "Replace all occurrences." }
             },
             "required": ["path", "old_string", "new_string"],
             "additionalProperties": false
@@ -7384,19 +7384,19 @@ fn sed_tool(
 ) -> FunctionTool {
     FunctionTool::new(
         "sed",
-        "Edit one workspace file with a sed program - use this instead of a `sed -i`/`perl -i` command through bash: this path is policy-checked, records the change, and keeps the original when the script fails. Pass sed's own command line in args, e.g. [\"-i.bak\",\"-E\",\"s/old/new/g\",\"file.txt\"], or the structured path/script fields. The program runs over a private copy, replacing by rename even when the script matched nothing, as sed -i does. GNU in-place output: the automatic print and p, P, =, l, F and s///p write to the file; e, r, R, w and W are refused. When the exact text is known and unique, edit_file is simpler; for a global or pattern-based change this is the tool.",
+        "Edit one workspace file with sed. Use args for sed CLI or path and script. Runs on a private copy; e, r, R, w, W commands are refused. Use edit_file for exact replacements.",
         serde_json::json!({
             "type": "object",
             "properties": {
-                "args": { "type": "array", "items": { "type": "string" }, "description": "sed's own command-line arguments, e.g. [\"-i.bak\",\"-E\",\"s/old/new/g\",\"file.txt\"]. Without -i the result is returned as content (a dry run); one input file." },
-                "path": { "type": "string", "description": "Existing text file to edit, inside the workspace. Structured alternative to args." },
-                "script": { "type": "string", "minLength": 1, "maxLength": 8192, "description": "One sed program, e.g. 's/old/new/g'; newlines/semicolons separate commands." },
-                "dry_run": { "type": "boolean", "description": "Return the resulting text without writing. Defaults to false." },
-                "extended": { "type": "boolean", "description": "POSIX extended regexes (sed -E). Defaults to false." },
-                "posix": { "type": "boolean", "description": "Disable GNU extensions (sed --posix). Defaults to false." },
-                "quiet": { "type": "boolean", "description": "Suppress automatic print (sed -n); p, P, =, l, F still write, so quiet + '/pat/p' filters to matching lines." },
-                "line_length": { "type": "integer", "minimum": 1, "maximum": 10000, "description": "Wrap column for l (sed -l). Defaults to 70." },
-                "backup_suffix": { "type": "string", "minLength": 1, "maxLength": 64, "description": "Keep the original at path + suffix (sed -iSUFFIX); no path separator." }
+                "args": { "type": "array", "items": { "type": "string" }, "description": "Sed CLI arguments for one file. Without -i, preview only." },
+                "path": { "type": "string", "description": "Workspace file path; alternative to args." },
+                "script": { "type": "string", "minLength": 1, "maxLength": 8192, "description": "Sed program, e.g. 's/old/new/g'." },
+                "dry_run": { "type": "boolean", "description": "Preview without writing." },
+                "extended": { "type": "boolean", "description": "Extended regexes (-E)." },
+                "posix": { "type": "boolean", "description": "Disable GNU extensions." },
+                "quiet": { "type": "boolean", "description": "Suppress automatic print (-n)." },
+                "line_length": { "type": "integer", "minimum": 1, "maximum": 10000, "description": "Wrap column for l (default 70)." },
+                "backup_suffix": { "type": "string", "minLength": 1, "maxLength": 64, "description": "Backup suffix appended to path." }
             },
             "additionalProperties": false
         }),
@@ -9838,11 +9838,12 @@ mod tests {
         let all_tools = built.agent.all_tools();
         let registered: std::collections::BTreeSet<&str> =
             all_tools.iter().map(|tool| tool.name.as_str()).collect();
-        for (tool, _) in agent::prompts::TOOL_GUIDANCE
+        let prompt = &built.agent.config().system_prompt;
+        for (tool, guidance) in agent::prompts::TOOL_GUIDANCE
             .iter()
             .chain(crate::prompts::TOOL_GUIDANCE.iter())
         {
-            if registered.contains(tool) {
+            if registered.contains(tool) && prompt.contains(guidance) {
                 assert!(
                     !withheld.contains(tool),
                     "the prompt names {tool}, so the request must carry it"
@@ -9963,16 +9964,36 @@ mod tests {
         );
     }
 
-    /// The measured saving is the request, not a tool count: tools bytes and
-    /// the complete composition are priced before and after the intent scope.
+    /// Keep the ordinary advertisement compact while preserving discovery.
+    #[test]
+    fn model_tool_schema_cost_stays_bounded() {
+        let built = build(&bare());
+        let tools = built.agent.model_tools();
+        let bytes: usize = tools.iter().map(react::llm::LlmTool::schema_bytes).sum();
+        assert!(bytes < 8_000, "initial tool definitions cost {bytes} bytes");
+        assert!(tools.iter().any(|tool| tool.name == "find_tool"));
+        assert!(tools.iter().any(|tool| tool.name == "read_file"));
+        assert!(!tools.iter().any(|tool| tool.name == "codel"));
+        assert!(
+            built
+                .agent
+                .all_tools()
+                .iter()
+                .any(|tool| tool.name == "codel")
+        );
+        eprintln!(
+            "initial tool definitions: {bytes} bytes across {} tools",
+            tools.len()
+        );
+    }
+
     #[test]
     fn intent_scope_reports_its_request_saving() {
         let built = build(&bare());
         let input = react::llm::Content::text("hello 8888");
         let system = Some(built.agent.config().system_prompt.as_str());
-        // The historical request: an unclassified build admits its broad array
-        // (policy-withheld tools out, find_tool in).
-        let before_tools = built.agent.model_tools();
+        // Price the full registry against the actual scoped advertisement.
+        let before_tools = built.agent.all_tools();
         let before = react::telemetry::RequestComposition::measure(
             system,
             &before_tools,
@@ -14131,8 +14152,8 @@ verdict := {"allow": false, "rule": "no-secret-reads", "reason": "secrets are no
         let registry = built.agent.registry().expect("registry");
         let description = registry.get("sed").expect("the sed tool").description();
         assert!(
-            description.contains("instead of a `sed -i`/`perl -i` command through bash"),
-            "the tool says which shell habit it replaces: {description}"
+            description.contains("private copy") && description.contains("edit_file"),
+            "the tool describes its edit behavior and exact-replacement alternative: {description}"
         );
 
         let dry = registry
