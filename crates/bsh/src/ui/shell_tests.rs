@@ -4054,7 +4054,7 @@ fn rail_tick_click_scrolls_the_transcript(cx: &mut TestAppContext) {
         .expect("the clicked mark's bar");
     assert_eq!(
         bar.size.width,
-        px(16.0),
+        px(22.0),
         "the hovered mark expands while the pointer remains on it"
     );
 
@@ -15841,9 +15841,27 @@ fn the_automation_rail_label_resolves_in_both_locales() {
     );
 }
 
-/// The rail preview's budgets, from `turn-navigation.js`: parts join with a
-/// space, every whitespace run collapses, and anything past the limit is
-/// clipped with a trailing ellipsis.
+#[test]
+fn the_hover_wave_reaches_four_neighbors_on_each_side() {
+    use crate::ui::transcript::turn_tick_width;
+    for distance in 1..=4 {
+        let left = turn_tick_width(Some(12), 12 - distance);
+        let right = turn_tick_width(Some(12), 12 + distance);
+        assert_eq!(left, right);
+        assert!(left > 8.0);
+    }
+    assert_eq!(turn_tick_width(Some(12), 17), 8.0);
+    assert_eq!(turn_tick_width(None, 12), 8.0);
+    assert_eq!(
+        (1..=4)
+            .filter(|turn| turn_tick_width(Some(0), *turn) > 8.0)
+            .count(),
+        4
+    );
+}
+
+/// Parts join with a space and are clipped with an ellipsis at the budget.
+/// Parts join with a space, collapse whitespace and clip with an ellipsis.
 #[test]
 fn the_rail_preview_budgets_match_the_reference() {
     let capped = crate::ui::transcript::rail_preview;
@@ -15918,9 +15936,9 @@ fn the_rail_preview_opens_on_hover(cx: &mut TestAppContext) {
     );
     cx.update(|window, cx| window.draw(cx).clear(cx));
     for (bar, width) in [
-        ("turn-bar-0", 16.0),
-        ("turn-bar-1", 32.0 / 3.0),
-        ("turn-bar-2", 22.0 / 3.0),
+        ("turn-bar-0", 22.0),
+        ("turn-bar-1", 20.0),
+        ("turn-bar-2", 18.0),
     ] {
         let actual = f32::from(cx.debug_bounds(bar).unwrap().size.width);
         assert!((actual - width).abs() < 0.5, "{bar}: {actual} vs {width}");
@@ -18187,7 +18205,7 @@ fn cmd_k_filters_the_settings_rail_by_subtitle(cx: &mut TestAppContext) {
     });
 }
 
-/// The settings rail draws every `NAV` cell - eight, and no ninth - and the
+/// The settings rail draws every `NAV` cell and the
 /// About block is General's own last row group, not a cell.
 #[gpui::test]
 fn the_settings_rail_draws_every_nav_cell_and_about_lives_in_general(cx: &mut TestAppContext) {
@@ -18208,12 +18226,13 @@ fn the_settings_rail_draws_every_nav_cell_and_about_lives_in_general(cx: &mut Te
         "set-nav-5",
         "set-nav-6",
         "set-nav-7",
+        "set-nav-8",
     ] {
         assert!(cx.debug_bounds(cell).is_some(), "{cell} draws");
     }
     assert!(
-        cx.debug_bounds("set-nav-8").is_none(),
-        "the rail is eight cells: the reference's five plus the Vault, Web search and Agent loop"
+        cx.debug_bounds("set-nav-9").is_none(),
+        "the rail ends after the Decision cell"
     );
     cx.update(|_window, cx| {
         let shell = harness.read(cx).shell.clone();

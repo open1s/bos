@@ -1302,6 +1302,13 @@ fn rail_marks_window(count: usize, top: f32, view: f32, overflow: bool) -> (usiz
     (first, end.min(count).max(first))
 }
 
+pub(crate) fn turn_tick_width(hover: Option<usize>, turn: usize) -> f32 {
+    match hover.map(|current| current.abs_diff(turn)) {
+        Some(distance @ 0..=4) => 22.0 - 2.0 * distance as f32,
+        _ => 8.0,
+    }
+}
+
 /// Push the run of culled rows accumulated so far as one spacer.
 fn flush_run(children: &mut Vec<AnyElement>, height: &mut f32, rows: &mut usize) {
     if *rows > 0 {
@@ -1759,12 +1766,7 @@ impl Shell {
                 }
                 for (turn, index) in turns.iter().enumerate().take(rail_end).skip(rail_first) {
                     let on = self.rail_over_tick.or(active) == Some(turn);
-                    let width = match self.rail_over_tick.map(|current| current.abs_diff(turn)) {
-                        Some(0) => 18.0,
-                        Some(1) => 12.0,
-                        Some(2) => 10.0,
-                        _ => 8.0,
-                    };
+                    let width = turn_tick_width(self.rail_over_tick, turn);
                     let row = *index + 1;
                     let is_last = turn == last_ordinal;
                     marks.push(
