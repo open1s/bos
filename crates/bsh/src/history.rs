@@ -5276,6 +5276,7 @@ mod tests {
             images: vec!["data:image/png;base64,AAA".to_string()],
             error: Some("failed".to_string()),
             meta: Some(MessageMeta {
+                bookmarked: true,
                 marker: Some(LogMarker {
                     kind: "goal".to_string(),
                     at: 3,
@@ -5335,6 +5336,7 @@ mod tests {
             "the call's start time rides the tools JSON"
         );
         let actual = read.meta.as_ref().expect("the meta block");
+        assert!(actual.bookmarked);
         assert_eq!(actual.feedback, Some("good".to_string()));
         assert!(actual.cancelled);
         let marker = actual.marker.as_ref().expect("the marker");

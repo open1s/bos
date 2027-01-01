@@ -699,6 +699,8 @@ pub(crate) struct Shell {
     pub(crate) settings_scroll: ScrollHandle,
     /// The turn whose mark the pointer is over, which opens its preview card.
     pub(crate) rail_hover: Option<usize>,
+    pub(crate) rail_over_tick: Option<usize>,
+    pub(crate) rail_over_preview: Option<usize>,
     /// The message whose copy control last copied, for the check mark.
     pub(crate) copied_message: Option<usize>,
     /// Where the pointer went down inside the transcript, for copy-on-selection.
@@ -2238,7 +2240,9 @@ impl Shell {
             side_focus: cx.focus_handle(),
             rail_scroll: ScrollHandle::new(),
             settings_scroll: ScrollHandle::new(),
-            rail_hover: Some(58),
+            rail_hover: None,
+            rail_over_tick: None,
+            rail_over_preview: None,
             copied_message: None,
             selection_start: None,
             changes_open: std::collections::HashSet::new(),
@@ -7128,6 +7132,8 @@ impl Shell {
         self.maybe_compact_history(cx);
         self.renaming_session = None;
         self.rail_hover = None;
+        self.rail_over_tick = None;
+        self.rail_over_preview = None;
         cx.notify();
     }
 
@@ -7530,6 +7536,8 @@ impl Render for Shell {
             self.audit_search
                 .update(cx, |input, cx| input.set_value("", window, cx));
             self.rail_hover = None;
+            self.rail_over_tick = None;
+            self.rail_over_preview = None;
             self.rail_active = None;
             self.rail_pinned = None;
             self.pending_jump = None;

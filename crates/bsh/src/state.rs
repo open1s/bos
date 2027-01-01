@@ -4282,6 +4282,17 @@ impl AppState {
         self.save_session(id);
     }
 
+    pub(crate) fn toggle_turn_bookmark(&mut self, id: &str, index: usize) {
+        if let Some(session) = self.store.session_mut(id)
+            && let Some(message) = session.messages.get_mut(index)
+            && message.role == crate::model::Role::User
+        {
+            let meta = message.meta.get_or_insert_with(MessageMeta::default);
+            meta.bookmarked = !meta.bookmarked;
+            self.save_session(id);
+        }
+    }
+
     /// Delete one message and everything after it.
     pub(crate) fn truncate_from(&mut self, id: &str, index: usize) {
         if let Some(session) = self.store.session_mut(id) {

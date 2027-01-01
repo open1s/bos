@@ -324,6 +324,8 @@ pub(crate) fn as_millis(at: u64) -> u64 {
 /// The reader's own notes about one message, and what it cost or took.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(crate) struct MessageMeta {
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub(crate) bookmarked: bool,
     /// A goal transition to draw above this turn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) marker: Option<LogMarker>,

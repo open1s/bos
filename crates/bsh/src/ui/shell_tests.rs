@@ -3360,9 +3360,9 @@ fn the_transcript_takes_the_measured_chrome(cx: &mut TestAppContext) {
         .expect("the rail track renders");
 
     let idle = cx
-        .debug_bounds("turn-tick-58")
+        .debug_bounds("turn-tick-55")
         .expect("an idle tick renders");
-    let bar = cx.debug_bounds("turn-bar-58").expect("its bar renders");
+    let bar = cx.debug_bounds("turn-bar-55").expect("its bar renders");
     let last_tick = cx
         .debug_bounds("turn-tick-59")
         .expect("the last tick renders");
@@ -3373,7 +3373,11 @@ fn the_transcript_takes_the_measured_chrome(cx: &mut TestAppContext) {
         px(420.0),
         "the measured rail is capped at min(band - 64, 420)"
     );
-    assert_eq!(idle.size.width, px(28.0), "a mark spans the 28px frame");
+    assert_eq!(
+        idle.size.width,
+        px(crate::theme::TURN_RAIL_W),
+        "a mark spans the rail frame"
+    );
     assert_eq!(idle.size.height, px(10.0), "a mark slot is 10 tall");
     assert_eq!(
         last_tick.size.height,
@@ -3385,25 +3389,12 @@ fn the_transcript_takes_the_measured_chrome(cx: &mut TestAppContext) {
         transcript.origin.x + transcript.size.width - px(12.0),
         "the frame sits 12px off the transcript's right edge"
     );
-    assert_eq!(bar.size.width, px(12.0), "an idle mark is scaleX(.6)");
-    let mut full = 0;
-    for turn in 0..60 {
-        // `debug_bounds` wants a borrowed selector, so leak the label like the
-        // tick-click test does; a test never cares about 60 short strings.
-        let selector: &str = Box::leak(format!("turn-bar-{turn}").into_boxed_str());
-        if cx
-            .debug_bounds(selector)
-            .is_some_and(|bounds| bounds.size.width == px(20.0))
-        {
-            full += 1;
-        }
-    }
-    assert_eq!(full, 1, "exactly one mark is drawn at scaleX(1)");
+    assert_eq!(bar.size.width, px(8.0), "a distant mark stays short");
     assert_eq!(last_tick.size.height, px(10.0));
     assert_eq!(
         last_bar.size.width,
-        px(20.0),
-        "and the newest mark is the live one at the tail"
+        px(8.0),
+        "the live mark has the same length as the other idle marks"
     );
     // The first turn is far above the tail, so the WINDOWED transcript keeps it
     // as a spacer until it is scrolled to. Scroll there and read the bubble.
@@ -4063,8 +4054,8 @@ fn rail_tick_click_scrolls_the_transcript(cx: &mut TestAppContext) {
         .expect("the clicked mark's bar");
     assert_eq!(
         bar.size.width,
-        px(20.0),
-        "the clicked mark stays long even when the jump clamps at the end"
+        px(48.0),
+        "the hovered mark expands while the pointer remains on it"
     );
 
     let last: &str = Box::leak(String::from("turn-tick-29").into_boxed_str());
@@ -15886,9 +15877,7 @@ fn the_rail_preview_budgets_match_the_reference() {
     );
 }
 
-/// The rail's hover preview, from the reference's `TurnNavigator`: the pointer
-/// opens a card that tracks the mark, drawn `min(300px, container - 120px)` wide
-/// and 100px tall, hanging 10px off the frame (`right: calc(100% + 10px)`).
+/// The right-side rail opens its preview to the left of the marks.
 #[gpui::test]
 fn the_rail_preview_opens_on_hover(cx: &mut TestAppContext) {
     init_test_app(cx);
@@ -15918,6 +15907,9 @@ fn the_rail_preview_opens_on_hover(cx: &mut TestAppContext) {
         cx.debug_bounds("turn-preview").is_none(),
         "the card waits for the pointer"
     );
+    for bar in ["turn-bar-0", "turn-bar-1", "turn-bar-2"] {
+        assert_eq!(cx.debug_bounds(bar).unwrap().size.width, px(8.0));
+    }
 
     cx.simulate_mouse_move(
         first.center(),
@@ -15925,21 +15917,52 @@ fn the_rail_preview_opens_on_hover(cx: &mut TestAppContext) {
         Modifiers::default(),
     );
     cx.update(|window, cx| window.draw(cx).clear(cx));
+    for (bar, width) in [
+        ("turn-bar-0", 48.0),
+        ("turn-bar-1", 32.0),
+        ("turn-bar-2", 22.0),
+    ] {
+        assert_eq!(cx.debug_bounds(bar).unwrap().size.width, px(width));
+    }
     let card = cx
         .debug_bounds("turn-preview")
         .expect("the hover opens the card");
     let frame = cx.debug_bounds("turn-rail-frame").expect("its frame");
     assert_eq!(
         card.size.width,
-        px(300.0),
-        "min(300px, 100cqw - 120px) at this width"
+        px(crate::theme::TURN_PREVIEW_W),
+        "the preview has the updated card width"
     );
-    assert!(card.size.height <= px(100.0), "the card caps at 100");
+    assert!(card.size.height <= px(crate::theme::TURN_PREVIEW_H));
     assert_eq!(
         card.origin.x + card.size.width,
         frame.origin.x - px(10.0),
         "right: calc(100% + 10px)"
     );
+    let bookmark = cx.debug_bounds("turn-preview-bookmark").expect("bookmark");
+    cx.simulate_mouse_move(
+        bookmark.center(),
+        None::<gpui_kit::MouseButton>,
+        Modifiers::default(),
+    );
+    cx.run_until_parked();
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(300));
+    cx.run_until_parked();
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(cx.debug_bounds("turn-preview").is_some());
+    for bar in ["turn-bar-0", "turn-bar-1", "turn-bar-2"] {
+        assert_eq!(cx.debug_bounds(bar).unwrap().size.width, px(8.0));
+    }
+    cx.simulate_click(bookmark.center(), Modifiers::default());
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let shell = cx.update(|_, cx| _harness.read(cx).shell.clone());
+    assert!(cx.update(|_, cx| {
+        shell.read(cx).state.active_session().unwrap().messages[0]
+            .meta
+            .as_ref()
+            .is_some_and(|meta| meta.bookmarked)
+    }));
 
     let last = cx.debug_bounds("turn-tick-2").expect("the newest mark");
     cx.simulate_mouse_move(
@@ -15951,11 +15974,11 @@ fn the_rail_preview_opens_on_hover(cx: &mut TestAppContext) {
     let newest = cx
         .debug_bounds("turn-preview")
         .expect("the newest mark previews");
-    assert_eq!(newest.size.width, px(300.0), "drawn like every other card");
+    assert_eq!(newest.size.width, px(crate::theme::TURN_PREVIEW_W));
     assert!(
-        newest.origin.y >= frame.origin.y
-            && newest.origin.y + newest.size.height <= frame.origin.y + frame.size.height,
-        "and kept inside the frame by the clamp"
+        newest.origin.y < frame.origin.y + frame.size.height
+            && newest.origin.y + newest.size.height > frame.origin.y,
+        "the preview stays aligned with its mark"
     );
 
     cx.simulate_mouse_move(
@@ -15963,11 +15986,18 @@ fn the_rail_preview_opens_on_hover(cx: &mut TestAppContext) {
         None::<gpui_kit::MouseButton>,
         Modifiers::default(),
     );
+    cx.run_until_parked();
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(300));
+    cx.run_until_parked();
     cx.update(|window, cx| window.draw(cx).clear(cx));
     assert!(
         cx.debug_bounds("turn-preview").is_none(),
         "leaving the mark closes the card"
     );
+    for bar in ["turn-bar-0", "turn-bar-1", "turn-bar-2"] {
+        assert_eq!(cx.debug_bounds(bar).unwrap().size.width, px(8.0));
+    }
 }
 
 /// `if (items.length < 2) return null`: a lone turn draws no rail.

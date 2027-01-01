@@ -1765,6 +1765,8 @@ impl Store {
             && a.reasoning == b.reasoning
             && a.error == b.error
             && a.steering == b.steering
+            && a.meta.as_ref().is_some_and(|meta| meta.bookmarked)
+                == b.meta.as_ref().is_some_and(|meta| meta.bookmarked)
             && a.tools.len() == b.tools.len()
             && a.tools.iter().zip(&b.tools).all(|(left, right)| {
                 left.name == right.name && left.args == right.args && left.output == right.output
@@ -2533,6 +2535,41 @@ pub(crate) fn sort_rows(rows: &mut Vec<&Session>, sort: SessionSort) {
 mod tests {
     use super::{SessionSort, sort_rows};
     use crate::model::Session;
+
+    #[test]
+    fn a_bookmark_edit_survives_reopening_the_transcript() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = super::Store::open_at(dir.path().to_path_buf());
+        let mut session = Session::new("workspace", "bookmarks");
+        session
+            .messages
+            .push(crate::model::ChatMessage::user("hello"));
+        store.save(&session).unwrap();
+        session.messages[0]
+            .meta
+            .get_or_insert_with(Default::default)
+            .bookmarked = true;
+        store.save(&session).unwrap();
+        let mut reopened = super::Store::open_at(dir.path().to_path_buf());
+        reopened.rehydrate(&session.id);
+        assert!(
+            reopened.session(&session.id).unwrap().messages[0]
+                .meta
+                .as_ref()
+                .unwrap()
+                .bookmarked
+        );
+        session.messages[0].meta.as_mut().unwrap().bookmarked = false;
+        store.save(&session).unwrap();
+        let mut reopened = super::Store::open_at(dir.path().to_path_buf());
+        reopened.rehydrate(&session.id);
+        assert!(
+            !reopened.session(&session.id).unwrap().messages[0]
+                .meta
+                .as_ref()
+                .is_some_and(|meta| meta.bookmarked)
+        );
+    }
 
     /// A session carrying only what the view options read.
     fn row(title: &str, created: u64, updated: u64) -> Session {

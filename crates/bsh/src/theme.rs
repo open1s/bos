@@ -265,26 +265,21 @@ pub(crate) const RADIUS_SM: f32 = 8.0;
 pub(crate) const RADIUS_XL: f32 = 20.0;
 
 /// The turn rail's geometry, from `TurnNavigator`: a 10px mark pitch
-/// (`TURN_SPACING_PX`), a 6px inset at each end (`RAIL_INSET_PX`), a 28px frame
-/// parked 12px off the transcript's right edge and capped at 420.
+/// A 6px inset at each end, a right-aligned 52px frame parked 12px off the
+/// transcript's right edge, and a height capped at 420px.
 pub(crate) const TURN_PITCH: f32 = 10.0;
 pub(crate) const TURN_RAIL_INSET: f32 = 6.0;
-pub(crate) const TURN_RAIL_W: f32 = 28.0;
+pub(crate) const TURN_RAIL_W: f32 = 52.0;
 pub(crate) const TURN_RAIL_RIGHT: f32 = 12.0;
 pub(crate) const TURN_RAIL_MAX_H: f32 = 420.0;
 /// The container width under which the rail hides
 /// (`@container (width <= 900px) { .frame { display: none } }`).
 pub(crate) const TURN_RAIL_MIN_CONTAINER: f32 = 900.0;
-/// The rail's preview card: a 100px cap (`--turn-preview-height`), a
-/// `min(300px, 100cqw - 120px)` width and a 10px gap from the frame
-/// (`right: calc(100% + 10px)`).
-pub(crate) const TURN_PREVIEW_H: f32 = 100.0;
-pub(crate) const TURN_PREVIEW_W: f32 = 300.0;
+pub(crate) const TURN_PREVIEW_H: f32 = 200.0;
+pub(crate) const TURN_PREVIEW_W: f32 = 600.0;
 pub(crate) const TURN_PREVIEW_GAP: f32 = 10.0;
-/// The preview's two text budgets (`PROMPT_PREVIEW_LIMIT`,
-/// `RESPONSE_PREVIEW_LIMIT` in `turn-navigation.js`).
-pub(crate) const TURN_PREVIEW_PROMPT: usize = 50;
-pub(crate) const TURN_PREVIEW_RESPONSE: usize = 120;
+pub(crate) const TURN_PREVIEW_PROMPT: usize = 100;
+pub(crate) const TURN_PREVIEW_RESPONSE: usize = 240;
 
 /// The stat pills under the composer, from `StatsPills.module.css`: a 12px row
 /// gap, a 1/8 padded pill at a 999px radius, a 14px glyph and a 6px inner gap.

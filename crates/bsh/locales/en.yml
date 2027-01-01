@@ -269,6 +269,8 @@
 # The rail preview card's fallback first line, measured from the reference's
 # `chat.turnNavigation.turn` ("Turn {turn}" / "第 {turn} 轮").
 "chat.railTurn": "Turn {turn}"
+"chat.bookmarkTurn": "Bookmark turn"
+"chat.removeTurnBookmark": "Remove turn bookmark"
 "msg.regenerate": "Regenerate"
 "msg.delete": "Delete"
 "msg.good": "Good response"

@@ -1758,16 +1758,19 @@ impl Shell {
                     );
                 }
                 for (turn, index) in turns.iter().enumerate().take(rail_end).skip(rail_first) {
-                    let on = active == Some(turn);
+                    let on = self.rail_over_tick.or(active) == Some(turn);
+                    let width = match self.rail_over_tick.map(|current| current.abs_diff(turn)) {
+                        Some(0) => 48.0,
+                        Some(1) => 32.0,
+                        Some(2) => 22.0,
+                        _ => 8.0,
+                    };
                     let row = *index + 1;
-                    let group = SharedString::from(format!("turn-{turn}"));
-                    let bar_group = group.clone();
                     let is_last = turn == last_ordinal;
                     marks.push(
                         div()
                             .debug_selector(|| format!("turn-tick-{turn}"))
                             .id(SharedString::from(format!("turn-tick-{turn}")))
-                            .group(group)
                             .flex_shrink_0()
                             .w(px(theme::TURN_RAIL_W))
                             .h(px(theme::TURN_PITCH))
@@ -1778,8 +1781,13 @@ impl Shell {
                             .on_hover(cx.listener(move |this, hovered: &bool, _window, cx| {
                                 if *hovered {
                                     this.rail_hover = Some(turn);
-                                } else if this.rail_hover == Some(turn) {
-                                    this.rail_hover = None;
+                                    this.rail_over_tick = Some(turn);
+                                    this.rail_over_preview = None;
+                                } else {
+                                    if this.rail_over_tick == Some(turn) {
+                                        this.rail_over_tick = None;
+                                    }
+                                    this.dismiss_rail_preview_later(turn, cx);
                                 }
                                 cx.notify();
                             }))
@@ -1787,18 +1795,13 @@ impl Shell {
                                 div()
                                     .debug_selector(|| format!("turn-bar-{turn}"))
                                     .h(px(2.0))
-                                    .w(px(if on { 20.0 } else { 12.0 }))
+                                    .w(px(width))
                                     .rounded(px(2.0))
                                     .bg(rgb(if on {
                                         theme::solid_fill()
                                     } else {
                                         theme::border()
-                                    }))
-                                    .when(!on, |bar| {
-                                        bar.group_hover(bar_group, |s| {
-                                            s.w(px(18.0)).bg(rgb(theme::faint()))
-                                        })
-                                    }),
+                                    })),
                             )
                             .on_click(cx.listener(move |this, _event, _window, cx| {
                                 this.rail_pinned = Some(turn);
@@ -1828,7 +1831,7 @@ impl Shell {
                 + theme::TURN_PITCH * ordinal as f32
                 + theme::TURN_PITCH / 2.0
                 + offset;
-            Some((turn, centre))
+            Some((ordinal, turn, centre))
         });
         let frame = div()
             .debug_selector(|| "turn-rail-frame".to_string())
@@ -1837,7 +1840,9 @@ impl Shell {
             .flex()
             .flex_col()
             .child(track)
-            .children(preview.map(|(turn, centre)| self.turn_preview(turn, centre, frame_h)));
+            .children(preview.map(|(ordinal, turn, centre)| {
+                self.turn_preview(ordinal, turn, centre, frame_h, cx)
+            }));
         // A single turn has nothing to navigate between, and the reference hides
         // the whole frame under 900px of conversation width.
         let rail = (turns.len() >= 2 && !narrow).then(|| {
@@ -1928,53 +1933,160 @@ impl Shell {
             .into_any_element()
     }
 
-    /// The rail's hover preview card, from `TurnNavigator .preview`: at most
-    /// `min(300px, container - 120px)` wide and 100px tall, filled with
-    /// `bg-layer-1` under `elevation-panel`, holding a one-line 13px/20px strong
-    /// prompt over up to three 12px/18px label-caption response lines.
-    fn turn_preview(&self, turn: usize, centre: f32, frame_h: f32) -> AnyElement {
+    fn dismiss_rail_preview_later(&self, ordinal: usize, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(250))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.rail_hover == Some(ordinal)
+                    && this.rail_over_tick != Some(ordinal)
+                    && this.rail_over_preview != Some(ordinal)
+                {
+                    this.rail_hover = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn turn_preview(
+        &self,
+        ordinal: usize,
+        turn: usize,
+        centre: f32,
+        frame_h: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let (prompt, response) = self.turn_preview_texts(turn);
         let prompt = if prompt.is_empty() {
             self.state
                 .lang
                 .tr("chat.railTurn")
-                .replace("{turn}", &turn.to_string())
+                .replace("{turn}", &(ordinal + 1).to_string())
         } else {
             prompt
         };
-        // `top: clamp(0px, calc(var(--turn-preview-center) - 50px), calc(100% - 100px))`
-        let top = (centre - theme::TURN_PREVIEW_H / 2.0)
-            .clamp(0.0, (frame_h - theme::TURN_PREVIEW_H).max(0.0));
-        let width = theme::TURN_PREVIEW_W;
+        let bookmarked = self
+            .state
+            .active_session()
+            .and_then(|session| session.messages.get(turn))
+            .and_then(|message| message.meta.as_ref())
+            .is_some_and(|meta| meta.bookmarked);
+        let height = if response.is_empty() {
+            60.0
+        } else {
+            theme::TURN_PREVIEW_H
+        };
+        let top = if frame_h < height {
+            centre - height / 2.0
+        } else {
+            (centre - height / 2.0).clamp(0.0, frame_h - height)
+        };
+        let label = self.state.lang.tr(if bookmarked {
+            "chat.removeTurnBookmark"
+        } else {
+            "chat.bookmarkTurn"
+        });
         div()
             .debug_selector(|| "turn-preview".to_string())
             .id("turn-preview")
             .absolute()
             .top(px(top))
-            // `right: calc(100% + 10px)`
             .right(px(theme::TURN_RAIL_W + theme::TURN_PREVIEW_GAP))
-            .w(px(width))
-            .max_h(px(theme::TURN_PREVIEW_H))
-            .overflow_hidden()
-            .rounded(px(theme::RADIUS_LG))
+            .w(px(theme::TURN_PREVIEW_W))
+            .h(px(height))
+            .rounded(px(20.0))
+            .border_1()
+            .border_color(rgb(theme::border_soft()))
             .bg(rgb(theme::page()))
             .shadow_lg()
-            .px(px(12.0))
-            .py(px(10.0))
+            .px(px(16.0))
+            .py(px(14.0))
+            .overflow_hidden()
+            .occlude()
+            .on_hover(cx.listener(move |this, hovered: &bool, _window, cx| {
+                if *hovered {
+                    this.rail_over_preview = Some(ordinal);
+                } else {
+                    if this.rail_over_preview == Some(ordinal) {
+                        this.rail_over_preview = None;
+                    }
+                    this.dismiss_rail_preview_later(ordinal, cx);
+                }
+            }))
             .child(
-                txt(prompt, 13.0, theme::text())
-                    .font_weight(FontWeight::MEDIUM)
-                    .line_height(px(20.0))
-                    .max_h(px(20.0))
-                    .overflow_hidden(),
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div().flex_1().min_w_0().child(
+                            txt(prompt, 16.0, theme::text())
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .line_height(px(24.0))
+                                .whitespace_nowrap()
+                                .text_ellipsis(),
+                        ),
+                    )
+                    .when(self.state.subagent.is_none(), |row| {
+                        row.child(
+                            div()
+                                .id("turn-preview-bookmark")
+                                .debug_selector(|| "turn-preview-bookmark".to_string())
+                                .flex_none()
+                                .w(px(28.0))
+                                .h(px(28.0))
+                                .rounded(px(8.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .hover(|style| style.bg(rgb(theme::hover())))
+                                .child(icon(
+                                    if bookmarked {
+                                        IconName::BookmarkCheck
+                                    } else {
+                                        IconName::Bookmark
+                                    },
+                                    18.0,
+                                    if bookmarked {
+                                        theme::accent()
+                                    } else {
+                                        theme::faint()
+                                    },
+                                ))
+                                .tooltip(move |window, cx| {
+                                    Tooltip::new(label.clone()).build(window, cx)
+                                })
+                                .on_click(cx.listener(move |this, _event, _window, cx| {
+                                    if this.state.subagent.is_none()
+                                        && let Some(id) = this.state.active_id.clone()
+                                    {
+                                        this.state.toggle_turn_bookmark(&id, turn);
+                                        cx.notify();
+                                    }
+                                })),
+                        )
+                    }),
             )
             .when(!response.is_empty(), |card| {
                 card.child(
-                    txt(response, 12.0, theme::faint())
-                        .line_height(px(18.0))
-                        .max_h(px(54.0))
-                        .mt(px(4.0))
-                        .overflow_hidden(),
+                    div()
+                        .mt(px(8.0))
+                        .flex()
+                        .items_start()
+                        .gap(px(10.0))
+                        .child(txt("•", 16.0, theme::faint()).line_height(px(24.0)))
+                        .child(
+                            div().flex_1().min_w_0().child(
+                                txt(response, 16.0, theme::faint())
+                                    .line_height(px(24.0))
+                                    .max_h(px(120.0))
+                                    .overflow_hidden(),
+                            ),
+                        ),
                 )
             })
             .into_any_element()

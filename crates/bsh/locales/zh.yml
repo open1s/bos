@@ -267,6 +267,8 @@
 "chat.closeImage": "关闭预览"
 "chat.imageUnavailable": "图片不可用"
 "chat.railTurn": "第 {turn} 轮"
+"chat.bookmarkTurn": "收藏此轮"
+"chat.removeTurnBookmark": "取消收藏此轮"
 "msg.regenerate": "重新生成"
 "msg.delete": "删除"
 "msg.good": "回答不错"
