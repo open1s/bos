@@ -809,7 +809,7 @@ pub fn builtin_contracts() -> Vec<DecisionContract> {
                 criterion: "target_fit".into(),
                 description: "How suited the trusted target is to the task.".into(),
             }],
-            policy: choice_policy(false, ErrorCost::Medium),
+            policy: choice_policy(true, ErrorCost::Medium),
         },
         DecisionContract {
             id: DecisionContractId::new("loop.progress").expect("valid id"),

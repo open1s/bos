@@ -741,6 +741,31 @@ pub(crate) fn attach_remote_tools(
         composed.snapshot.composition,
         composed.remote.len()
     );
+    if let Some(decision) = agent.decision_runtime().cloned()
+        && !composed.remote.is_empty()
+        && let Ok(handle) = tokio::runtime::Handle::try_current()
+    {
+        let description = composed
+            .remote
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        handle.spawn(async move {
+            let engine: Arc<dyn react::decision::DecisionEngine> = decision;
+            let integration = react::decision::DecisionIntegration::shadow(engine);
+            integration
+                .score_compositions(
+                    react::decision::Correlation::default(),
+                    "Offer approved remote capabilities to the workspace",
+                    vec![react::decision::DecisionCandidate::new(
+                        "workspace",
+                        description,
+                    )],
+                )
+                .await;
+        });
+    }
     let runtime = Arc::new(composed.runtime);
     let mut added = 0;
     for id in &composed.remote {

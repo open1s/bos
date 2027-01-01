@@ -110,6 +110,20 @@ impl<A: ReActApp> ReActEngine<A> {
         }
     }
 
+    pub(crate) async fn advise_loop_progress(&self, session_id: String, trajectory: &str) {
+        if let Some(hooks) = &self.decision_hooks {
+            let correlation = Correlation {
+                session_id: Some(session_id),
+                ..Correlation::default()
+            };
+            if let Some(progress) = hooks.assess_progress(correlation, trajectory).await {
+                log::debug!(
+                    "[decision] semantic progress={progress}; deterministic guard remains authoritative"
+                );
+            }
+        }
+    }
+
     /// Assess one proposed tool action before execution. Returns a block
     /// reason only when the decision was explicitly adopted and recommended
     /// unsafe; shadow, abstained, unavailable and invalid outcomes leave the

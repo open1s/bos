@@ -17,11 +17,19 @@ use serde_json::{Value, json};
 /// One federation tool, selected by name.
 pub(crate) struct FederationTool {
     name: &'static str,
+    decision: Option<std::sync::Arc<react::decision::DecisionRuntime>>,
 }
 
 impl FederationTool {
     /// The full bundle, in the order the model sees it.
+    #[cfg(test)]
     pub(crate) fn bundle() -> Vec<Self> {
+        Self::bundle_with_decision(None)
+    }
+
+    pub(crate) fn bundle_with_decision(
+        decision: Option<std::sync::Arc<react::decision::DecisionRuntime>>,
+    ) -> Vec<Self> {
         [
             "status",
             "peers",
@@ -34,6 +42,7 @@ impl FederationTool {
         ]
         .into_iter()
         .map(|name| Self {
+            decision: decision.clone(),
             name: match name {
                 "status" => "poll_federation_status",
                 "peers" => "list_federation_peers",
@@ -455,7 +464,7 @@ fn enrolled_peers() -> Result<Vec<(NodeId, Option<String>)>, ToolError> {
     let own = runtime.node_id();
     Ok(store
         .iter()
-        .filter(|peer| matches!(peer.state, federation::TrustState::Trusted))
+        .filter(|peer| peer.enrolled(unix_ms()))
         .filter(|peer| &peer.node != own)
         .map(|peer| (peer.node.clone(), peer.note.clone()))
         .collect())
@@ -692,12 +701,118 @@ impl FederationTool {
                 Ok(json!({ "peers": peers }))
             }
             "spawn_federation_delegation" => {
-                let target = target(input)?;
                 let objective = string(input, "objective")?;
+                let wait = wait_ms(input, 20_000, 60_000);
+                let deadline = unix_ms().saturating_add(wait.saturating_add(5_000).max(30_000));
+                let mut selected_target = None;
+                if input
+                    .get("target")
+                    .and_then(Value::as_str)
+                    .is_none_or(|target| {
+                        target.trim().is_empty() || target.eq_ignore_ascii_case("auto")
+                    })
+                    && let Some(decision) = self.decision.clone()
+                    && let Some(capability) = input.get("capability").and_then(Value::as_str)
+                {
+                    let live: std::collections::BTreeSet<_> = runtime
+                        .announced_peers()
+                        .into_iter()
+                        .filter(|record| record.expires_at_ms > unix_ms())
+                        .map(|record| record.node)
+                        .collect();
+                    let capability_id = capability
+                        .parse::<CapabilityId>()
+                        .map_err(|error| ToolError::InvalidInput(error.to_string()))?;
+                    // Match the sender-side authorization used by Node::delegate.
+                    // Discovery proves availability only. The receiving node
+                    // independently checks its grant when the request arrives.
+                    let peers = {
+                        let store = node.peers();
+                        let store = store.read().map_err(|_| {
+                            ToolError::Failed("the peer store is poisoned".to_string())
+                        })?;
+                        let now = unix_ms();
+                        store
+                            .iter()
+                            .filter(|peer| &peer.node != runtime.node_id())
+                            .filter(|peer| store.authorize(&peer.node, &capability_id, now).is_ok())
+                            .map(|peer| (peer.node.clone(), ()))
+                            .collect::<Vec<_>>()
+                    };
+                    let probes = peers
+                        .into_iter()
+                        .filter(|(node, _)| live.contains(node))
+                        .map(|(peer, _)| {
+                            let node = std::sync::Arc::clone(node);
+                            let capability_id = capability_id.clone();
+                            async move {
+                                let catalogue = tokio::time::timeout(
+                                    Duration::from_secs(2),
+                                    node.peer_catalogue(&peer),
+                                )
+                                .await
+                                .ok()?
+                                .ok()?;
+                                let descriptor = catalogue.get(&capability_id)?;
+                                let description: String =
+                                    descriptor.description.chars().take(512).collect();
+                                Some(react::decision::DelegationTarget {
+                                    id: peer.to_string(),
+                                    description: format!(
+                                        "Peer offering {capability_id} version {}. Published description: {description}",
+                                        descriptor.version
+                                    ),
+                                    trusted: true,
+                                    has_grant: true,
+                                    within_budget: unix_ms() < deadline,
+                                })
+                            }
+                        });
+                    let candidates = futures::future::join_all(probes)
+                        .await
+                        .into_iter()
+                        .flatten()
+                        .collect::<Vec<_>>();
+                    if !candidates.is_empty() {
+                        let eligible: std::collections::BTreeSet<_> = candidates
+                            .iter()
+                            .map(|candidate| candidate.id.clone())
+                            .collect();
+                        let mode = decision.config().mode;
+                        let engine: std::sync::Arc<dyn react::decision::DecisionEngine> = decision;
+                        let integration = match mode {
+                            react::decision::AdoptionMode::Shadow => {
+                                react::decision::DecisionIntegration::shadow(engine)
+                            }
+                            react::decision::AdoptionMode::Flagged => {
+                                react::decision::DecisionIntegration::flagged(engine)
+                            }
+                        };
+                        if let Some(run) = integration
+                            .rank_delegation_targets(
+                                react::decision::Correlation::default(),
+                                &objective,
+                                candidates,
+                            )
+                            .await
+                            && run.disposition == react::decision::PolicyDisposition::AutoAdopted
+                            && let Some(react::decision::Recommendation::Choice {
+                                candidate_id,
+                                ..
+                            }) = run.recommendation
+                            && eligible.contains(&candidate_id)
+                        {
+                            selected_target = Some(candidate_id);
+                        }
+                    }
+                }
+                let target = if let Some(selected) = selected_target {
+                    resolve_peer(&selected, &enrolled_peers()?)?
+                } else {
+                    target(input)?
+                };
                 let capability = input.get("capability").and_then(Value::as_str);
                 let payload = input.get("input").cloned().unwrap_or(Value::Null);
-                let wait = wait_ms(input, 20_000, 60_000);
-                let deadline = unix_ms() + wait.saturating_add(5_000).max(30_000);
                 let record = delegate_record_until(
                     &target.to_string(),
                     &objective,
@@ -806,7 +921,10 @@ impl FederationTool {
 }
 
 async fn run_tool(name: &'static str, input: &Value) -> Result<Value, ToolError> {
-    let tool = FederationTool { name };
+    let tool = FederationTool {
+        name,
+        decision: None,
+    };
     tool.execute(input).await
 }
 
@@ -916,6 +1034,7 @@ mod tests {
     #[test]
     fn delegate_names_its_target_and_objective() {
         let tool = FederationTool {
+            decision: None,
             name: "spawn_federation_delegation",
         };
         let schema = tool.json_schema();
@@ -926,6 +1045,7 @@ mod tests {
     #[test]
     fn await_takes_a_delegation_or_a_mail_task() {
         let tool = FederationTool {
+            decision: None,
             name: "poll_federation_delegation",
         };
         let schema = tool.json_schema();

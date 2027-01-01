@@ -1214,6 +1214,11 @@ impl<A: ReActApp> ReActEngine<A> {
                                     &Self::strip_call_id(&args),
                                     &failure_text,
                                 ) {
+                                    self.advise_loop_progress(
+                                        context.session_id(),
+                                        &format!("Repeated failure in {observed}"),
+                                    )
+                                    .await;
                                     closing = true;
                                     request.host_guidance.push(HostGuidance::new(
                                         "repeat-failure",
@@ -1579,6 +1584,11 @@ impl<A: ReActApp> ReActEngine<A> {
                                     &Self::strip_call_id(&args),
                                     &failure_text,
                                 ) {
+                                    self.advise_loop_progress(
+                                        context.session_id(),
+                                        &format!("Repeated failure in {observed}"),
+                                    )
+                                    .await;
                                     closing = true;
                                     request.host_guidance.push(HostGuidance::new(
                                         "repeat-failure",
@@ -2059,6 +2069,10 @@ impl<A: ReActApp> ReActEngine<A> {
                             );
                             Self::note_repeat_exchange(&mut request, recorded);
                             if repeated.note(&observed, &Self::strip_call_id(&args), &result_text) {
+                                self.advise_loop_progress(
+                                    context.session_id(),
+                                    &format!("Repeated failure in {observed}"),
+                                ).await;
                                 closing = true;
                                 request
                                         .host_guidance

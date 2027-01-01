@@ -582,7 +582,7 @@ impl Agent {
         };
         let engine: Arc<dyn react::decision::DecisionEngine> =
             Arc::clone(runtime) as Arc<dyn react::decision::DecisionEngine>;
-        let integration = match runtime.config().mode {
+        let mut integration = match runtime.config().mode {
             react::decision::AdoptionMode::Shadow => {
                 react::decision::DecisionIntegration::shadow(engine)
             }
@@ -590,6 +590,52 @@ impl Agent {
                 react::decision::DecisionIntegration::flagged(engine)
             }
         };
+        if let Some(registry) = self.registry.clone() {
+            integration = integration.with_risk_classifier(Arc::new(move |name| {
+                let metadata = registry
+                    .get(name)
+                    .and_then(|tool| tool.metadata().cloned())
+                    .or_else(|| {
+                        registry
+                            .get_async(name)
+                            .and_then(|tool| tool.metadata().cloned())
+                    })?;
+                if !metadata.permissions.is_empty()
+                    || metadata.side_effects.iter().any(|effect| effect != "read")
+                {
+                    return None;
+                }
+                match metadata.risk.as_deref()? {
+                    "low" => Some(react::decision::DecisionRisk::Low),
+                    "medium" => Some(react::decision::DecisionRisk::Medium),
+                    "high" => Some(react::decision::DecisionRisk::High),
+                    "critical" => Some(react::decision::DecisionRisk::Critical),
+                    _ => None,
+                }
+            }));
+        }
+        let mut models = vec![self.config.model.clone()];
+        for fallback in &self.config.fallbacks {
+            if !models.contains(&fallback.model) {
+                models.push(fallback.model.clone());
+            }
+        }
+        let candidates = models
+            .into_iter()
+            .filter(|model| !model.trim().is_empty())
+            .map(|model| react::decision::ModelCandidate {
+                id: model.clone(),
+                model_id: model,
+                description: "Configured agent model".into(),
+                context_limit: 0,
+                supports_tools: false,
+                supports_vision: false,
+                available: true,
+                estimated_cost_micros: 0,
+                capabilities: Vec::new(),
+            })
+            .collect();
+        integration = integration.with_model_candidates(candidates);
         self.decision_hooks = Some(Arc::new(integration));
         self.decision_runtime = Some(Arc::clone(runtime));
         self

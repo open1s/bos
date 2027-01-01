@@ -1172,7 +1172,9 @@ fn build_agent_for_session_inner(
     {
         let mut tools: Vec<Arc<dyn agent::tools::Tool>> = Vec::new();
         let writes = allows_writes(&permission);
-        for tool in crate::federation_tools::FederationTool::bundle() {
+        for tool in crate::federation_tools::FederationTool::bundle_with_decision(
+            decision_state.runtime().cloned(),
+        ) {
             let name = tool.name().to_string();
             if !writes
                 && matches!(

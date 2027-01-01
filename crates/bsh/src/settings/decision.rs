@@ -125,6 +125,80 @@ pub(crate) fn runtime_from_section(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Opt-in smoke test against the user's configured provider and vault.
+    #[tokio::test]
+    #[ignore = "calls the configured external model"]
+    async fn live_configured_decision_smoke() {
+        use react::decision::{
+            AdoptionMode, DecisionCandidate, DecisionEngine, DecisionRequest, DecisionType,
+            contract_ref,
+        };
+        let settings = crate::settings::global::GlobalSettings::load(
+            &crate::settings::global::GlobalSettings::path(),
+        ).expect("load global settings");
+        let vault = crate::vault::Vault::new(crate::settings::dir().join(".vault.bin"));
+        let state = runtime_from_section(&settings.decision, Some(&vault))
+            .expect("construct configured runtime");
+        let runtime = state.runtime().expect("decision runtime enabled");
+        let mut passed = true;
+        for (contract, kind, input) in [
+            ("tool.ranking", DecisionType::Choice, json!({"task": "Read a local text file"})),
+            ("delegation.target", DecisionType::Choice, json!({"task": "Read a local text file"})),
+        ] {
+            let request = DecisionRequest::choice(
+                contract_ref(contract, "1.0.0").expect("contract"),
+                kind,
+                input,
+                vec![
+                    DecisionCandidate::new("read", "Read a local text file"),
+                    DecisionCandidate::new("write", "Write a local text file"),
+                ],
+            );
+            let run = runtime.decide(request, AdoptionMode::Shadow).await;
+            eprintln!("{contract}: outcome={} disposition={:?} reasons={:?}",
+                run.outcome, run.disposition, run.evaluation.reason_codes);
+            passed &= run.outcome == react::decision::DecisionOutcome::Recommended;
+        }
+        if let Some(key) = vault.resolve(settings.decision.vault_entry()) {
+            let url = format!("{}/chat/completions", settings.decision.url.trim_end_matches('/'));
+            let response = reqwest::Client::new().post(url)
+                .bearer_auth(key.as_str())
+                .timeout(std::time::Duration::from_secs(10))
+                .json(&json!({"model": settings.decision.model_id, "messages": [{"role": "user", "content": "Return a short greeting."}]}))
+                .send().await;
+            eprintln!("configured chat route HTTP status={:?}", response.map(|r| r.status().as_u16()).ok());
+        } else {
+            eprintln!("configured vault entry is unavailable");
+        }
+        let mut alternate = settings.decision.clone();
+        alternate.provider_kind = "nemotron".into();
+        let alternate = runtime_from_section(&alternate, Some(&vault)).expect("SystemOne configuration");
+        let alternate = alternate.runtime().expect("SystemOne enabled");
+        let request = DecisionRequest::choice(
+            contract_ref("action.safety", "1.0.0").expect("contract"),
+            DecisionType::Binary,
+            json!({"state": "Task: read a local file\nProposed tool action: read_file {}"}),
+            vec![DecisionCandidate::new("action", "Read a local file")],
+        );
+        let run = alternate.decide(request, AdoptionMode::Shadow).await;
+        eprintln!("SystemOne binary: outcome={} reasons={:?}", run.outcome, run.evaluation.reason_codes);
+        if let Some(base) = settings.decision.url.strip_suffix("/systemone") {
+            let mut chat = settings.decision.clone();
+            chat.url = base.to_string();
+            let chat = runtime_from_section(&chat, Some(&vault)).expect("chat configuration");
+            let chat = chat.runtime().expect("chat enabled");
+            let request = DecisionRequest::choice(
+                contract_ref("tool.ranking", "1.0.0").expect("contract"),
+                DecisionType::Choice,
+                json!({"task": "Read a local text file"}),
+                vec![DecisionCandidate::new("read", "Read a file"), DecisionCandidate::new("write", "Write a file")],
+            );
+            let run = chat.decide(request, AdoptionMode::Shadow).await;
+            eprintln!("standard chat route: outcome={} reasons={:?}", run.outcome, run.evaluation.reason_codes);
+        }
+        assert!(passed, "configured LLM provider did not return valid recommendations");
+    }
     use crate::settings::global::{DecisionJournalSection, DecisionRouterSection, DecisionSection};
 
     #[test]

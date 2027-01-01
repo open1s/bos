@@ -1268,3 +1268,45 @@ fn fixture(name: &str) -> String {
     path.push(name);
     std::fs::read_to_string(&path).unwrap_or_else(|error| panic!("fixture {name}: {error}"))
 }
+
+#[tokio::test]
+async fn delegation_adoption_requires_flagged_mode_and_eligible_targets() {
+    let (runtime, _) = deterministic_runtime(vec!["peer-b".into()], AdoptionMode::Flagged);
+    let engine: Arc<dyn react::decision::DecisionEngine> = runtime;
+    let targets = vec![
+        DelegationTarget {
+            id: "peer-a".into(),
+            description: "eligible".into(),
+            trusted: true,
+            has_grant: true,
+            within_budget: true,
+        },
+        DelegationTarget {
+            id: "peer-b".into(),
+            description: "ungranted".into(),
+            trusted: true,
+            has_grant: false,
+            within_budget: true,
+        },
+    ];
+    for (integration, disposition) in [
+        (
+            DecisionIntegration::shadow(engine.clone()),
+            PolicyDisposition::ShadowOnly,
+        ),
+        (
+            DecisionIntegration::flagged(engine.clone()),
+            PolicyDisposition::AutoAdopted,
+        ),
+    ] {
+        let run = integration
+            .rank_delegation_targets(Correlation::default(), "task", targets.clone())
+            .await
+            .expect("decision");
+        assert_eq!(run.disposition, disposition);
+        assert_eq!(
+            run.recommendation.as_ref().and_then(Recommendation::chosen),
+            Some("peer-a")
+        );
+    }
+}

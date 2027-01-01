@@ -215,6 +215,12 @@ pub trait DecisionHooks: Send + Sync {
     /// Route the LLM model before a call. `None` leaves the model untouched.
     async fn route_model(&self, input: ModelRoutingInput) -> Option<ModelRoutingOutcome>;
 
+    /// Assess semantic progress after a repeated failure. Advice cannot override
+    /// the deterministic loop guard.
+    async fn assess_progress(&self, _correlation: Correlation, _trajectory: &str) -> Option<bool> {
+        None
+    }
+
     /// Assess one proposed tool action before execution. Returned `None`
     /// leaves the original tool path untouched. Only an `AutoAdopted`
     /// `safe == Some(false)` outcome lets the engine block the call; shadow,
@@ -483,6 +489,16 @@ impl DecisionHooks for DecisionIntegration {
         self.model_recommendation(&run, &candidates)
     }
 
+    async fn assess_progress(&self, correlation: Correlation, trajectory: &str) -> Option<bool> {
+        let run = self.assess_loop_progress(correlation, trajectory).await?;
+        match (run.outcome, run.recommendation) {
+            (DecisionOutcome::Recommended, Some(Recommendation::Binary { positive, .. })) => {
+                Some(positive)
+            }
+            _ => None,
+        }
+    }
+
     async fn assess_action_safety(&self, input: ActionSafetyInput) -> Option<ActionSafetyOutcome> {
         let run = self.assess_action_safety_run(input).await?;
         let safe = match (&run.outcome, &run.recommendation) {
@@ -609,7 +625,7 @@ impl DecisionIntegration {
             candidates,
         )
         .with_correlation(correlation);
-        Some(self.engine.decide(request, AdoptionMode::Shadow).await)
+        Some(self.engine.decide(request, self.mode).await)
     }
 
     /// Run one `action.safety` Binary decision for a proposed tool action.

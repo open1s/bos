@@ -165,3 +165,34 @@ pub fn compose(
     let approved = approve(&spec, catalogue, peers, policy)?;
     Ok(resolve_approved(approved, catalogue, peers, scope)?)
 }
+
+/// Resolve a proposal under host policy and optionally record its semantic suitability.
+/// The decision is advisory and cannot alter the approved composition.
+pub async fn compose_with_decision(
+    value: &Value,
+    catalogue: &Catalogue,
+    peers: &[capability::composition::PeerCatalogue],
+    scope: &LocalScope,
+    policy: &ProposalPolicy<'_>,
+    runtime: Option<std::sync::Arc<react::decision::DecisionRuntime>>,
+    goal: &str,
+) -> Result<(ResolvedComposition, Option<react::decision::DecisionRun>), ComposeError> {
+    let resolved = compose(value, catalogue, peers, scope, policy)?;
+    let decision = if let Some(runtime) = runtime {
+        let engine: std::sync::Arc<dyn react::decision::DecisionEngine> = runtime;
+        let integration = react::decision::DecisionIntegration::shadow(engine);
+        integration
+            .score_compositions(
+                react::decision::Correlation::default(),
+                goal,
+                vec![react::decision::DecisionCandidate::new(
+                    "proposal",
+                    value.to_string(),
+                )],
+            )
+            .await
+    } else {
+        None
+    };
+    Ok((resolved, decision))
+}
