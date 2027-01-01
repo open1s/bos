@@ -115,6 +115,11 @@ impl DecisionProviderRegistry {
             .register(Arc::new(DeterministicProviderAdapter))
             .expect("deterministic adapter is unique");
         registry
+            .register(Arc::new(
+                crate::decision::adapters::llm::LlmDecisionProviderAdapter,
+            ))
+            .expect("llm adapter is unique");
+        registry
             .register(Arc::new(MockProviderAdapter))
             .expect("mock adapter is unique");
         registry

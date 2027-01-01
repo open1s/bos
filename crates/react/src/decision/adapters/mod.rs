@@ -7,6 +7,7 @@
 
 pub mod http_json;
 pub mod jev;
+pub mod llm;
 pub mod systemone;
 
 pub use http_json::{
@@ -15,3 +16,5 @@ pub use http_json::{
 };
 pub use jev::{HttpJevTransport, JevAdapter, JevProviderAdapter, JevTransport, MockJevTransport};
 pub use systemone::{SystemOneAdapter, SystemOneOptions, SystemOneProviderAdapter};
+
+pub use llm::{LlmDecisionProvider, LlmDecisionProviderAdapter};

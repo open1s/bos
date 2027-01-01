@@ -7877,6 +7877,7 @@ impl Shell {
                 current: draft.provider_kind.clone(),
                 options: vec![
                     ("http", tr(lang, "settings.decisionProviderHttp")),
+                    ("llm", tr(lang, "settings.decisionProviderLlm")),
                     ("nemotron", tr(lang, "settings.decisionProviderNemotron")),
                     ("systemone", tr(lang, "settings.decisionProviderSystemone")),
                     ("jev", tr(lang, "settings.decisionProviderJev")),

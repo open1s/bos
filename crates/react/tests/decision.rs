@@ -2159,3 +2159,21 @@ fn runtime_uses_configured_journal_settings() {
     assert!(config.include_inputs);
     assert_eq!(config.max_string_chars, 17);
 }
+
+#[test]
+fn llm_provider_configuration_is_opt_in_and_validated() {
+    let config = json!({
+        "enabled": true,
+        "provider": {
+            "kind": "llm",
+            "url": "http://127.0.0.1:12345/v1",
+            "model_id": "test-model"
+        }
+    });
+    assert!(DecisionRuntime::from_config(Some(&config)).is_ok());
+    let invalid = json!({
+        "enabled": true,
+        "provider": { "kind": "llm", "url": "file:///tmp/model", "model_id": "test" }
+    });
+    assert!(DecisionRuntime::from_config(Some(&invalid)).is_err());
+}
