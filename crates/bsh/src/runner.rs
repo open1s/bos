@@ -1050,14 +1050,10 @@ mod tests {
             "the time-context follows the snapshot: {}",
             rows[1]
         );
-        assert!(
-            rows[0].contains(&format!("Current working directory: {root:?}.")),
-            "{}",
-            rows[0]
-        );
-        assert!(rows[0].contains("Sandbox: confined to the workspace."));
-        assert!(rows[0].contains("Permission: workspace-write."));
-        assert!(rows[0].contains("Agent preset: standard."));
+        assert!(rows[0].contains(&format!("cwd: {root:?}")), "{}", rows[0]);
+        assert!(rows[0].contains("sandbox: confined to workspace"));
+        assert!(rows[0].contains("permission: workspace-write"));
+        assert!(rows[0].contains("preset: standard"));
         assert!(
             rows[2].contains("Instructions from: AGENTS.md") && rows[2].contains("workspace rule"),
             "the instruction message follows the frame: {}",
@@ -1671,7 +1667,7 @@ mod tests {
             "the child snapshot carries the delegation scope: {}",
             rows[0]
         );
-        assert!(rows[0].contains("Permission: workspace-write."));
+        assert!(rows[0].contains("permission: workspace-write"));
         assert!(rows[1].starts_with(crate::context::TIME_CONTEXT_PREAMBLE));
         assert_eq!(rows[2], "do the task");
 
