@@ -197,7 +197,11 @@ pub fn discovered_tool_names(messages: &[LlmMessage]) -> BTreeSet<String> {
                 }
             }
         }
-        if data.get("parameters").is_some()
+        if (data.get("parameters").is_some()
+            || data
+                .get("schema_in_tools")
+                .and_then(serde_json::Value::as_bool)
+                == Some(true))
             && let Some(name) = data.get("name").and_then(serde_json::Value::as_str)
         {
             names.insert(name.to_string());
@@ -543,7 +547,11 @@ mod tests {
         ];
         let scope = InitialToolScope::new(["read_file", "bash"], ["poll_"]);
 
-        for intent in [ActionIntent::Unknown, ActionIntent::Explanation, ActionIntent::Action] {
+        for intent in [
+            ActionIntent::Unknown,
+            ActionIntent::Explanation,
+            ActionIntent::Action,
+        ] {
             let (kept, withheld) = split_for_intent(intent, tools.clone(), &scope);
             let kept_names: Vec<&str> = kept.iter().map(|tool| tool.name.as_str()).collect();
             assert_eq!(
@@ -644,6 +652,20 @@ mod tests {
                 .to_string(),
             },
         ]
+    }
+
+    #[test]
+    fn compact_discoveries_still_participate_in_ageing() {
+        let mut messages = searched(90, "idle");
+        if let Some(LlmMessage::ToolResult { content, .. }) = messages.last_mut() {
+            *content = serde_json::json!({"status": "success", "data": {
+                "name": "idle", "schema_in_tools": true
+            }})
+            .to_string();
+        }
+        messages.extend(turn(91, "idle"));
+        messages.extend(history(&["other"; AGED_TOOL_IDLE_TURNS + 1]));
+        assert!(aged_by_idleness(&messages, AGED_TOOL_IDLE_TURNS).contains("idle"));
     }
 
     /// A discovery the conversation called and then left behind is the one that

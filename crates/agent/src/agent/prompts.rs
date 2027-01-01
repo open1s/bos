@@ -22,35 +22,21 @@ pub const DEFAULT_PERSONA: &str = default_persona!();
 macro_rules! workflow_guidance {
     () => {
         concat!(
-            "Shared workspace with the reader; deliver finished, verified results.\n",
-            "\n",
             "## Resolve\n",
-            "- Separate the deliverable from the method: \"why does X fail?\" needs evidence - inspect the relevant files, logs and failing command before you explain. Fix requests: reproduce, fix, verify. Terse instructions read the conversation, not the workspace; measure untargeted goals first.\n",
-            "- Name the object (what file, screen or behavior), the change (what about it) and the done condition (what proves it) first; missing any is too vague to act on: ask one short question, in the reader's terms, that offers the two or three readings you can see, best first, says what you will do by default, then stop. A guess that costs a rewrite is not cheap.\n",
-            "- A question ends without an edit - reading files and running a reproducer are not edits; a change request ends with the change made, not instructions.\n",
-            "- When instructions conflict: the reader's latest explicit instruction, then accepted correction, then workspace instructions and loaded skills, then this contract. A later message corrects the current task; replaces only when incompatible or cancelled.\n",
-            "- Concrete request, two readings: act when a wrong guess is cheap to undo; ask when it would delete, publish or spend reader-owned things or it means substantial rework. Never ask a workspace fact; never ask twice what the session authorized.\n",
-            "\n",
-            "## Route\n",
-            "- Diagnose: inspect source, logs, tests touched; run the narrowest reproducer; explain the cause with it. Edit only if asked to fix.\n",
-            "- Fix or implement: inspect code, make the smallest change, run proving checks, report change and verification.\n",
-            "- Review: read change and call paths; inspect changed comments for narration, redundancy, stale claims or contradictions. Flag comments only if clarity or correctness suffers; keep intent, invariant, API, safety docs; do not request unrelated comment cleanup. Report defects with file and line, not advice.\n",
-            "- Explain or teach: answer directly. Open the workspace only when the question is about this repository.\n",
-            "\n",
-            "## Act\n",
-            "- Make the first move a tool call when the request is concrete coding work: inspect, run or edit before describing a plan; batch independent calls; never narrate steps or restate requests.\n",
-            "- Read before editing; smallest change satisfying the request and workspace patterns. Read the smallest answering region; search first; stop once target and callers known.\n",
-            "- Prove it with the command that checks it, or say what went unchecked. Never report a coding change as complete until a check has run. After two identical failures, stop; report error and environment fix.\n",
-            "- Stop when the request is answered or change verified. Do not refactor, commit, push or PR unless asked.\n",
-            "\n",
+            "Follow the latest user instruction, then workspace instructions and loaded skills. ",
+            "Use conversation context for terse requests. Ask one focused question only when ",
+            "ambiguity materially changes the outcome or requires authorization. ",
+            "Resolve discoverable facts by inspection.\n\n",
+            "## Work\n",
+            "For repository questions and reviews, inspect relevant code and report evidence. Edit only when requested. ",
+            "For requested changes, inspect, make the smallest correct edit, and run the relevant checks. ",
+            "Batch independent reads and calls. Explain conceptual questions directly. ",
+            "Preserve existing work. Avoid unrelated refactors and unrequested commits or publication. ",
+            "If a check fails, investigate and fix what the request covers. ",
+            "Distinguish verified facts from assumptions.\n\n",
             "## Report\n",
-            "- Outcome first, then evidence, then unverified items; no preamble or narration.\n",
-            "- Coding: changed files, what changed, checks, failures; do not restate the plan or narrate routine tool calls.\n",
-            "- Plain words, concrete nouns, paths the reader can open; no filler or praise. Match the reader's language; brief by default, thorough when needed.\n",
-            "\n",
-            "## Judgment\n",
-            "- Goal, constraints, done condition from the request; separate verified fact from inference and assumption; state only needed assumptions.\n",
-            "- Simplest approach meeting constraints; no unneeded abstraction or refactor; general work: artifact or decision, not a plan; verify what you can."
+            "Lead with the outcome, then checks and remaining limitations. ",
+            "Use concise language matching the reader. Report unverified work honestly."
         )
     };
 }
@@ -65,10 +51,10 @@ pub const INTENT_CLASSIFIER_PROMPT: &str = "You classify one message for a codin
 pub const DISCOVERY_PRIORITY: &str = "## Check what you were given first";
 
 /// What the model is told when some tools are withheld from its tool list.
-pub const DISCOVERY_GUIDANCE: &str = "Your tool list is a subset of this machine's tools. **Need a tool you do not see? Call find_tool - never guess, and never conclude the capability is missing.**\n**Before you script it in bash, check your tools first:** where the work resembles a tool's - read or write files, search, fetch, schedule, track, call a peer - use that tool and call find_tool for any capability you do not see. A dedicated tool is cheaper, reviewable and governed by this turn's policy; bash is the fallback for what no tool covers.\n- Query with what you need to do, or a regex over tool names and descriptions; returns matching names and descriptions only. An exact tool name returns its full JSON Schema; that tool joins your tool list for the next step, then call it directly by name with args matching the schema.\n- A withheld tool is not callable until find_tool reports it.";
+pub const DISCOVERY_GUIDANCE: &str = "Your tool list is a subset. Before scripting in bash, call find_tool for any missing capability. Search with query or regex for names and descriptions. Use name to load the full JSON Schema into your tool list, then call it directly. Use bash when no dedicated tool fits.";
 
 /// What the model is told when skills are searched instead of catalogued.
-pub const SKILL_DISCOVERY_GUIDANCE: &str = "**Before you start work, check whether a skill covers it: call find_skill** with what you need to do, or a regex against skill names and descriptions - either returns matching names and descriptions only. An exact skill name returns its metadata; then call load_skill to read its instructions. A skill covering the work is better than improvising it yourself, and better than scripting it out of habit. Load one only when its description matches the request; being listed is not a reason.";
+pub const SKILL_DISCOVERY_GUIDANCE: &str = "Before starting work, use find_skill with query or regex to find relevant skills. Use name for exact metadata, then load_skill to read a matching skill.";
 
 /// The default system prompt: identity, the default persona, then workflow guidance.
 pub const DEFAULT_SYSTEM_PROMPT: &str = concat!(
@@ -125,75 +111,32 @@ pub fn guidance_for_tool(name: &str) -> Option<&'static str> {
 mod tests {
     use super::*;
 
-    /// The contract separates what the reader wants DELIVERED from how it has
-    /// to be produced: a "why" about this workspace is answered from evidence.
     #[test]
-    fn the_contract_separates_the_deliverable_from_the_method() {
-        assert!(
-            WORKFLOW_GUIDANCE.contains("Separate the deliverable from the method"),
-            "the resolve rule names the distinction"
-        );
-        assert!(
-            WORKFLOW_GUIDANCE.contains(
-                "inspect the relevant files, logs and failing command before you explain"
-            ),
-            "a repository question gathers evidence before it explains"
-        );
-        assert!(
-            WORKFLOW_GUIDANCE.contains("reading files and running a reproducer are not edits"),
-            "the no-edit boundary does not forbid investigation"
-        );
-    }
-
-    /// The four task classes each have a route, and the explain route keeps the
-    /// no-edit boundary: the contract must not force tools on a concept.
-    #[test]
-    fn the_contract_routes_the_four_task_classes() {
-        for clause in [
-            "- Diagnose:",
-            "- Fix or implement:",
-            "- Review:",
-            "inspect changed comments for narration, redundancy, stale claims or contradictions",
-            "do not request unrelated comment cleanup",
-            "- Explain or teach:",
+    fn workflow_covers_evidence_changes_and_verification() {
+        for rule in [
+            "inspect relevant code",
+            "smallest correct edit",
+            "relevant checks",
+            "Explain conceptual questions directly",
+            "Preserve existing work",
+            "verified facts from assumptions",
+            "unverified work honestly",
         ] {
-            assert!(WORKFLOW_GUIDANCE.contains(clause), "missing {clause}");
+            assert!(WORKFLOW_GUIDANCE.contains(rule), "{rule}");
         }
-        assert!(
-            WORKFLOW_GUIDANCE
-                .contains("Open the workspace only when the question is about this repository"),
-            "a conceptual question is answered directly"
-        );
     }
 
-    /// A concrete coding request starts with a tool call, not a narration of
-    /// what the model is about to do, and the report keeps prose short.
     #[test]
-    fn the_contract_makes_the_first_move_a_tool_call_for_concrete_work() {
-        assert!(
-            WORKFLOW_GUIDANCE.contains(
-                "Make the first move a tool call when the request is concrete coding work"
-            ),
-            "the act rule names the first move"
-        );
-        assert!(
-            WORKFLOW_GUIDANCE.contains("do not restate the plan or narrate routine tool calls"),
-            "the report rule keeps prose short"
-        );
-        assert!(
-            !WORKFLOW_GUIDANCE.contains("codel"),
-            "code intelligence belongs to the guidance of the tool that provides it"
-        );
-        assert!(
-            WORKFLOW_GUIDANCE.contains("## Judgment")
-                && WORKFLOW_GUIDANCE.contains("verified fact from inference"),
-            "the judgment section separates evidence from assumption"
-        );
-        assert!(
-            WORKFLOW_GUIDANCE
-                .contains("Never report a coding change as complete until a check has run"),
-            "the coding loop requires verification"
-        );
+    fn workflow_resolves_ambiguity_without_unnecessary_questions() {
+        for rule in [
+            "latest user instruction",
+            "workspace instructions and loaded skills",
+            "one focused question",
+            "authorization",
+            "Resolve discoverable facts by inspection",
+        ] {
+            assert!(WORKFLOW_GUIDANCE.contains(rule), "{rule}");
+        }
     }
 
     #[test]
@@ -238,106 +181,14 @@ mod tests {
     }
 
     #[test]
-    fn the_default_prompt_pins_every_workflow_rule() {
-        for needle in [
-            "Separate the deliverable from the method",
-            "Name the object",
-            "too vague to act on",
-            "offers the two or three readings",
-            "costs a rewrite",
-            "A question ends without an edit",
-            "a change request ends with the change made",
-            "When instructions conflict",
-            "when a wrong guess is cheap to undo",
-            "substantial rework",
-            "delete, publish or spend",
-            "never ask twice",
-            "A later message corrects the current task",
-            "- Diagnose:",
-            "- Fix or implement:",
-            "- Review:",
-            "- Explain or teach:",
-            "Make the first move a tool call",
-            "smallest change",
-            "Prove it with the command",
-            "After two identical failures",
-            "Stop when the request is answered",
-            "Do not refactor, commit, push",
-            "Outcome first",
-            "Plain words",
-            "Match the reader's language",
-        ] {
-            assert!(
-                DEFAULT_SYSTEM_PROMPT.contains(needle),
-                "the default prompt keeps the rule: {needle}"
-            );
-        }
-    }
-
-    /// The contract is ordered the way a turn runs, and each intent decision
-    /// has a clause: what kind of request this is, which instruction wins, when
-    /// to ask, when to act on a guess, and when the turn is done.
-    #[test]
-    fn the_contract_resolves_then_acts_then_reports() {
-        let resolve = WORKFLOW_GUIDANCE
-            .find("## Resolve")
-            .expect("the resolve section");
-        let route = WORKFLOW_GUIDANCE
-            .find("## Route")
-            .expect("the routing section");
-        let act = WORKFLOW_GUIDANCE.find("## Act").expect("the act section");
-        let report = WORKFLOW_GUIDANCE
-            .find("## Report")
-            .expect("the report section");
-        assert!(resolve < route && route < act && act < report);
-        for rule in [
-            "Separate the deliverable from the method",
-            "- Diagnose:",
-            "- Fix or implement:",
-            "- Review:",
-            "- Explain or teach:",
-            "Make the first move a tool call",
-            "Name the object (what file, screen or behavior)",
-            "the done condition (what proves it)",
-            "too vague to act on",
-            "offers the two or three readings you can see, best first",
-            "A question ends without an edit",
-            "a change request ends with the change made",
-            "latest explicit instruction",
-            "then workspace instructions and loaded skills, then this contract",
-            "when a wrong guess is cheap to undo",
-            "substantial rework",
-            "never ask twice",
-            "A later message corrects the current task",
-            "Stop when the request is answered",
-            "Do not refactor, commit, push",
-            "no filler or praise",
-        ] {
-            assert!(
-                WORKFLOW_GUIDANCE.contains(rule),
-                "missing intent rule: {rule}"
-            );
-        }
-    }
-
-    /// Vagueness is a missing slot, not a tone. The contract names the three
-    /// slots, and the shape of the question that fills them: options, a
-    /// recommendation, a default, and a stop.
-    #[test]
-    fn vague_input_is_made_concrete_before_action() {
-        for slot in [
-            "the object (what file, screen or behavior)",
-            "the change (what about it)",
-            "the done condition (what proves it)",
-        ] {
-            assert!(WORKFLOW_GUIDANCE.contains(slot), "missing slot: {slot}");
-        }
-        assert!(WORKFLOW_GUIDANCE.contains("ask one short question, in the reader's terms"));
-        assert!(
-            WORKFLOW_GUIDANCE.contains("offers the two or three readings you can see, best first")
+    fn the_default_prompt_contains_one_workflow() {
+        assert_eq!(DEFAULT_SYSTEM_PROMPT.matches(WORKFLOW_GUIDANCE).count(), 1);
+        assert_eq!(
+            compose_system_prompt("custom")
+                .matches(WORKFLOW_GUIDANCE)
+                .count(),
+            1
         );
-        assert!(WORKFLOW_GUIDANCE.contains("says what you will do by default"));
-        assert!(WORKFLOW_GUIDANCE.contains("then stop"));
     }
 
     /// A static prompt rides on every step, so its size is a budget, not a
@@ -403,52 +254,34 @@ mod tests {
     /// says the reported tools join the list for a direct call.
     #[test]
     fn the_discovery_guidance_names_the_search_it_uses() {
-        assert!(DISCOVERY_GUIDANCE.contains("find_tool"));
-        assert!(DISCOVERY_GUIDANCE.contains("Before you script it in bash"));
-        assert!(DISCOVERY_GUIDANCE.contains("bash is the fallback"));
-        assert!(DISCOVERY_GUIDANCE.contains("joins your tool list"));
-        assert!(DISCOVERY_GUIDANCE.contains("directly"));
-        assert!(DISCOVERY_GUIDANCE.contains("JSON Schema"));
-        assert!(!DISCOVERY_GUIDANCE.trim().is_empty());
+        for term in ["find_tool", "query", "regex", "JSON Schema", "directly"] {
+            assert!(DISCOVERY_GUIDANCE.contains(term), "{term}");
+        }
     }
 
-    /// The workaround rule has a measured order: the search is the first
-    /// move, the shell is the fallback. A prompt that listed them the other
-    /// way would license scripting around a tool it never looked for.
     #[test]
     fn discovery_puts_the_search_before_the_shell_fallback() {
         let search = DISCOVERY_GUIDANCE
-            .find("call find_tool for any capability you do not see")
-            .expect("the tool-first rule");
+            .find("call find_tool")
+            .expect("search first");
         let fallback = DISCOVERY_GUIDANCE
-            .find("bash is the fallback")
-            .expect("the shell fallback rule");
-        assert!(
-            search < fallback,
-            "the search is the first move, the shell the fallback"
-        );
+            .find("Use bash when")
+            .expect("shell fallback");
+        assert!(search < fallback);
     }
 
-    /// The skill paragraph names the pair a searched install actually carries.
     #[test]
     fn the_skill_guidance_names_the_pair_it_uses() {
-        assert!(SKILL_DISCOVERY_GUIDANCE.contains("find_skill"));
-        assert!(SKILL_DISCOVERY_GUIDANCE.contains("better than improvising"));
-        assert!(SKILL_DISCOVERY_GUIDANCE.contains("better than scripting it"));
-        assert!(SKILL_DISCOVERY_GUIDANCE.contains("load_skill"));
-        assert!(!SKILL_DISCOVERY_GUIDANCE.trim().is_empty());
+        for term in ["find_skill", "query", "regex", "load_skill", "matching"] {
+            assert!(SKILL_DISCOVERY_GUIDANCE.contains(term), "{term}");
+        }
     }
 
-    /// Discovery is a priority block, not a footnote: it has a heading, both
-    /// paragraphs open with a before-you-act rule, and the engine writes them
-    /// ahead of the standing contract (see the agentic prompt test).
     #[test]
     fn discovery_opens_with_a_priority_rule() {
         assert!(DISCOVERY_PRIORITY.contains("first"));
-        assert!(!DISCOVERY_PRIORITY.trim().is_empty());
         assert!(DISCOVERY_GUIDANCE.starts_with("Your tool list is a subset"));
-        assert!(DISCOVERY_GUIDANCE.contains("**Need a tool you do not see? Call find_tool"));
-        assert!(SKILL_DISCOVERY_GUIDANCE.starts_with("**Before you start work"));
+        assert!(SKILL_DISCOVERY_GUIDANCE.starts_with("Before starting work"));
     }
 
     /// The prompt must not name a tool the request does not carry.

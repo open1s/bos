@@ -605,9 +605,12 @@ fn compact_discovery_result(value: &mut Value, tools: Option<&[crate::llm::LlmTo
     let name = name.to_string();
     object.remove("parameters");
     object.remove("description");
+    object.insert("schema_in_tools".to_string(), Value::Bool(true));
     object.insert(
         "hint".to_string(),
-        Value::String(format!("Call {name} directly using its tool definition.")),
+        Value::String(format!(
+            "Call {name} if listed; otherwise find_tool by name."
+        )),
     );
 }
 
@@ -2733,6 +2736,89 @@ mod exchange_dedupe_tests {
             &json!({ "path": "a.rs" }),
             "{\"data\":\"same\"}"
         ));
+    }
+}
+
+#[cfg(test)]
+mod discovery_projection_tests {
+    use super::{ReActEngine, compact_discovery_result, price_initial_tools};
+    use crate::engine::SchemaBudget;
+    use crate::llm::{LlmContext, LlmTool, ReactContext};
+    use crate::runtime::NoopApp;
+    use serde_json::json;
+
+    fn definition() -> LlmTool {
+        LlmTool::function(
+            "lookup",
+            "Find a record",
+            json!({
+                "type": "object",
+                "properties": {"id": {"type": "string"}},
+                "required": ["id"]
+            }),
+        )
+    }
+
+    fn result() -> serde_json::Value {
+        let tool = definition();
+        json!({"name": tool.name, "description": tool.description,
+            "parameters": tool.parameters, "version": "1", "capability_id": "records.lookup"})
+    }
+
+    #[test]
+    fn an_advertised_lookup_does_not_spend_or_duplicate_a_definition() {
+        let mut context = LlmContext::default();
+        context.add_tool(definition());
+        let mut budget = SchemaBudget::new(4096, 1024);
+        price_initial_tools(&mut budget, &context);
+        let before = budget.spent();
+        let reveal = ReActEngine::<NoopApp>::reveal_tools(&result(), &mut context, &mut budget);
+        assert_eq!(reveal.revealed, 0);
+        assert_eq!(reveal.rejected, 0);
+        assert_eq!(context.tools().unwrap().len(), 1);
+        assert_eq!(budget.spent(), before);
+    }
+
+    #[test]
+    fn only_a_matching_live_schema_is_removed_from_the_model_view() {
+        let original = result();
+        let mut projected = original.clone();
+        compact_discovery_result(&mut projected, None);
+        assert_eq!(projected, original);
+        let mut other = definition();
+        other.parameters = json!({"type": "object"});
+        compact_discovery_result(&mut projected, Some(&[other]));
+        assert_eq!(projected, original);
+
+        compact_discovery_result(&mut projected, Some(&[definition()]));
+        assert!(projected.get("parameters").is_none());
+        assert!(projected.get("description").is_none());
+        assert_eq!(projected["name"], "lookup");
+        assert_eq!(projected["schema_in_tools"], true);
+        assert_eq!(projected["capability_id"], "records.lookup");
+        assert!(original.get("parameters").is_some());
+        let mut search = json!({"tools": [{"name": "lookup", "description": "Find a record"}]});
+        let before = search.clone();
+        compact_discovery_result(&mut search, Some(&[definition()]));
+        assert_eq!(search, before);
+    }
+
+    #[test]
+    fn a_new_lookup_is_compacted_after_reveal_but_a_refused_one_is_not() {
+        let mut context = LlmContext::default();
+        let mut budget = SchemaBudget::new(4096, 1024);
+        let reveal = ReActEngine::<NoopApp>::reveal_tools(&result(), &mut context, &mut budget);
+        assert_eq!(reveal.revealed, 1);
+        let mut projected = result();
+        compact_discovery_result(&mut projected, context.tools());
+        assert!(projected.get("parameters").is_none());
+        let mut empty = LlmContext::default();
+        let mut tiny = SchemaBudget::new(1, 1);
+        let refused = ReActEngine::<NoopApp>::reveal_tools(&result(), &mut empty, &mut tiny);
+        assert_eq!(refused.rejected, 1);
+        let mut unchanged = result();
+        compact_discovery_result(&mut unchanged, empty.tools());
+        assert!(unchanged.get("parameters").is_some());
     }
 }
 

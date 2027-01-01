@@ -695,6 +695,7 @@ fn build_agent_for_session_inner(
 ",
         );
         system_prompt.push_str(crate::prompts::HARNESS_CONTEXT);
+        system_prompt.push_str("\n\n");
         system_prompt.push_str(crate::prompts::TOOL_FAILURE_RULE);
         system_prompt.push_str(crate::prompts::COMPLETE_PERSONA_CONTRACT);
     }
@@ -9670,30 +9671,28 @@ mod tests {
             "the shell rule reaches the request"
         );
         assert!(
-            prompt.contains("For file work, use the builtin tools, not the shell."),
-            "the file-tool contract reaches the request"
+            prompt.contains("## File tools"),
+            "file rules reach the request"
         );
         assert!(
             prompt.contains("## Writing code"),
-            "the engineering contract reaches the request"
+            "coding rules reach the request"
         );
         assert!(
-            prompt.contains("A question ends without an edit"),
-            "the question/change decision reaches the request"
+            prompt.contains("Edit only when requested"),
+            "review stays read-only"
         );
         assert!(
-            prompt.contains("too vague to act on"),
-            "the concreteness gate reaches the request"
+            prompt.contains("one focused question"),
+            "ambiguity is handled"
         );
         assert!(
-            prompt.contains("A later message corrects the current task"),
-            "the steering rule reaches the request"
+            prompt.contains("Follow the latest user instruction"),
+            "steering is respected"
         );
         assert!(
-            prompt.contains(
-                "The conversation carries the intent; the workspace carries the evidence"
-            ),
-            "the product's intent/evidence split reaches the request"
+            prompt.contains("The conversation establishes intent"),
+            "workspace context is not intent"
         );
         assert!(
             prompt.find(agent::WORKFLOW_GUIDANCE) < prompt.find(crate::prompts::HARNESS_CONTEXT),
@@ -9962,6 +9961,30 @@ mod tests {
             names.iter().any(|name| name == "find_tool"),
             "the way back is advertised: {names:?}"
         );
+    }
+
+    #[test]
+    fn default_prompt_stays_compact_and_rules_are_not_duplicated() {
+        let built = build(&bare());
+        let prompt = &built.agent.config().system_prompt;
+        assert!(
+            prompt.len() < 6_500,
+            "default prompt costs {} bytes",
+            prompt.len()
+        );
+        for rule in [
+            agent::WORKFLOW_GUIDANCE,
+            crate::prompts::HARNESS_CONTEXT,
+            crate::prompts::TOOL_FAILURE_RULE,
+            crate::prompts::CODING_CONTRACT,
+            crate::prompts::RUN_CODE,
+        ] {
+            assert_eq!(
+                prompt.matches(rule).count(),
+                1,
+                "rule must appear once: {rule}"
+            );
+        }
     }
 
     /// Keep the ordinary advertisement compact while preserving discovery.

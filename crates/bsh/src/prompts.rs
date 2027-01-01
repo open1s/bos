@@ -52,7 +52,7 @@ pub(crate) const EDIT_FILE: &str =
 /// Guidance for the built-in codel tool.
 pub(crate) const CODEL: &str = "Use the codel tool for code relationships before broad file reading: action=search {query}, then action=inspect {node} before editing, action=analyze {analysis:\"affected\", node} after. analysis=cycles, dead_code, god_nodes and path give diagnostics; action=export serializes the graph. codel is scoped to the workspace and does not replace reading the code.";
 /// Guidance for the programmatic batch tool.
-pub(crate) const RUN_CODE: &str = "run_code is a first-class execution tool, available directly wherever bash is: as the DEFAULT for more than one read, search, or command. Do not serialize individual read_file, grep, or bash calls that one Python program can batch. Print only logs; put the completion value in a final expression, and include a short description. Never print whole files or repeated data. Use a dedicated tool only for a single narrow call, an edit, or when the next action truly depends on that exact result.\n\nScript API (bsh is preloaded):\n- bsh.read_file(path, offset=1, limit=2048)\n- bsh.read_files(paths, offset=1, limit=2048)\n- bsh.grep(pattern, path='.', include=None, limit=50, context=0, case_insensitive=False)\n- bsh.glob(pattern, path='.', limit=1000)\n- bsh.list_dir(path='.')\n- bsh.bash(command)\n- bsh.write_file(path, content)\n- bsh.edit_file(path, old_string, new_string)\n- bsh.patch(patch_text)\n- bsh.codel(action, **kwargs): search, query, inspect (view), analyze (analysis), ast_query, workspace, export, index, help\n- bsh.remember(content, kind='note'), bsh.recall(query, limit=10), bsh.forget(id)\n- bsh.schema(tool) -> {name, description, parameters}; bsh.call(tool, arguments)\nAll bsh.* calls return decoded Python objects; never json.loads them. bsh.bash returns shell text; prefer bsh.grep/read_file/glob/codel for structured evidence. Use a final expression for the result; print() only for logs. Pass capture_output=true only when the program prints its result instead of ending with an expression; valid JSON stdout becomes the value, other text a string.";
+pub(crate) const RUN_CODE: &str = "Use run_code to batch independent reads, searches and commands in Python. Return a final expression; print only logs. Include a short description. Set capture_output=true for stdout results.\n\nPreloaded bsh module: read_file(path), read_files(paths), grep(pattern, **kwargs), glob(pattern, **kwargs), list_dir(path='.'), bash(command), write_file(path, content), edit_file(path, old_string, new_string), patch(patch_text), codel(action, **kwargs), remember(content, kind='note'), recall(query, limit=10), forget(id), schema(tool), call(tool, arguments). Calls return decoded Python objects. Filter results before returning.";
 
 /// Guidance for the stream editor.
 pub(crate) const SED: &str = "Use the sed tool for a global, pattern-based or line-addressed change an exact edit_file replacement cannot express. The script runs on a private copy of one workspace file and replaces it only when the bytes change; the builtin checks policy, records the change, and refuses escaping commands. Output is GNU in-place: p, P, =, l, F and s///p write to the edited file, so quiet=true plus '/pattern/p' filters to matching lines. backup_suffix keeps the original at path + suffix; e, r, R, w and W are refused. dry_run=true shows the result without writing.";
@@ -185,21 +185,20 @@ pub(crate) fn with_grill_prelude(persona: &str) -> String {
 }
 
 /// The execution footer a COMPLETE persona still carries.
-pub(crate) const COMPLETE_PERSONA_CONTRACT: &str = "\n\n## Execution contract (harness)\nThis section belongs to the harness, not the persona: a complete persona keeps it.\n- Work first, report briefly: for a concrete coding request, inspect, run or edit before describing what you plan to do. Once you can write the change, write it: re-reading the same file or area without editing means you have enough. A change request ends with the edit and its check, not with a plan.\n- A question about this repository is answered from evidence you gathered, not from memory.\n- Prove a change with the command that checks it, or say what you could not check.\n- Write self-explanatory code: comment only non-obvious intent, invariants, constraints, algorithm rationale or safety contracts; avoid narration and redundant or decorative comments. Preserve required API docs and accurate `// SAFETY:` explanations.\n- Stop when the request is answered; report outcome first, then evidence, then anything unverified.";
+pub(crate) const COMPLETE_PERSONA_CONTRACT: &str = "\n\n## Execution contract\nInspect repository questions. For requested changes, edit and verify with the relevant check. Comment only non-obvious intent or constraints; preserve API docs and accurate `// SAFETY:` explanations. Report outcomes and unverified work.";
 
-/// The engineering execution contract: a coding request ends in a change.
-pub(crate) const CODING_CONTRACT: &str = "## Writing code\n\
-    - The deliverable is the file change. Read only what it needs, then patch the smallest correct change; write_file is for a new file only.\n\
-    - One read of an area is enough. A second read without an edit means start writing now; the project's check finds the rest.\n\
-    - After the edit run the project's check and fix what it reports. Never end a coding turn with prose only, and never change a file through bash.\n    - Write self-explanatory code: comment only non-obvious intent, invariants, constraints, algorithm rationale or safety contracts. Do not narrate code or add redundant, decorative or boilerplate comments; keep required API docs and accurate `// SAFETY:` explanations.";
+/// The engineering execution contract.
+pub(crate) const CODING_CONTRACT: &str = "## Writing code\nKeep code self-explanatory. Comment only non-obvious intent, invariants and safety requirements. Preserve API docs and accurate `// SAFETY:` explanations.";
 
 /// The plan-mode directive carried in front of a turn's own text.
-pub(crate) const PLAN_DIRECTIVE: &str = "[Plan mode] Inspect what the task needs and reply with a concrete, step-by-step plan. This mode overrides the standing instruction to start work: inspect and propose first. Resolve discoverable facts by inspection; if one decision is genuinely the reader's, ask it in the plan with the default you would pick instead of guessing. Do not edit files, run mutating commands, or begin the work until the reader approves the plan.";
+pub(crate) const PLAN_DIRECTIVE: &str = "[Plan mode] Inspect relevant evidence and propose a concrete plan. Resolve discoverable facts first. Ask about material user decisions with a recommended default. Do not modify files or run mutating commands before approval.";
 
-/// What BSH tells the model about the app it is running inside.
-pub(crate) const HARNESS_CONTEXT: &str = "## Working inside BSH\n\nYou run inside BSH, the BOS desktop app: a workspace is one folder, a session one conversation in it, and the reader sees your steps, plans and diffs in the same window. The .bsh/ directory holds BSH's own settings, policies and history and is on the deny list: never read, list or edit it, and do not work around a refusal there. The reader can exclude workspace paths in .bsh/.ignore; a file tool that refuses one has made the same decision.\n\n- The conversation carries the intent; the workspace carries the evidence. Ground an answer in the workspace; never invent a request.\n- An attached image is evidence of what the reader sees, not a task on its own. When a short message points at a control in a screenshot, ask one direct question before acting: is this a bug report about the app, or a request to change code?\n- An open workspace is context, not an instruction. A greeting, thanks or plain question stays ordinary conversation; work on the code only when the message asks for it.\n- A message sent while a turn runs is queued for the next turn, except an answer to your ask_user question, which steers into the live turn at once: treat it as the reader's direct reply and do not restart work the reader has already seen.\n- The Stop button ends the turn on purpose: a stopped turn is a decision, not a failure to retry. When you stop, say why (answered, blocked on the reader's decision, out of options), then what you did and verified, then what is left.";
+/// Product context unavailable from the workspace itself.
+pub(crate) const HARNESS_CONTEXT: &str = "## Working inside BSH\nBSH displays steps, plans and diffs in the session. Never read, list or edit .bsh/ or bypass .bsh/.ignore refusals. The conversation establishes intent; an open workspace alone is context. Images provide evidence. Messages during a turn queue for the next turn except ask_user replies, which steer the current turn. Respect Stop and report progress and remaining work.";
+
 /// The rule for reading a failed tool call.
-pub(crate) const TOOL_FAILURE_RULE: &str = "## Reading a failed tool call\n\nA result with status \"error\" is information about one call, not the end of the turn: correct the call and continue.\n\n- retryable true means the turn can recover by calling again, but read hint and retry_same_call. retry_same_call false (the usual case) means correct the call first; only retry_same_call true permits an unchanged retry. retryable false means retrying cannot succeed: change approach or report it.\n- hint names the exact correction or check to make before calling again. indeterminate false means nothing took effect: fix and retry at once; true means the call may have run: inspect before repeating it.\n- Repair by code: invalid_input - fix that argument or program; not_found or conflict - re-inspect, then call with what you found; permission_denied or unsupported - change approach or report it; timeout or cancelled - check before retrying; internal - the harness could not classify the failure, so it is not a refusal: correct the call or use another tool and continue.\n- A traceback from your own program is a correction too: fix that line and call again. A TypeError naming a bsh helper means the call shape is wrong - print bsh.schema('<tool>') and pass the documented arguments.\n- Never repeat an unchanged call. Stop only when a corrected call still fails the same way, then report the exact error; never report work as finished on a failed call.";
+pub(crate) const TOOL_FAILURE_RULE: &str = "## Tool errors\nRead hint, retryable, retry_same_call and indeterminate. Correct invalid_input; recheck not_found or conflict. Change approach or report permission_denied or unsupported. For timeout, cancelled or indeterminate results, check effects before retrying. Retry unchanged only when retry_same_call is true. For internal errors, correct the call or change tools. Fix program errors using the tool schema. Report unresolved failures accurately.";
+
 /// The standing rule a session that is pursuing a goal carries.
 pub(crate) fn goal_pursuit(goal: &agent::goal::Goal, read: bool, settle: bool) -> String {
     let objective = serde_json::to_string(&goal.objective)
@@ -233,85 +232,22 @@ pub(crate) fn goal_pursuit(goal: &agent::goal::Goal, read: bool, settle: bool) -
     out
 }
 
-/// The strong file-work contract: the shell habits each builtin file tool
-/// replaces, naming only the tools this build actually carries.
+/// General file-tool guidance is only needed when file tools are present.
 fn file_tool_contract(names: &[String]) -> Option<String> {
-    fn carried(names: &[String], wanted: &[&str]) -> Option<String> {
-        let present: Vec<&str> = wanted
-            .iter()
-            .copied()
-            .filter(|name| names.iter().any(|carried| carried == name))
-            .collect();
-        match present.as_slice() {
-            [] => None,
-            [one] => Some((*one).to_string()),
-            [a, b] => Some(format!("{a} and {b}")),
-            many => Some(many.join(", ")),
-        }
-    }
-
-    let mut lines: Vec<String> = Vec::new();
-    if names.iter().any(|name| name == "list_dir") {
-        lines.push(
-            "- List a directory with list_dir, not `ls`: it honors workspace exclusions and \
-             never exposes .bsh/.bos."
-                .to_string(),
-        );
-    }
-    if let Some(tools) = carried(names, &["read_file", "read_files"]) {
-        lines.push(format!(
-            "- Read files with {tools}, not `cat`, `head`, `tail` or `less`."
-        ));
-    }
-    if names.iter().any(|name| name == "glob") {
-        lines.push("- Find paths with glob, not `find` or `fd`.".to_string());
-    }
-    if names.iter().any(|name| name == "grep") {
-        lines.push("- Search contents with grep, not a shell `grep`, `rg` or `ag`.".to_string());
-    }
-    if names.iter().any(|name| name == "patch") {
-        lines.push(
-            "- Modify existing files with patch only; do not change a file with `sed -i`, \
-             `perl -i`, `python -c` or a bash heredoc."
-                .to_string(),
-        );
-    } else if let Some(tools) = carried(names, &["edit_file"]) {
-        lines.push(format!(
-            "- Change known text with {tools}, not a shell rewrite."
-        ));
-    }
-    if names.iter().any(|name| name == "sed") {
-        lines.push(
-            "- Run a sed program with the sed tool, not `sed`, `awk` or `perl -i` through bash."
-                .to_string(),
-        );
-    }
-    if names.iter().any(|name| name == "write_file") {
-        lines.push(
-            "- Create or overwrite a file with write_file, not `echo >`, `tee` or a heredoc."
-                .to_string(),
-        );
-    }
-    if names
-        .iter()
-        .any(|name| matches!(name.as_str(), "grep" | "read_file" | "read_files" | "glob"))
-    {
-        lines.push(
-            "- Page with the tool's own limit/offset (grep limit, read_file offset and limit), \
-             not `| sed -n` or `| head`."
-                .to_string(),
-        );
-    }
-    if lines.is_empty() {
-        return None;
-    }
-    Some(format!(
-        "**For file work, use the builtin tools, not the shell.** Every read, search, list, \
-         edit and create of a workspace file has a tool here; a pipeline such as \
-         `cd <workspace> && grep ... | sed -n` is the habit this section replaces. The shell \
-         is for what no file tool covers:\n{}",
-        lines.join("\n")
-    ))
+    const FILE_TOOLS: &[&str] = &[
+        "list_dir",
+        "read_file",
+        "read_files",
+        "glob",
+        "grep",
+        "patch",
+        "edit_file",
+        "sed",
+        "write_file",
+    ];
+    names.iter().any(|name| FILE_TOOLS.contains(&name.as_str())).then(|| {
+        "## File tools\nUse dedicated tools for file operations and their paging controls. Avoid shell rewrites.".to_string()
+    })
 }
 
 /// Append guidance for every tool the agent actually carries.
@@ -458,119 +394,62 @@ mod tests {
         assert!(!agent.required_tools().iter().any(|name| name == "codel"));
     }
 
-    /// The engineering contract names the deliverable and bounds the read
-    /// loop: a coding turn ends in an edit, not in more investigation.
     #[test]
-    fn the_coding_contract_asks_for_the_edit() {
-        assert!(CODING_CONTRACT.contains("## Writing code"));
-        assert!(CODING_CONTRACT.contains("deliverable is the file change"));
-        assert!(CODING_CONTRACT.contains("patch the smallest correct change"));
-        assert!(CODING_CONTRACT.contains("run the project's check"));
-        assert!(CODING_CONTRACT.contains("Never end a coding turn with prose only"));
-        assert!(CODING_CONTRACT.contains("Write self-explanatory code"));
-        assert!(CODING_CONTRACT.contains("Do not narrate code"));
-        assert!(CODING_CONTRACT.contains("`// SAFETY:` explanations"));
-        assert!(
-            COMPLETE_PERSONA_CONTRACT
-                .contains("avoid narration and redundant or decorative comments")
-        );
-        assert!(COMPLETE_PERSONA_CONTRACT.contains("Preserve required API docs"));
-        assert!(COMPLETE_PERSONA_CONTRACT.contains("ends with the edit and its check"));
+    fn coding_contract_preserves_documentation_and_safety() {
+        assert!(CODING_CONTRACT.contains("self-explanatory"));
+        assert!(CODING_CONTRACT.contains("API docs"));
+        assert!(CODING_CONTRACT.contains("// SAFETY:"));
+        assert!(COMPLETE_PERSONA_CONTRACT.contains("edit and verify"));
     }
 
-    /// The file-work contract names the shell habit for the tools present, and
-    /// no tool the build does not carry.
     #[test]
-    fn the_file_tool_contract_names_the_shell_habits() {
-        let contract = file_tool_contract(&[
-            "list_dir".to_string(),
-            "read_file".to_string(),
-            "sed".to_string(),
-        ])
-        .expect("a contract");
-        assert!(
-            contract.contains("**For file work, use the builtin tools, not the shell.**"),
-            "{contract}"
-        );
-        assert!(contract.contains("not `ls`"), "{contract}");
-        assert!(
-            contract.contains("cd <workspace> && grep ... | sed -n"),
-            "the contract names the exact pipeline habit: {contract}"
-        );
-        assert!(
-            contract.contains("not `| sed -n` or `| head`"),
-            "the contract names the tool's own paging: {contract}"
-        );
-        assert!(contract.contains("Read files with read_file"), "{contract}");
-        assert!(contract.contains("not `cat`"), "{contract}");
-        assert!(contract.contains("not `sed`"), "{contract}");
-        assert!(!contract.contains("read_files"), "{contract}");
-        assert!(!contract.contains("glob"), "{contract}");
-        assert!(!contract.contains("write_file"), "{contract}");
-        assert!(file_tool_contract(&[]).is_none());
-        assert!(file_tool_contract(&["bash".to_string()]).is_none());
+    fn file_contract_is_only_added_for_file_tools() {
+        let contract = file_tool_contract(&["list_dir".into(), "read_file".into(), "sed".into()])
+            .expect("file rules");
+        assert!(contract.contains("dedicated tools"));
+        assert!(contract.contains("paging"));
+        assert!(contract.contains("Avoid shell rewrites"));
+        assert!(file_tool_contract(&["bash".into()]).is_none());
     }
 
-    /// A real append puts the contract in the prompt the model reads.
     #[test]
-    fn the_file_work_contract_reaches_the_prompt() {
+    fn file_contract_reaches_the_prompt() {
         let mut agent = Agent::from_config(agent::AgentConfig::default());
-        for name in ["list_dir", "read_file", "grep"] {
-            agent.add_tool(std::sync::Arc::new(agent::tools::FunctionTool::new(
-                name,
-                "a tool",
-                serde_json::json!({"type": "object"}),
-                |_args| Ok(serde_json::json!("ok")),
-            )));
-        }
+        agent.add_tool(std::sync::Arc::new(agent::tools::FunctionTool::new(
+            "read_file",
+            "read",
+            serde_json::json!({"type": "object"}),
+            |_args| Ok(serde_json::json!("ok")),
+        )));
         append_tool_guidance(&mut agent);
-        assert!(
-            agent
-                .config()
-                .system_prompt
-                .contains("For file work, use the builtin tools"),
-            "the contract is a standing rule"
-        );
+        assert!(agent.config().system_prompt.contains("## File tools"));
     }
 
-    /// The product context carries the facts the model cannot discover from
-    /// the code: the internal directory and the three ways a reader interrupts
-    /// a turn.
     #[test]
-    fn the_harness_context_names_the_internal_directory_and_the_interruptions() {
-        assert!(HARNESS_CONTEXT.contains(".bsh/"));
-        assert!(HARNESS_CONTEXT.contains(".bsh/.ignore"));
-        assert!(HARNESS_CONTEXT.contains("conversation carries the intent"));
-        // Issue #434: an open workspace is context, never evidence of intent.
-        assert!(!HARNESS_CONTEXT.contains("terse request in an open workspace is work"));
-        assert!(HARNESS_CONTEXT.contains("context, not an instruction"));
-        assert!(HARNESS_CONTEXT.contains("queued for the next turn"));
-        assert!(HARNESS_CONTEXT.contains("Stop button"));
-        // A turn must end with its own account: why, what was done, what is left.
-        assert!(HARNESS_CONTEXT.contains("When you stop, say why"));
-        assert!(HARNESS_CONTEXT.contains("what is left"));
+    fn harness_context_preserves_boundaries_and_interruptions() {
+        for rule in [
+            ".bsh/",
+            ".bsh/.ignore",
+            "conversation establishes intent",
+            "ask_user",
+            "Stop",
+        ] {
+            assert!(HARNESS_CONTEXT.contains(rule), "{rule}");
+        }
         assert!(stale_tool_reference(HARNESS_CONTEXT).is_none());
     }
 
-    /// A failed call is a correction, not a dead end: the rule must say what
-    /// the two recovery flags answer, or a model reads `retryable: false` as
-    /// "give up" and abandons a fixable turn.
     #[test]
-    fn a_failed_call_is_read_corrected_and_continued() {
-        assert!(TOOL_FAILURE_RULE.contains("not the end of the turn"));
-        assert!(TOOL_FAILURE_RULE.contains("retry_same_call false"));
-        assert!(TOOL_FAILURE_RULE.contains("hint names the exact correction"));
-        assert!(TOOL_FAILURE_RULE.contains("nothing took effect"));
-        assert!(TOOL_FAILURE_RULE.contains("invalid_input"));
-        assert!(
-            TOOL_FAILURE_RULE.contains("internal - the harness could not classify"),
-            "an unclassified failure is explicitly not a stop"
-        );
-        assert!(
-            TOOL_FAILURE_RULE.contains("A traceback from your own program is a correction too")
-        );
-        assert!(TOOL_FAILURE_RULE.contains("Stop only when a corrected call still fails"));
-        // No tool is named: the rule is about the envelope, not one tool.
+    fn tool_errors_preserve_recovery_signals() {
+        for rule in [
+            "retryable",
+            "retry_same_call",
+            "indeterminate",
+            "invalid_input",
+            "permission_denied",
+        ] {
+            assert!(TOOL_FAILURE_RULE.contains(rule), "{rule}");
+        }
         assert!(stale_tool_reference(TOOL_FAILURE_RULE).is_none());
     }
 
@@ -590,9 +469,10 @@ mod tests {
     /// names the single decision and the default to propose.
     #[test]
     fn plan_mode_asks_only_for_a_reader_owned_decision() {
-        assert!(PLAN_DIRECTIVE.contains("overrides the standing instruction to start work"));
-        assert!(PLAN_DIRECTIVE.contains("if one decision is genuinely the reader's"));
-        assert!(PLAN_DIRECTIVE.contains("with the default you would pick"));
+        assert!(PLAN_DIRECTIVE.contains("Plan mode"));
+        assert!(PLAN_DIRECTIVE.contains("user decisions"));
+        assert!(PLAN_DIRECTIVE.contains("recommended default"));
+        assert!(PLAN_DIRECTIVE.contains("Do not modify files"));
         assert!(!PLAN_DIRECTIVE.contains("exit_plan_mode"));
     }
 
@@ -614,45 +494,12 @@ mod tests {
         assert!(!tools_off.contains("`update_goal`"), "{tools_off}");
     }
 
-    /// The listing rule names the shell habit it replaces, for the same reason
-    /// the sed rule does: the tool existing is not knowing not to run `ls`.
-    /// The shell ban lives once, in the file-work contract, so the per-tool
-    /// paragraph carries only the tool's own mechanics.
     #[test]
-    fn the_list_dir_guidance_names_the_shell_it_replaces() {
-        let contract = file_tool_contract(&["list_dir".to_string()]).expect("a contract");
-        assert!(
-            contract.contains("- List a directory with list_dir, not `ls`"),
-            "{contract}"
-        );
-        assert!(contract.contains("never exposes .bsh/.bos"), "{contract}");
-        assert!(
-            LIST_DIR.contains("reports names and kinds, not contents"),
-            "{LIST_DIR}"
-        );
-        assert!(
-            !LIST_DIR.contains("bash"),
-            "the shell ban is not repeated: {LIST_DIR}"
-        );
-    }
-
-    /// The sed rule names the shell habit it replaces: knowing the tool exists
-    /// is not the same as knowing not to run `sed -i` through bash. The shell
-    /// ban lives once in the file-work contract; SED keeps its mechanics.
-    #[test]
-    fn the_sed_guidance_names_the_shell_it_replaces() {
-        let contract = file_tool_contract(&["sed".to_string()]).expect("a contract");
-        assert!(
-            contract.contains(
-                "- Run a sed program with the sed tool, not `sed`, `awk` or `perl -i` through bash."
-            ),
-            "{contract}"
-        );
-        assert!(SED.contains("records the change"), "{SED}");
-        assert!(
-            !SED.contains("through bash"),
-            "the shell ban is not repeated: {SED}"
-        );
+    fn file_rules_avoid_shell_rewrites() {
+        let contract = file_tool_contract(&["list_dir".into(), "sed".into()]).expect("file rules");
+        assert!(contract.contains("Avoid shell rewrites"));
+        assert!(LIST_DIR.contains("names and kinds"));
+        assert!(SED.contains("records the change"));
     }
 
     /// The parallel preset must read the intent before it batches, or it
@@ -901,7 +748,7 @@ mod tests {
 
     #[test]
     fn the_plan_directive_does_not_name_a_tool_bsh_lacks() {
-        assert!(PLAN_DIRECTIVE.contains("until the reader approves"));
+        assert!(PLAN_DIRECTIVE.contains("before approval"));
         assert!(!PLAN_DIRECTIVE.contains("exit_plan_mode"));
     }
 }
