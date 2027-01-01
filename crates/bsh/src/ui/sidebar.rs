@@ -93,18 +93,20 @@ fn session_actions_w(busy: bool) -> f32 {
 }
 
 /// The row's leading status dot.
-fn lead_dot(streaming: bool, selected: bool, id: &str) -> AnyElement {
+fn lead_dot(busy: bool, selected: bool, id: &str) -> AnyElement {
     let dot = div().w(px(theme::TREE_ROW_LEAD)).h(px(6.0)).rounded_full();
-    if streaming {
+    if busy {
         let selector = format!("session-running-dot-{id}");
         return dot
             .bg(rgb(theme::sink(theme::success(), 0.3)))
             .debug_selector(move || selector.clone())
             .with_animation(
                 format!("session-running-{id}"),
-                Animation::new(SPIN_PERIOD).repeat().with_max_fps(SPIN_FPS),
+                Animation::new(SPIN_PERIOD)
+                    .repeat_synced()
+                    .with_max_fps(SPIN_FPS),
                 |dot, phase| {
-                    let breath = 0.8 + 0.2 * (0.5 - 0.5 * (phase * std::f32::consts::TAU).cos());
+                    let breath = 0.45 + 0.55 * (0.5 - 0.5 * (phase * std::f32::consts::TAU).cos());
                     dot.opacity(breath)
                 },
             )
@@ -116,6 +118,49 @@ fn lead_dot(streaming: bool, selected: bool, id: &str) -> AnyElement {
         theme::border_strong()
     }))
     .into_any_element()
+}
+
+/// The halo a busy session's row carries: a 2px accent ring, a tinted fill and
+/// an outside glow that all breathe once per [`SPIN_PERIOD`]. It is laid over
+/// the row's own background and under its content, so it never shifts the row.
+fn busy_halo(id: &str, animate: bool) -> AnyElement {
+    let selector = format!("session-busy-{id}");
+    let halo = div()
+        .debug_selector(move || selector.clone())
+        .absolute()
+        .inset_0()
+        .rounded(px(10.0))
+        .border_2();
+    if animate {
+        return halo
+            .with_animation(
+                format!("session-halo-{id}"),
+                Animation::new(SPIN_PERIOD)
+                    .repeat_synced()
+                    .with_max_fps(SPIN_FPS),
+                busy_halo_at,
+            )
+            .into_any_element();
+    }
+    busy_halo_at(halo, 0.5).into_any_element()
+}
+
+/// The halo's colours at one phase of its pulse; `wave` runs 0..1 once per
+/// cycle so the ring, fill and glow swell and settle together.
+fn busy_halo_at(halo: Div, phase: f32) -> Div {
+    let wave = 0.5 - 0.5 * (phase * std::f32::consts::TAU).cos();
+    let accent = rgb(theme::accent());
+    halo.border_color(accent.alpha(0.55 + 0.45 * wave))
+        .bg(accent.alpha(0.07 + 0.11 * wave))
+        .shadow(vec![
+            BoxShadow::new(
+                px(0.0),
+                px(0.0),
+                Hsla::from(accent).alpha(0.15 + 0.35 * wave),
+            )
+            .blur_radius(px(8.0 + 8.0 * wave))
+            .spread_radius(px(0.5 + 1.0 * wave)),
+        ])
 }
 
 /// How wide the workspace header's cluster is: its plus box and the bare menu
@@ -661,9 +706,11 @@ impl Shell {
                 }
                 let selected = self.state.active_id.as_deref() == Some(id.as_str());
                 let streaming = self.state.is_streaming(&id);
-                // The row's stop is the session's: a settled turn can leave
-                // agents running, so it outlives the stream.
-                let busy = streaming || self.state.running_agents(&id) > 0;
+                // The row's mark and stop cover every kind of ongoing work: a
+                // live turn, a compaction, background jobs, subagents, and
+                // tasks this shell drives for the session.
+                let busy = self.session_ongoing(&id);
+                let animate_halo = !cx.reduce_motion();
                 let title = session.title.clone();
                 let when = age(session.updated_at);
                 let pinned = session.pinned;
@@ -686,6 +733,7 @@ impl Shell {
                         .mx(px(4.0))
                         .px(px(10.0))
                         .rounded(px(10.0))
+                        .relative()
                         .flex()
                         .flex_row()
                         .items_center()
@@ -702,7 +750,8 @@ impl Shell {
                             .shadow_sm()
                         })
                         .when(!selected, |row| row.hover(|s| s.bg(rgb(theme::hover()))))
-                        .child(lead_dot(streaming, selected, &id))
+                        .when(busy, |row| row.child(busy_halo(&id, animate_halo)))
+                        .child(lead_dot(busy, selected, &id))
                         .child(icon(
                             IconName::MessageSquare,
                             13.0,

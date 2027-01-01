@@ -7445,6 +7445,115 @@ fn a_running_session_breathes_a_live_dot(cx: &mut TestAppContext) {
     );
 }
 
+/// A session with work in flight wears an animated halo around its row; an
+/// idle session keeps the plain row. The halo outlives the stream, covering a
+/// background job or a subagent the turn left running.
+#[gpui::test]
+fn a_busy_session_row_wears_its_halo(cx: &mut TestAppContext) {
+    init_test_app(cx);
+    let (harness, cx) = cx.add_window_view(move |window, cx| {
+        let mut state = state_with_turns("busy-halo", 1);
+        let id = state.active_id.clone().expect("a session");
+        if let Some(session) = state.store.session_mut(&id) {
+            session.id = String::from("halo-row");
+        }
+        state.active_id = Some(String::from("halo-row"));
+        let shell = cx.new(|cx| Shell::build_for_test(window, None, state, cx));
+        Harness { shell }
+    });
+    let shell = cx.update(|_, cx| harness.read(cx).shell.clone());
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(
+        cx.debug_bounds("session-busy-halo-row").is_none(),
+        "an idle session draws no halo"
+    );
+
+    cx.update(|_, cx| {
+        shell.update(cx, |this, cx| {
+            assert!(
+                this.state.begin_turn_in("halo-row", "run").is_some(),
+                "the turn opens"
+            );
+            cx.notify();
+        })
+    });
+    draw_until(cx, "the live turn rings the row", DRAW_UNTIL_MAX, |cx| {
+        cx.debug_bounds("session-busy-halo-row").is_some()
+    });
+    let row = cx.debug_bounds("session-halo-row").expect("the row");
+    let halo = cx.debug_bounds("session-busy-halo-row").expect("the halo");
+    assert!(
+        f32::from(halo.left()) >= f32::from(row.left())
+            && f32::from(halo.right()) <= f32::from(row.right())
+            && f32::from(halo.top()) >= f32::from(row.top())
+            && f32::from(halo.bottom()) <= f32::from(row.bottom()),
+        "the halo stays inside the row so it shifts nothing: row {row:?}, halo {halo:?}"
+    );
+
+    cx.update(|_, cx| {
+        shell.update(cx, |this, cx| {
+            this.state.stop("halo-row");
+            cx.notify();
+        })
+    });
+    draw_until(cx, "the settled row drops the halo", DRAW_UNTIL_MAX, |cx| {
+        cx.debug_bounds("session-busy-halo-row").is_none()
+    });
+
+    let job = cx.update(|_, cx| {
+        shell.update(cx, |this, cx| {
+            let job = this.state.jobs.begin("halo-row", "shell", "sleep 10");
+            cx.notify();
+            job
+        })
+    });
+    draw_until(
+        cx,
+        "a running background job rings the row",
+        DRAW_UNTIL_MAX,
+        |cx| cx.debug_bounds("session-busy-halo-row").is_some(),
+    );
+    cx.update(|_, cx| {
+        shell.update(cx, |this, cx| {
+            assert!(
+                this.state.jobs.finish(&job, agent::jobs::JobStatus::Killed),
+                "the job settles"
+            );
+            cx.notify();
+        })
+    });
+    draw_until(cx, "the settled job drops the halo", DRAW_UNTIL_MAX, |cx| {
+        cx.debug_bounds("session-busy-halo-row").is_none()
+    });
+
+    cx.update(|_, cx| {
+        shell.update(cx, |this, cx| {
+            this.state
+                .subagents
+                .begin("halo-row", "halo-row", 1, 0, "Inspect", "List the files");
+            cx.notify();
+        })
+    });
+    draw_until(
+        cx,
+        "a running subagent rings the row",
+        DRAW_UNTIL_MAX,
+        |cx| cx.debug_bounds("session-busy-halo-row").is_some(),
+    );
+    cx.update(|_, cx| {
+        shell.update(cx, |this, cx| {
+            this.state.subagents.interrupt_session("halo-row");
+            cx.notify();
+        })
+    });
+    draw_until(
+        cx,
+        "the stopped subagent drops the halo",
+        DRAW_UNTIL_MAX,
+        |cx| cx.debug_bounds("session-busy-halo-row").is_none(),
+    );
+}
+
 /// A nickname shared by two providers marks only the chosen provider's row:
 /// the check is the (provider, model) pair, not the bare nickname.
 #[test]

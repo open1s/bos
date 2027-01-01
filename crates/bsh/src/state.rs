@@ -2160,6 +2160,17 @@ impl AppState {
         self.streams.contains_key(id)
     }
 
+    /// Whether a session has work in flight: a live turn (its LLM request and
+    /// tool loop), a compaction, a subagent still running, or a background job
+    /// still writing output. The sidebar marks these sessions so the reader can
+    /// pick out ongoing work from anywhere in the workspace tree.
+    pub(crate) fn session_busy(&self, id: &str) -> bool {
+        self.is_streaming(id)
+            || self.is_compacting(id)
+            || self.running_agents(id) > 0
+            || self.jobs.running_count(id) > 0
+    }
+
     /// The live turn's elapsed whole seconds - the figure its running line paints.
     pub(crate) fn turn_elapsed_seconds(&self) -> Option<u64> {
         Some(self.turn_started?.elapsed().as_secs())
@@ -7524,6 +7535,37 @@ mod tests {
             "the placeholder carries the reason"
         );
     }
+
+    /// The sidebar's ongoing mark covers every kind of work a session can have
+    /// in flight, not only a live turn.
+    #[test]
+    fn a_session_with_work_in_flight_is_busy() {
+        let (mut state, id) = goal_state("session-busy");
+        assert!(!state.session_busy(&id), "an idle session is not busy");
+
+        assert!(state.start_compacting(&id));
+        assert!(state.session_busy(&id), "a compaction counts");
+        state.stop_compacting(&id);
+        assert!(!state.session_busy(&id), "a released compaction clears it");
+
+        state
+            .subagents
+            .begin(&id, &id, 1, 0, "Inspect", "List the files");
+        assert!(state.session_busy(&id), "a running subagent counts");
+        state.subagents.interrupt_session(&id);
+        assert!(!state.session_busy(&id), "a stopped subagent clears it");
+
+        let job = state.jobs.begin(&id, "shell", "sleep 10");
+        assert!(state.session_busy(&id), "a running background job counts");
+        assert!(state.jobs.finish(&job, agent::jobs::JobStatus::Killed));
+        assert!(!state.session_busy(&id), "a settled job clears it");
+
+        let _ = state.begin_turn_in(&id, "work").expect("a turn opens");
+        assert!(state.session_busy(&id), "a live turn counts");
+        state.stop(&id);
+        assert!(!state.session_busy(&id), "a stopped turn clears it");
+    }
+
     /// The next request opens on the checkpoint the summarizer stored, framed
     /// exactly the way the compaction contract frames it.
     #[test]

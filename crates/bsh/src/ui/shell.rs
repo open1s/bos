@@ -6509,9 +6509,18 @@ impl Shell {
         cx.notify();
     }
 
+    /// Whether a session still has work in flight, for the sidebar's ongoing
+    /// mark: the turn, its compaction, background jobs and subagents, plus any
+    /// extension or peer task run this shell is driving for it.
+    pub(crate) fn session_ongoing(&self, id: &str) -> bool {
+        self.state.session_busy(id)
+            || self.task_run_sessions.contains_key(id)
+            || self.peer_task_runs.contains_key(id)
+            || self.peer_delegation_runs.contains_key(id)
+    }
+
     /// Stop everything one session still runs: the live turn, if there is one,
-    /// and every agent it started at any depth, including the ones that
-    /// outlived a settled turn.
+    /// every agent it started at any depth, and the background jobs it owns.
     pub(crate) fn stop_session(&mut self, id: &str, cx: &mut Context<Self>) {
         if self.state.is_streaming(id) {
             self.state.stop(id);
@@ -6519,6 +6528,23 @@ impl Shell {
         let agents = self.state.stop_agents(id);
         if agents > 0 {
             log::info!("session {id}: {agents} agent(s) stopped by the session stop");
+        }
+        let jobs: Vec<String> = self
+            .state
+            .jobs
+            .list_for_session(id)
+            .into_iter()
+            .filter(|job| job.is_running())
+            .map(|job| job.id)
+            .collect();
+        for job in &jobs {
+            self.state.jobs.kill(job);
+        }
+        if !jobs.is_empty() {
+            log::info!(
+                "session {id}: {} job(s) stopped by the session stop",
+                jobs.len()
+            );
         }
         cx.notify();
     }
