@@ -1508,6 +1508,20 @@ impl OpenAiClient {
         self.inner = self.inner.with_read_timeout(timeout);
         self
     }
+
+    /// Connect directly to a local endpoint, bypassing system HTTP proxies.
+    #[must_use]
+    pub fn with_direct_connection(mut self, timeout: std::time::Duration) -> Self {
+        self.inner.client = Arc::new(
+            reqwest::Client::builder()
+                .no_proxy()
+                .connect_timeout(timeout)
+                .read_timeout(timeout)
+                .build()
+                .expect("build direct HTTP client"),
+        );
+        self
+    }
 }
 
 #[async_trait]
