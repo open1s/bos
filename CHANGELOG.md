@@ -1,5 +1,18 @@
 # Changelog
 
+## v4.1.58 (2027-01-01)
+
+- **Decision Intelligence.** Add a structured LLM provider configurable in BSH
+  settings, integrate composition and delegation scoring, and enforce hard
+  model constraints and redaction in decision journals.
+- **MCP context.** Advertise the MCP gateway to the model and support discovery
+  and retrieval of resources, URI templates and prompts.
+- **Tool discovery.** Improve core tool availability and tool schema accounting
+  across turns.
+- **BSH navigation.** Add right-side turn previews and persistent bookmarks,
+  with compact hover marks that vary across four neighboring turns per side.
+
+
 ## v4.1.57 (2026-12-31)
 
 The Decision Intelligence runtime is now available from the Python and

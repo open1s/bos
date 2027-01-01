@@ -41,7 +41,7 @@
 
 ---
 
-> **4.1.57 版本 —— 决策智能现已支持 Python 与 JavaScript。** 有限候选决策（工具排序、模型路由、工具调用前安全判断）可通过 **设置 > 决策智能** 接入可插拔决策模型，并已通过 `nbos.DecisionRuntime` 与 `@open1s/jsbos` 的 `DecisionRuntime` 暴露。默认关闭；支持 shadow/flagged 模式、校准与阈值评估、脱敏决策日志和离线基准测试。详见[更新日志](CHANGELOG.md) 与[决策智能](docs/decision-intelligence.md)。
+> **4.1.58 版本 —— LLM 决策与 BSH 上下文增强。** 可在**设置 > 决策智能**中配置结构化 LLM 决策提供方。决策钩子覆盖工具排序、模型路由、操作安全、组合与委派，并保留策略与审批边界。模型可通过 `mcp` 工具发现和读取资源及提示模板。BSH 新增右侧对话轮次预览和持久收藏。详见[更新日志](CHANGELOG.md)与[决策智能](docs/decision-intelligence.md)。
 
 ## BOS 是什么？
 
