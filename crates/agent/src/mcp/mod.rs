@@ -14,13 +14,13 @@ pub mod protocol;
 pub mod transport;
 
 pub use adapter::McpToolAdapter;
-pub use client::McpClient;
 pub use client::McpError;
+pub use client::{McpClient, McpClientHandler};
 pub use http_transport::HttpTransport;
 pub use policy::{McpDecision, McpEffect, McpPolicy, McpRule};
 pub use protocol::{
     GetPromptResult, JsonRpcError, JsonRpcRequest, JsonRpcResponse, McpPrompt, McpPromptArgument,
-    McpPromptMessage, McpResource, ReadResourceResult, ResourceContents, ServerCapabilities,
-    ToolDefinition,
+    McpPromptMessage, McpResource, McpResourceTemplate, ReadResourceResult, ResourceContents,
+    ServerCapabilities, ToolDefinition,
 };
 pub use transport::StdioTransport;

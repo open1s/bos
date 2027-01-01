@@ -66,7 +66,12 @@ pub struct JsonRpcError {
 }
 
 /// The MCP protocol revision this client speaks.
-pub const PROTOCOL_VERSION: &str = "2025-03-26";
+pub const PROTOCOL_VERSION: &str = "2025-11-25";
+
+/// Revisions supported during initialization.
+pub fn supported_version(version: &str) -> bool {
+    matches!(version, "2025-11-25" | "2025-06-18" | "2025-03-26")
+}
 
 /// Capabilities advertised by an MCP server.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -80,6 +85,9 @@ pub struct ServerCapabilities {
     /// Prompt capability description, or `false` when unsupported.
     #[serde(default)]
     pub prompts: serde_json::Value,
+    /// Additional negotiated capabilities, including extensions.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 impl Default for ServerCapabilities {
@@ -88,6 +96,7 @@ impl Default for ServerCapabilities {
             tools: serde_json::Value::Bool(false),
             resources: serde_json::Value::Bool(false),
             prompts: serde_json::Value::Bool(false),
+            extra: serde_json::Map::new(),
         }
     }
 }
@@ -101,8 +110,18 @@ pub struct ToolDefinition {
     #[serde(default)]
     pub description: String,
     /// JSON schema for the tool arguments.
-    #[serde(default, alias = "inputSchema")]
+    #[serde(default, rename = "inputSchema", alias = "input_schema")]
     pub input_schema: serde_json::Value,
+    /// Optional output schema supplied by the server.
+    #[serde(
+        default,
+        rename = "outputSchema",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub output_schema: Option<serde_json::Value>,
+    /// Additional fields such as titles, annotations, and metadata.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 impl JsonRpcRequest {
@@ -179,7 +198,31 @@ pub struct McpResource {
     #[serde(default)]
     pub description: String,
     /// Optional MIME type.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        rename = "mimeType",
+        alias = "mime_type",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub mime_type: Option<String>,
+    /// Additional fields supplied by the server.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// A URI template advertised by an MCP server.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpResourceTemplate {
+    /// RFC 6570 URI template.
+    pub uri_template: String,
+    /// Human-readable name.
+    pub name: String,
+    /// Optional description.
+    #[serde(default)]
+    pub description: String,
+    /// Expected media type.
+    #[serde(default)]
     pub mime_type: Option<String>,
 }
 
@@ -194,6 +237,9 @@ pub struct McpPrompt {
     /// Optional prompt arguments.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub arguments: Option<Vec<McpPromptArgument>>,
+    /// Additional fields such as title and metadata.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 /// A single argument accepted by an MCP prompt.
@@ -202,6 +248,7 @@ pub struct McpPromptArgument {
     /// Argument name.
     pub name: String,
     /// Argument description.
+    #[serde(default)]
     pub description: String,
     /// Whether the argument is required.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -221,9 +268,13 @@ pub struct ResourceContents {
     /// Resource URI.
     pub uri: String,
     /// Optional MIME type.
+    #[serde(default, rename = "mimeType", alias = "mime_type")]
     pub mime_type: Option<String>,
     /// Optional text body.
     pub text: Option<String>,
+    /// Base64-encoded binary content, when supplied by the server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blob: Option<String>,
 }
 
 /// One message inside a fetched prompt.

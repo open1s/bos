@@ -7,6 +7,7 @@ pub struct HttpTransport {
     base_url: String,
     headers: Vec<(String, String)>,
     session_id: std::sync::Mutex<Option<String>>,
+    protocol_version: std::sync::Mutex<String>,
     egress: EgressSlot,
 }
 
@@ -65,7 +66,33 @@ fn post_json(
     body: Vec<u8>,
     headers: &[(String, String)],
     egress: Option<std::sync::Arc<crate::policy::EgressGate>>,
+    protocol_version: &str,
 ) -> Result<HttpResponse, String> {
+    post_json_with_handler(
+        base_url,
+        session_id,
+        body,
+        headers,
+        egress,
+        protocol_version,
+        None,
+    )
+}
+
+fn post_json_with_handler(
+    base_url: &str,
+    session_id: Option<String>,
+    body: Vec<u8>,
+    headers: &[(String, String)],
+    egress: Option<std::sync::Arc<crate::policy::EgressGate>>,
+    protocol_version: &str,
+    callbacks: Option<(
+        tokio::runtime::Handle,
+        Option<std::sync::Arc<dyn super::client::McpClientHandler>>,
+    )>,
+) -> Result<HttpResponse, String> {
+    let outgoing: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+    let request_session = session_id.clone();
     let agent = match &egress {
         Some(gate) => ureq::Agent::with_parts(
             ureq::config::Config::default(),
@@ -79,9 +106,9 @@ fn post_json(
         .header("Content-Type", "application/json")
         .header("Accept", "application/json, text/event-stream")
         // Required on HTTP requests by the MCP transport specification.
-        .header("MCP-Protocol-Version", super::protocol::PROTOCOL_VERSION);
-    if let Some(sid) = session_id {
-        request = request.header("Mcp-Session-Id", sid);
+        .header("MCP-Protocol-Version", protocol_version);
+    if let Some(sid) = &session_id {
+        request = request.header("Mcp-Session-Id", sid.as_str());
     }
     for (name, value) in configured_headers(headers) {
         request = request.header(name, value);
@@ -103,17 +130,87 @@ fn post_json(
         .headers()
         .get("Mcp-Session-Id")
         .and_then(|v| v.to_str().ok())
-        .map(str::to_string);
+        .map(str::to_string)
+        .or(request_session);
     let content_type = response
         .headers()
         .get("Content-Type")
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_string();
-    let body = response
-        .into_body()
-        .read_to_string()
-        .map_err(|e| format!("Read body error: {e}"))?;
+    let (body, content_type) = if (200..=299).contains(&status)
+        && content_type.contains("text/event-stream")
+        && outgoing.get("method").is_some()
+        && let Some(expected) = outgoing.get("id")
+    {
+        use std::io::{BufRead, Read};
+        let mut reader = std::io::BufReader::new(response.into_body().into_reader());
+        let mut data = String::new();
+        let mut line = String::new();
+        let mut found = None;
+        for _ in 0..100_000 {
+            line.clear();
+            let count = (&mut reader)
+                .take(16 * 1024 * 1024 + 1)
+                .read_line(&mut line)
+                .map_err(|error| format!("SSE read error: {error}"))?;
+            if count == 0 {
+                break;
+            }
+            if count > 16 * 1024 * 1024 || data.len() + count > 16 * 1024 * 1024 {
+                return Err("MCP SSE event exceeds size limit".into());
+            }
+            let line = line.trim_end_matches(['\r', '\n']);
+            if let Some(part) = line.strip_prefix("data:") {
+                data.push_str(part.strip_prefix(' ').unwrap_or(part));
+                data.push('\n');
+            } else if line.is_empty() && !data.is_empty() {
+                let event: serde_json::Value = serde_json::from_str(data.trim_end())
+                    .map_err(|error| format!("Invalid MCP SSE event: {error}"))?;
+                data.clear();
+                if event.get("method").is_some() {
+                    if event.get("id").is_some_and(|id| !id.is_null()) {
+                        let reply = if let Some((runtime, handler)) = &callbacks {
+                            runtime
+                                .block_on(super::client::answer_request(handler.as_deref(), &event))
+                        } else {
+                            serde_json::json!({"jsonrpc":"2.0","id":event["id"],"error":{"code":-32601,"message":"Method not found"}})
+                        };
+                        post_json(
+                            base_url,
+                            session_id.clone(),
+                            serde_json::to_vec(&reply).map_err(|error| error.to_string())?,
+                            headers,
+                            egress.clone(),
+                            protocol_version,
+                        )?;
+                    } else if let Some((runtime, Some(handler))) = &callbacks
+                        && let Some(method) =
+                            event.get("method").and_then(serde_json::Value::as_str)
+                    {
+                        runtime.block_on(handler.notification(
+                            method,
+                            event.get("params").cloned().unwrap_or_default(),
+                        ));
+                    }
+                } else if event.get("id") == Some(expected) {
+                    found = Some(event.to_string());
+                    break;
+                }
+            }
+        }
+        (
+            found
+                .ok_or_else(|| "MCP SSE stream ended without the requested response".to_string())?,
+            "application/json".to_string(),
+        )
+    } else {
+        let body = response
+            .into_body()
+            .read_to_string()
+            .map_err(|e| format!("Read body error: {e}"))?;
+        (body, content_type)
+    };
 
     Ok(HttpResponse {
         status,
@@ -130,6 +227,7 @@ impl HttpTransport {
             base_url: base_url.into().trim_end_matches('/').to_string(),
             headers: Vec::new(),
             session_id: std::sync::Mutex::new(None),
+            protocol_version: std::sync::Mutex::new(super::protocol::PROTOCOL_VERSION.to_string()),
             egress: std::sync::Arc::new(std::sync::Mutex::new(None)),
         }
     }
@@ -140,6 +238,7 @@ impl HttpTransport {
             base_url: base_url.into().trim_end_matches('/').to_string(),
             headers: Vec::new(),
             session_id: std::sync::Mutex::new(None),
+            protocol_version: std::sync::Mutex::new(super::protocol::PROTOCOL_VERSION.to_string()),
             egress,
         }
     }
@@ -167,14 +266,32 @@ impl HttpTransport {
 
     /// Post one JSON-RPC message and return the response body.
     pub async fn send(&self, msg: &serde_json::Value) -> Result<String, HttpTransportError> {
+        self.send_with_handler(msg, None).await
+    }
+
+    pub(crate) async fn send_with_handler(
+        &self,
+        msg: &serde_json::Value,
+        handler: Option<std::sync::Arc<dyn super::client::McpClientHandler>>,
+    ) -> Result<String, HttpTransportError> {
+        let runtime = tokio::runtime::Handle::current();
         let base_url = self.base_url.clone();
         let body = serde_json::to_vec(msg).map_err(|e| HttpTransportError::Http(e.to_string()))?;
         let session_id = self.session_id.lock().unwrap().clone();
         let headers = self.headers.clone();
         let egress = self.egress();
+        let version = self.protocol_version.lock().unwrap().clone();
 
         let response = tokio::task::spawn_blocking(move || {
-            post_json(&base_url, session_id, body, &headers, egress)
+            post_json_with_handler(
+                &base_url,
+                session_id,
+                body,
+                &headers,
+                egress,
+                &version,
+                Some((runtime, handler)),
+            )
         })
         .await
         .map_err(|e| HttpTransportError::Http(format!("Join error: {e}")))?
@@ -201,6 +318,10 @@ impl HttpTransport {
         }
 
         Ok(response.body)
+    }
+
+    pub(crate) fn set_protocol_version(&self, version: &str) {
+        *self.protocol_version.lock().unwrap() = version.to_string();
     }
 
     /// The current MCP session id, if any.
@@ -404,7 +525,15 @@ mod tests {
               Mcp-Session-Id: session-7\r\nContent-Length: 11\r\n\
               Connection: close\r\n\r\n{\"ok\":true}",
         );
-        let response = post_json(&url, None, b"{}".to_vec(), &[], None).expect("request succeeds");
+        let response = post_json(
+            &url,
+            None,
+            b"{}".to_vec(),
+            &[],
+            None,
+            super::super::protocol::PROTOCOL_VERSION,
+        )
+        .expect("request succeeds");
         handle.join().expect("server thread");
 
         assert_eq!(response.status, 200);
@@ -422,6 +551,7 @@ mod tests {
             b"{}".to_vec(),
             &[],
             None,
+            super::super::protocol::PROTOCOL_VERSION,
         )
         .expect("request");
         handle.join().expect("server thread");
@@ -448,8 +578,15 @@ mod tests {
             "mcp",
         ));
         let url = format!("http://{address}/mcp");
-        let error = post_json(&url, None, b"{}".to_vec(), &[], Some(gate))
-            .expect_err("the empty allowlist denies 127.0.0.1");
+        let error = post_json(
+            &url,
+            None,
+            b"{}".to_vec(),
+            &[],
+            Some(gate),
+            super::super::protocol::PROTOCOL_VERSION,
+        )
+        .expect_err("the empty allowlist denies 127.0.0.1");
         assert!(
             error.contains("egress-not-allowlisted"),
             "the refusal names the rule: {error}"
@@ -485,8 +622,15 @@ mod tests {
             "preset",
             "mcp",
         ));
-        let response = post_json(&url, None, b"{}".to_vec(), &[], Some(gate))
-            .expect("an allowlisted address connects");
+        let response = post_json(
+            &url,
+            None,
+            b"{}".to_vec(),
+            &[],
+            Some(gate),
+            super::super::protocol::PROTOCOL_VERSION,
+        )
+        .expect("an allowlisted address connects");
         handle.join().expect("server thread");
         assert_eq!(response.body, "{\"ok\":true}");
     }
@@ -510,10 +654,21 @@ mod tests {
             request
         });
         let url = format!("http://{address}/mcp");
-        post_json(&url, None, b"{}".to_vec(), &[], None).expect("request");
+        post_json(
+            &url,
+            None,
+            b"{}".to_vec(),
+            &[],
+            None,
+            super::super::protocol::PROTOCOL_VERSION,
+        )
+        .expect("request");
         let request = handle.join().expect("server thread").to_ascii_lowercase();
         assert!(
-            request.contains("mcp-protocol-version: 2025-03-26"),
+            request.contains(&format!(
+                "mcp-protocol-version: {}",
+                super::super::protocol::PROTOCOL_VERSION
+            )),
             "{request}"
         );
         assert!(

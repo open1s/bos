@@ -1303,9 +1303,14 @@ fn build_agent_for_session_inner(
         })
         .cloned()
         .collect();
-    if mcp_tools.len() > crate::mcp::MCP_GATEWAY_THRESHOLD {
+    let mcp_gateway = mcp.gateway(
+        mcp_tools.clone(),
+        eff.preset_mcps.as_deref(),
+        eff.preset_mcp_tools.is_none(),
+    );
+    if mcp_tools.len() > crate::mcp::MCP_GATEWAY_THRESHOLD || mcp_gateway.has_context() {
         let gateway = Arc::new(DeclaredAsyncTool::new(
-            Arc::new(crate::mcp::McpGateway::new(mcp_tools.clone())),
+            Arc::new(mcp_gateway),
             declare("mcp_gateway"),
         ));
         match agent.try_add_async_tool(gateway) {
@@ -9868,7 +9873,9 @@ mod tests {
         }
         let withheld = built.agent.tool_admission().withheld_names();
         assert!(
-            !withheld.iter().any(|name| name == "bash" || name == "read_file"),
+            !withheld
+                .iter()
+                .any(|name| name == "bash" || name == "read_file"),
             "core tools are not withheld: {withheld:?}"
         );
         assert!(
@@ -10863,6 +10870,36 @@ mod tests {
             caps.iter()
                 .any(|cap| cap.name == "github_search" && !cap.description.is_empty()),
             "the MCP tool is listed with its description: {caps:?}"
+        );
+    }
+
+    #[test]
+    fn mcp_context_is_advertised_to_the_model_without_any_tools() {
+        let pool = crate::mcp::McpPool::with_context_client(agent::mcp::McpClient::connect_http(
+            "http://127.0.0.1:1",
+        ));
+        let built = build_agent(
+            &bare(),
+            &Vault::disabled(),
+            &SessionChoice::default(),
+            &pool,
+        );
+        let tool = built
+            .agent
+            .model_tools()
+            .into_iter()
+            .find(|tool| tool.name == "mcp")
+            .expect("resource and prompt discovery is advertised to the model");
+        let schema = serde_json::to_string(&tool).unwrap();
+        for action in ["discover", "read", "prompt"] {
+            assert!(schema.contains(action), "{action} missing from {schema}");
+        }
+        assert!(
+            built
+                .agent
+                .config()
+                .system_prompt
+                .contains(crate::prompts::MCP_GATEWAY)
         );
     }
 

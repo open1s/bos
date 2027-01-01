@@ -5,8 +5,8 @@ use tokio::sync::Mutex;
 
 use super::http_transport::HttpTransport;
 use super::protocol::{
-    JsonRpcRequest, JsonRpcResponse, McpPrompt, McpResource, ReadResourceResult,
-    ServerCapabilities, ToolDefinition,
+    JsonRpcRequest, JsonRpcResponse, McpPrompt, McpResource, McpResourceTemplate,
+    ReadResourceResult, ServerCapabilities, ToolDefinition,
 };
 use super::transport::StdioTransport;
 
@@ -113,6 +113,61 @@ pub struct McpClient {
     /// Set when a call was abandoned at its deadline: the response stream is
     /// ambiguous, so further calls refuse until restart() re-establishes it.
     retired: std::sync::atomic::AtomicBool,
+    client_handler: Option<Arc<dyn McpClientHandler>>,
+}
+
+/// Host-controlled handling of server requests.
+#[async_trait::async_trait]
+pub trait McpClientHandler: Send + Sync {
+    /// Whether the host offers this protocol method to the server.
+    fn supports(&self, method: &str) -> bool;
+
+    /// Handle a request after applying host consent and validation policies.
+    async fn handle(
+        &self,
+        method: &str,
+        params: serde_json::Value,
+    ) -> Result<serde_json::Value, super::protocol::JsonRpcError>;
+
+    /// Observe a server notification without granting it authority.
+    async fn notification(&self, _method: &str, _params: serde_json::Value) {}
+}
+
+pub(crate) async fn answer_request(
+    handler: Option<&dyn McpClientHandler>,
+    message: &serde_json::Value,
+) -> serde_json::Value {
+    let id = message["id"].clone();
+    let method = message["method"].as_str().unwrap_or("");
+    let result = if method == "ping" {
+        Ok(serde_json::json!({}))
+    } else if let Some(handler) = handler
+        && matches!(
+            method,
+            "roots/list" | "sampling/createMessage" | "elicitation/create"
+        )
+        && handler.supports(method)
+    {
+        handler
+            .handle(
+                method,
+                message
+                    .get("params")
+                    .cloned()
+                    .unwrap_or_else(|| serde_json::json!({})),
+            )
+            .await
+    } else {
+        Err(super::protocol::JsonRpcError {
+            code: -32601,
+            message: format!("Method not found: {method}"),
+            data: None,
+        })
+    };
+    match result {
+        Ok(result) => serde_json::json!({"jsonrpc": "2.0", "id": id, "result": result}),
+        Err(error) => serde_json::json!({"jsonrpc": "2.0", "id": id, "error": error}),
+    }
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -147,6 +202,7 @@ impl McpClient {
             last_communication: std::sync::Mutex::new(None),
             call_timeout: Duration::from_secs(60),
             retired: std::sync::atomic::AtomicBool::new(false),
+            client_handler: None,
         })
     }
 
@@ -188,6 +244,7 @@ impl McpClient {
             last_communication: std::sync::Mutex::new(None),
             call_timeout: Duration::from_secs(60),
             retired: std::sync::atomic::AtomicBool::new(false),
+            client_handler: None,
         }
     }
 
@@ -197,6 +254,36 @@ impl McpClient {
     pub fn with_call_timeout(mut self, timeout: Duration) -> Self {
         self.call_timeout = timeout;
         self
+    }
+
+    /// Install an opt-in handler. The handler must not call
+    /// back into this client while handling a request.
+    pub fn with_client_handler(mut self, handler: Arc<dyn McpClientHandler>) -> Self {
+        self.client_handler = Some(handler);
+        self
+    }
+
+    fn client_capabilities(&self) -> serde_json::Value {
+        let mut caps = serde_json::Map::new();
+        if let Some(handler) = &self.client_handler {
+            for (method, name) in [
+                ("roots/list", "roots"),
+                ("sampling/createMessage", "sampling"),
+                ("elicitation/create", "elicitation"),
+            ] {
+                if handler.supports(method) {
+                    caps.insert(
+                        name.into(),
+                        if name == "elicitation" {
+                            serde_json::json!({"form": {}})
+                        } else {
+                            serde_json::json!({})
+                        },
+                    );
+                }
+            }
+        }
+        caps.into()
     }
 
     /// Run the MCP initialize handshake and cache the server capabilities.
@@ -209,7 +296,7 @@ impl McpClient {
                 "initialize",
                 Some(serde_json::json!({
                     "protocolVersion": super::protocol::PROTOCOL_VERSION,
-                    "capabilities": {},
+                    "capabilities": self.client_capabilities(),
                     "clientInfo": {
                         "name": "brainos-agent",
                         "version": "1.0.0"
@@ -229,6 +316,21 @@ impl McpClient {
 
         if let Some(error) = resp.error {
             return Err(McpError::InitFailed(error.message));
+        }
+
+        let version = resp
+            .result
+            .as_ref()
+            .and_then(|result| result.get("protocolVersion"))
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| McpError::InitFailed("missing protocolVersion".into()))?;
+        if !super::protocol::supported_version(version) {
+            return Err(McpError::InitFailed(format!(
+                "unsupported protocol version {version}"
+            )));
+        }
+        if let TransportBackend::Http(transport) = &*self.transport.lock().await {
+            transport.set_protocol_version(version);
         }
 
         let capabilities = resp
@@ -321,26 +423,57 @@ impl McpClient {
 
     /// List the tools the server exposes.
     pub async fn list_tools(&self) -> Result<Vec<ToolDefinition>, McpError> {
-        let resp = self.call("tools/list", None).await?;
+        self.list_pages("tools/list", "tools").await
+    }
 
-        if let Some(error) = resp.error {
-            return Err(McpError::Server {
-                code: error.code,
-                message: error.message,
-            });
+    async fn list_pages<T: serde::de::DeserializeOwned>(
+        &self,
+        method: &str,
+        field: &str,
+    ) -> Result<Vec<T>, McpError> {
+        let mut cursor: Option<String> = None;
+        let mut seen = std::collections::HashSet::new();
+        let mut items = Vec::new();
+        for _ in 0..1000 {
+            let params = cursor
+                .as_ref()
+                .map(|cursor| serde_json::json!({"cursor": cursor}));
+            let response = self.call(method, params).await?;
+            if let Some(error) = response.error {
+                return Err(McpError::Server {
+                    code: error.code,
+                    message: error.message,
+                });
+            }
+            let result = response
+                .result
+                .ok_or_else(|| McpError::Protocol(format!("{method} returned no result")))?;
+            let page = result.get(field).cloned().unwrap_or_else(|| result.clone());
+            let page: Vec<T> = serde_json::from_value(page)
+                .map_err(|error| McpError::Protocol(format!("{method}: {error}")))?;
+            items.extend(page);
+            if items.len() > 100_000 {
+                return Err(McpError::Protocol(format!(
+                    "{method} exceeded the item limit"
+                )));
+            }
+            cursor = result
+                .get("nextCursor")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned);
+            match &cursor {
+                Some(next) if !seen.insert(next.clone()) => {
+                    return Err(McpError::Protocol(format!(
+                        "{method} repeated a pagination cursor"
+                    )));
+                }
+                Some(_) => {}
+                None => return Ok(items),
+            }
         }
-
-        let tools = resp
-            .result
-            .as_ref()
-            .and_then(|v| v.get("tools"))
-            .cloned()
-            .unwrap_or(serde_json::json!([]));
-
-        let defs: Vec<ToolDefinition> =
-            serde_json::from_value(tools).map_err(|e| McpError::Protocol(e.to_string()))?;
-
-        Ok(defs)
+        Err(McpError::Protocol(format!(
+            "{method} exceeded the page limit"
+        )))
     }
 
     /// Invoke a tool by name with JSON arguments.
@@ -378,25 +511,13 @@ impl McpClient {
 
     /// List the resources the server exposes.
     pub async fn list_resources(&self) -> Result<Vec<McpResource>, McpError> {
-        let resp = self.call("resources/list", None).await?;
+        self.list_pages("resources/list", "resources").await
+    }
 
-        if let Some(error) = resp.error {
-            return Err(McpError::Server {
-                code: error.code,
-                message: error.message,
-            });
-        }
-
-        match resp.result {
-            Some(result) => {
-                // MCP returns: { "resources": [...], "nextCursor": ... }
-                let resources = result.get("resources").cloned().unwrap_or(result);
-                let res: Vec<McpResource> = serde_json::from_value(resources)
-                    .map_err(|e| McpError::Protocol(e.to_string()))?;
-                Ok(res)
-            }
-            None => Ok(vec![]),
-        }
+    /// List URI templates, including every page.
+    pub async fn list_resource_templates(&self) -> Result<Vec<McpResourceTemplate>, McpError> {
+        self.list_pages("resources/templates/list", "resourceTemplates")
+            .await
     }
 
     /// Read one resource by URI.
@@ -429,23 +550,12 @@ impl McpClient {
 
     /// List the prompts the server exposes, or an empty list on error.
     pub async fn list_prompts(&self) -> Vec<McpPrompt> {
-        match self.call("prompts/list", None).await {
-            Ok(resp) => {
-                if resp.error.is_some() {
-                    return vec![];
-                }
+        self.try_list_prompts().await.unwrap_or_default()
+    }
 
-                match resp.result {
-                    Some(result) => {
-                        // MCP returns: { "prompts": [...], "nextCursor": ... }
-                        let prompts = result.get("prompts").cloned().unwrap_or(result);
-                        serde_json::from_value(prompts).unwrap_or_default()
-                    }
-                    None => vec![],
-                }
-            }
-            Err(_) => vec![],
-        }
+    /// List prompts with errors preserved for callers that need diagnostics.
+    pub async fn try_list_prompts(&self) -> Result<Vec<McpPrompt>, McpError> {
+        self.list_pages("prompts/list", "prompts").await
     }
 
     /// Fetch one prompt by name, with optional arguments.
@@ -478,6 +588,72 @@ impl McpClient {
             .ok_or_else(|| McpError::Protocol("No result in response".to_string()))?;
 
         Self::parse_prompt_result(result)
+    }
+
+    async fn request_result(
+        &self,
+        method: &str,
+        params: Option<serde_json::Value>,
+    ) -> Result<serde_json::Value, McpError> {
+        let response = self.call(method, params).await?;
+        if let Some(error) = response.error {
+            return Err(McpError::Server {
+                code: error.code,
+                message: error.message,
+            });
+        }
+        response
+            .result
+            .ok_or_else(|| McpError::Protocol(format!("{method} returned no result")))
+    }
+
+    /// Subscribe to changes for a resource when the server supports subscriptions.
+    pub async fn subscribe_resource(&self, uri: &str) -> Result<(), McpError> {
+        self.request_result("resources/subscribe", Some(serde_json::json!({"uri": uri})))
+            .await?;
+        Ok(())
+    }
+
+    /// Stop a resource subscription.
+    pub async fn unsubscribe_resource(&self, uri: &str) -> Result<(), McpError> {
+        self.request_result(
+            "resources/unsubscribe",
+            Some(serde_json::json!({"uri": uri})),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Request argument completions for a prompt or resource template.
+    pub async fn complete(
+        &self,
+        reference: serde_json::Value,
+        argument: serde_json::Value,
+        context: Option<serde_json::Value>,
+    ) -> Result<serde_json::Value, McpError> {
+        let mut params = serde_json::json!({"ref": reference, "argument": argument});
+        if let Some(context) = context {
+            params["context"] = context;
+        }
+        self.request_result("completion/complete", Some(params))
+            .await
+    }
+
+    /// Set the server's logging threshold.
+    pub async fn set_logging_level(&self, level: &str) -> Result<(), McpError> {
+        self.request_result(
+            "logging/setLevel",
+            Some(serde_json::json!({"level": level})),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Send a liveness probe.
+    pub async fn ping(&self) -> Result<(), McpError> {
+        self.request_result("ping", None).await?;
+        *self.last_ping.lock().unwrap() = Some(Instant::now());
+        Ok(())
     }
 
     /// The capabilities captured during initialization, if any.
@@ -561,27 +737,22 @@ impl McpClient {
                         if let Some(request_id) = message.get("id")
                             && !request_id.is_null()
                         {
-                            let method = message
-                                .get("method")
-                                .and_then(serde_json::Value::as_str)
-                                .unwrap_or("");
-                            let reply = if method == "ping" {
-                                serde_json::json!({
-                                    "jsonrpc": "2.0",
-                                    "id": request_id.clone(),
-                                    "result": {}
-                                })
-                            } else {
-                                serde_json::json!({
-                                    "jsonrpc": "2.0",
-                                    "id": request_id.clone(),
-                                    "error": {
-                                        "code": -32601,
-                                        "message": format!("Method not found: {method}")
-                                    }
-                                })
-                            };
+                            let reply =
+                                answer_request(self.client_handler.as_deref(), &message).await;
                             transport.send(&serde_json::to_vec(&reply)?).await?;
+                        } else if let Some(handler) = &self.client_handler
+                            && let Some(method) =
+                                message.get("method").and_then(serde_json::Value::as_str)
+                        {
+                            handler
+                                .notification(
+                                    method,
+                                    message
+                                        .get("params")
+                                        .cloned()
+                                        .unwrap_or(serde_json::Value::Null),
+                                )
+                                .await;
                         }
                         continue;
                     }
@@ -595,7 +766,7 @@ impl McpClient {
             }
             TransportBackend::Http(transport) => {
                 let body = transport
-                    .send(&serde_json::to_value(&req)?)
+                    .send_with_handler(&serde_json::to_value(&req)?, self.client_handler.clone())
                     .await
                     .map_err(|e| McpError::HttpTransport(e.to_string()))?;
                 serde_json::from_str(&body)
@@ -609,11 +780,13 @@ impl McpClient {
         method: &str,
         params: Option<serde_json::Value>,
     ) -> Result<(), McpError> {
-        let req = serde_json::json!({
+        let mut req = serde_json::json!({
             "jsonrpc": "2.0",
-            "method": method,
-            "params": params
+            "method": method
         });
+        if let Some(params) = params {
+            req["params"] = params;
+        }
         let json = serde_json::to_vec(&req)?;
         let mut guard = self.transport.lock().await;
         match &mut *guard {
@@ -671,6 +844,147 @@ impl McpClient {
 #[cfg(test)]
 mod tests {
     use super::McpClient;
+
+    #[tokio::test]
+    async fn http_stream_answers_server_requests_without_waiting_for_eof() {
+        use std::io::{BufRead, Read, Write};
+        struct Roots;
+        #[async_trait::async_trait]
+        impl super::McpClientHandler for Roots {
+            fn supports(&self, method: &str) -> bool {
+                method == "roots/list"
+            }
+            async fn handle(
+                &self,
+                _: &str,
+                _: serde_json::Value,
+            ) -> Result<serde_json::Value, super::super::protocol::JsonRpcError> {
+                Ok(serde_json::json!({"roots": [{"uri": "file:///workspace"}]}))
+            }
+        }
+        fn receive(stream: &mut std::net::TcpStream) -> serde_json::Value {
+            let mut reader = std::io::BufReader::new(stream);
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some((key, value)) = line.split_once(':')
+                    && key.eq_ignore_ascii_case("content-length")
+                {
+                    length = value.trim().parse().unwrap();
+                }
+            }
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).unwrap();
+            serde_json::from_slice(&body).unwrap()
+        }
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (done, wait) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let init = receive(&mut stream);
+            stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nMcp-Session-Id: test\r\nConnection: close\r\n\r\n").unwrap();
+            stream
+                .write_all(b"data: {\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"roots/list\"}\n\n")
+                .unwrap();
+            stream.flush().unwrap();
+            let (mut reply, _) = listener.accept().unwrap();
+            assert_eq!(
+                receive(&mut reply)["result"]["roots"][0]["uri"],
+                "file:///workspace"
+            );
+            reply
+                .write_all(
+                    b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .unwrap();
+            write!(stream, "data: {}\n\n", serde_json::json!({"jsonrpc":"2.0","id":init["id"],"result":{"protocolVersion":"2025-06-18","capabilities":{}}})).unwrap();
+            stream.flush().unwrap();
+            let (mut notify, _) = listener.accept().unwrap();
+            assert_eq!(receive(&mut notify)["method"], "notifications/initialized");
+            notify
+                .write_all(
+                    b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .unwrap();
+            let _ = wait.recv_timeout(std::time::Duration::from_secs(5));
+        });
+        let client = McpClient::connect_http(format!("http://{address}/mcp"))
+            .with_client_handler(std::sync::Arc::new(Roots))
+            .with_call_timeout(std::time::Duration::from_secs(4));
+        client.initialize().await.unwrap();
+        done.send(()).unwrap();
+        server.join().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn paginated_discovery_and_opt_in_roots() {
+        struct Roots;
+        #[async_trait::async_trait]
+        impl super::McpClientHandler for Roots {
+            fn supports(&self, method: &str) -> bool {
+                method == "roots/list"
+            }
+
+            async fn handle(
+                &self,
+                _: &str,
+                _: serde_json::Value,
+            ) -> Result<serde_json::Value, super::super::protocol::JsonRpcError> {
+                Ok(serde_json::json!({"roots": [{"uri": "file:///workspace"}]}))
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("server.py"),
+            r#"
+import json, sys
+def read(): return json.loads(sys.stdin.readline())
+def send(x):
+    print(json.dumps(dict(jsonrpc="2.0", **x)), flush=True)
+r = read()
+assert r["params"]["capabilities"] == {"roots": {}}
+send({"id": 99, "method": "roots/list"})
+assert read()["result"]["roots"][0]["uri"] == "file:///workspace"
+send({"id": r["id"], "result": {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}}}})
+assert read()["method"] == "notifications/initialized"
+for method, key, item in [
+    ("tools/list", "tools", {"name": "a", "inputSchema": {"type": "object"}}),
+    ("resources/list", "resources", {"uri": "test://a", "name": "a", "mimeType": "text/plain"}),
+    ("prompts/list", "prompts", {"name": "a"}),
+    ("resources/templates/list", "resourceTemplates", {"uriTemplate": "test://{id}", "name": "a"})
+]:
+    r = read()
+    assert r["method"] == method
+    send({"id": r["id"], "result": {key: [item], "nextCursor": "next"}})
+    r = read()
+    assert r["params"]["cursor"] == "next"
+    send({"id": r["id"], "result": {key: [item]}})
+"#,
+        )
+        .unwrap();
+        let client = McpClient::spawn_with("python3", &["server.py"], &[], Some(dir.path()))
+            .await
+            .unwrap()
+            .with_client_handler(std::sync::Arc::new(Roots));
+        client.initialize().await.unwrap();
+        let tools = client.list_tools().await.unwrap();
+        assert_eq!(tools.len(), 2);
+        assert_eq!(tools[0].input_schema["type"], "object");
+        assert_eq!(
+            client.list_resources().await.unwrap()[0]
+                .mime_type
+                .as_deref(),
+            Some("text/plain")
+        );
+        assert_eq!(client.try_list_prompts().await.unwrap().len(), 2);
+        assert_eq!(client.list_resource_templates().await.unwrap().len(), 2);
+    }
 
     /// A server request is answered with JSON-RPC "method not found" before
     /// the real response is read, so the server is never left waiting.
