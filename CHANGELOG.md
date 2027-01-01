@@ -1,5 +1,18 @@
 # Changelog
 
+## v4.1.59 (2027-01-01)
+
+- **Compact runtime context.** Auto-injected runtime context now carries only the
+  current working directory and host operating system/architecture, removing
+  workspace layout, sandbox, permission, approval, preset, delegation and
+  host-policy text from the snapshot.
+- **Accurate context meter.** The system-prompt bucket now counts the assembled
+  persona and the latest turn's injected runtime, time and instruction context,
+  instead of pricing only the configured static prompt.
+- **Tighter prompts.** Tool guidance and shipped preset personas are rewritten
+  with explicit rules for tool-first shell use, mail routing, delegation waves,
+  and action-first reporting.
+
 ## v4.1.58 (2027-01-01)
 
 - **Decision Intelligence.** Add a structured LLM provider configurable in BSH

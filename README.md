@@ -41,13 +41,13 @@
 
 ---
 
-> **Release 4.1.58 — LLM decisions and richer BSH context.**
-> Configure a structured LLM decision provider in **Settings > Decision**.
-> Decision hooks cover tool ranking, model routing, action safety, composition
-> and delegation while preserving policy and approval boundaries. MCP resources
-> and prompts are discoverable and retrievable by the model through the
-> `mcp` tool. BSH also adds right-side turn previews and persistent bookmarks.
-> See the [changelog](CHANGELOG.md) and [Decision Intelligence](docs/decision-intelligence.md).
+> **Release 4.1.59 — Leaner runtime context and accurate context metering.**
+> Auto-injected runtime context now carries only the current working directory
+> and host OS/architecture. The context meter's system-prompt bucket counts the
+> assembled persona plus injected runtime, time and instruction context. Tool
+> guidance and shipped preset personas are tighter and more explicit, with
+> clearer rules for mail routing, delegation waves and verification.
+> See the [changelog](CHANGELOG.md).
 
 ## What is BOS?
 
