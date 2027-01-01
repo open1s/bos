@@ -105,8 +105,8 @@ persona lives - `[agent] complete` for a workspace persona, or the preset's own
 `complete` field for a preset persona - and clicking the composer badge returns
 to the slot composition. The build reports `persona_complete` and
 `execution_footer` on `instruction.build`. The runtime-context message is never
-suppressed: BSH's snapshot is the model's one source of sandbox, permission and
-preset truth.
+suppressed: BSH's snapshot carries the working directory and host operating
+system; sandbox, permission and preset truth ride on the resolved tool runtime.
 
 ### Providers
 

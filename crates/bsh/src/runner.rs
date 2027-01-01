@@ -1050,10 +1050,16 @@ mod tests {
             "the time-context follows the snapshot: {}",
             rows[1]
         );
-        assert!(rows[0].contains(&format!("cwd: {root:?}")), "{}", rows[0]);
-        assert!(rows[0].contains("sandbox: confined to workspace"));
-        assert!(rows[0].contains("permission: workspace-write"));
-        assert!(rows[0].contains("preset: standard"));
+        assert!(
+            rows[0].contains(&format!("Current working directory: {root:?}.")),
+            "{}",
+            rows[0]
+        );
+        assert!(rows[0].contains(&format!(
+            "Operating system: {} ({}).",
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        )));
         assert!(
             rows[2].contains("Instructions from: AGENTS.md") && rows[2].contains("workspace rule"),
             "the instruction message follows the frame: {}",
@@ -1662,12 +1668,8 @@ mod tests {
         let rows = captured_text(&seen);
         assert_eq!(rows.len(), 3, "snapshot, time and input: {rows:?}");
         assert!(rows[0].starts_with(crate::context::RUNTIME_CONTEXT_PREAMBLE));
-        assert!(
-            rows[0].contains(crate::context::SUBAGENT_CONTEXT),
-            "the child snapshot carries the delegation scope: {}",
-            rows[0]
-        );
-        assert!(rows[0].contains("permission: workspace-write"));
+        assert!(rows[0].contains("Current working directory:"));
+        assert!(rows[0].contains("Operating system:"));
         assert!(rows[1].starts_with(crate::context::TIME_CONTEXT_PREAMBLE));
         assert_eq!(rows[2], "do the task");
 

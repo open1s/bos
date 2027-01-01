@@ -205,8 +205,8 @@ BSH adopts capability-gating (its `append_tool_guidance` is the same idea), the
 "one sentence at the point of use" rule, and the question semantics. It cannot
 adopt runtime interpolation: BSH sends one static system prompt for the build,
 so per-turn facts arrive as user-role context instead. BSH's runtime snapshot
-already carries cwd, the host operating system and architecture, the workspace
-layout, sandbox, permission and preset.
+carries only the working directory and the host operating system and
+architecture.
 
 ### Why the first BSH revision was too long
 
