@@ -686,8 +686,8 @@ fn build_agent_for_session_inner(
             "persona complete: session {session} sends the persona plus the harness execution footer; the identity, workflow and tool guidance are omitted"
         );
     }
-    let persona = crate::prompts::with_grill_prelude(eff.llm_system_prompt());
-    let mut system_prompt = agent::prompts::compose_system_prompt_with(&persona, persona_complete);
+    let persona = eff.llm_system_prompt();
+    let mut system_prompt = agent::prompts::compose_system_prompt_with(persona, persona_complete);
     if persona_complete {
         system_prompt.push_str(
             "
@@ -10149,8 +10149,8 @@ mod tests {
         let built = build(&settings);
         let prompt = &built.agent.config().system_prompt;
         assert!(
-            prompt.starts_with(crate::prompts::GRILL_ME_PERSONA),
-            "the grill rule opens the persona even in complete mode"
+            prompt.starts_with("You are a helpful software engineer assistant."),
+            "complete mode starts with the supplied persona"
         );
         assert!(
             prompt.contains("You are a helpful software engineer assistant."),
@@ -10208,8 +10208,8 @@ mod tests {
         let built = build(&settings);
         let prompt = &built.agent.config().system_prompt;
         assert!(
-            prompt.starts_with(crate::prompts::GRILL_ME_PERSONA),
-            "the grill rule opens a saved preset persona too"
+            prompt.starts_with("You are terse."),
+            "a complete preset starts with the supplied persona"
         );
         assert!(
             prompt.contains("You are terse."),
@@ -10425,58 +10425,22 @@ mod tests {
         );
     }
 
-    /// The shipped personas are the pinned constants, and their bullets survive
-    /// an edit: a deleted line is a changed persona, not a cosmetic diff.
     #[test]
-    fn the_shipped_personas_are_pinned_and_keep_their_bullets() {
-        let roster: [(&str, &str, &[&str]); 3] = [
-            (
-                "federation",
-                crate::prompts::FEDERATION_PERSONA,
-                &[
-                    "Plan the batches first",
-                    "Never serialize what can be batched",
-                    "Let the tools do the work",
-                    "Hold the same engineering discipline",
-                ],
-            ),
-            (
-                "creator",
-                crate::prompts::CREATOR_PERSONA,
-                &[
-                    "Read before writing",
-                    "Ship the smallest package",
-                    "Follow the shipped formats exactly",
-                    "Keep every change reversible",
-                    "Prove it loads",
-                ],
-            ),
-            (
-                "read-only",
-                crate::prompts::READ_ONLY_PERSONA,
-                &[
-                    "Ground every claim in something you read",
-                    "Search the web when the workspace cannot answer",
-                    "Verify by reading more",
-                    "End concrete",
-                ],
-            ),
-        ];
-        for (id, persona, bullets) in roster {
+    fn shipped_presets_use_only_their_specific_persona() {
+        for (id, persona) in [
+            ("federation", crate::prompts::FEDERATION_PERSONA),
+            ("creator", crate::prompts::CREATOR_PERSONA),
+            ("read-only", crate::prompts::READ_ONLY_PERSONA),
+        ] {
             let preset = crate::settings::global::built_in_preset(id).expect("a shipped preset");
-            let composed = crate::prompts::preset_persona(persona);
-            assert_eq!(
-                preset.system_prompt.as_deref(),
-                Some(composed.as_str()),
-                "{id} uses the pinned persona with the action-first stance"
-            );
-            assert!(
-                composed.ends_with(crate::prompts::ACTION_FIRST_PERSONA),
-                "{id} ends with the work-first clause"
-            );
-            for bullet in bullets {
-                assert!(persona.contains(bullet), "{id} keeps: {bullet}");
-            }
+            assert_eq!(preset.system_prompt.as_deref(), Some(persona), "{id}");
+            let mut settings = bare();
+            settings.global.default_preset = id.to_string();
+            let built = build(&settings);
+            let prompt = &built.agent.config().system_prompt;
+            assert_eq!(prompt.matches(persona).count(), 1, "{id}");
+            assert!(!prompt.contains("Grill me first"), "{id}");
+            assert!(!prompt.contains("Work first, report briefly"), "{id}");
         }
     }
 

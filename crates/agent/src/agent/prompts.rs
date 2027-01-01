@@ -85,13 +85,12 @@ pub fn compose_system_prompt_with(persona: &str, complete: bool) -> String {
 }
 
 /// The reference's bash rule, with BSH's result field substituted.
-pub const TOOL_BASH: &str = "Check `exit_code` in every bash result; a non-zero exit is reported, not failed - investigate before moving on. Before you write a script or one-off command for work a dedicated tool already does, use that tool; the shell is for what no tool covers.";
-
-/// The reference's background-job rule, with BSH's `wait_ms` argument.
-pub const TOOL_JOBS: &str = "Track every background job id you start. You are notified in-session when a job finishes — do not busy-poll or sleep on it; keep working on independent steps and never duplicate a running job's work. Before the final answer, collect every still-relevant job with poll_job (pass wait_ms only when genuinely blocked on it), and kill_job jobs that stopped mattering.";
-
-/// The reference's todo guidance, with BSH's `update_plan` tool and item shape.
-pub const TOOL_PLAN: &str = "Record and update a task list to plan multi-step work and show progress; skip trivial single-step tasks. Add one item per concrete step before starting. While work remains, keep exactly one item in_progress. Mark each item completed as soon as it is done, and update the whole list before you give the final answer.";
+/// Shell result handling.
+pub const TOOL_BASH: &str = "Check bash exit_code and investigate nonzero exits.";
+/// Background job handling.
+pub const TOOL_JOBS: &str = "Track background jobs. Do not busy-poll or duplicate work. Collect relevant results with poll_job before finishing; stop obsolete jobs with kill_job. Use wait_ms only when blocked.";
+/// Multi-step plan tracking.
+pub const TOOL_PLAN: &str = "For multi-step work, track concrete steps with update_plan. Keep one in_progress and mark completed steps promptly. Update the plan before finishing.";
 
 /// The ordered per-tool guidance for the tools this crate owns.
 pub const TOOL_GUIDANCE: &[(&str, &str)] = &[
@@ -238,16 +237,16 @@ mod tests {
     /// leave the last steps pending.
     #[test]
     fn the_plan_guidance_asks_for_the_final_update() {
-        assert!(TOOL_PLAN.contains("Mark each item completed as soon as it is done"));
-        assert!(TOOL_PLAN.contains("before you give the final answer"));
+        assert!(TOOL_PLAN.contains("mark completed steps promptly"));
+        assert!(TOOL_PLAN.contains("before finishing"));
     }
 
     /// The bash guidance carries the tool-first rule too: a turn without a
     /// search still reads this paragraph before it reaches for the shell.
     #[test]
-    fn the_bash_guidance_prefers_a_tool_over_a_script() {
-        assert!(TOOL_BASH.contains("Before you write a script"));
-        assert!(TOOL_BASH.contains("the shell is for what no tool covers"));
+    fn bash_guidance_checks_exit_status() {
+        assert!(TOOL_BASH.contains("exit_code"));
+        assert!(TOOL_BASH.contains("nonzero"));
     }
 
     /// The discovery paragraph names the one search tool the agent carries and

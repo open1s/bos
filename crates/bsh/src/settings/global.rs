@@ -1702,9 +1702,7 @@ pub(crate) fn built_in_preset(id: &str) -> Option<Preset> {
             web_search: Some(true),
             parallel_tool_calls: Some(true),
             distributed_delegate: Some(true),
-            system_prompt: Some(crate::prompts::preset_persona(
-                crate::prompts::FEDERATION_PERSONA,
-            )),
+            system_prompt: Some(crate::prompts::FEDERATION_PERSONA.to_string()),
             order: Some(20),
             ..Preset::default()
         }),
@@ -1714,9 +1712,7 @@ pub(crate) fn built_in_preset(id: &str) -> Option<Preset> {
             deny: standard_guard().0,
             builtin_policy: standard_guard().1,
             web_search: Some(true),
-            system_prompt: Some(crate::prompts::preset_persona(
-                crate::prompts::CREATOR_PERSONA,
-            )),
+            system_prompt: Some(crate::prompts::CREATOR_PERSONA.to_string()),
             order: Some(40),
             ..Preset::default()
         }),
@@ -1749,9 +1745,7 @@ pub(crate) fn built_in_preset(id: &str) -> Option<Preset> {
                 "no-egress".to_string(),
             ],
             policy_mode: Some(PolicyMode::Required),
-            system_prompt: Some(crate::prompts::preset_persona(
-                crate::prompts::READ_ONLY_PERSONA,
-            )),
+            system_prompt: Some(crate::prompts::READ_ONLY_PERSONA.to_string()),
             order: Some(50),
             ..Preset::default()
         }),
