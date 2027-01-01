@@ -1211,15 +1211,16 @@ impl Shell {
             let root = state.settings.active_workspace_root();
             let workspace = (!root.is_empty()).then(|| std::path::PathBuf::from(root));
             let themes = crate::extension::themes(&state.settings, workspace.as_deref());
-            match state
-                .settings
-                .global
-                .general
-                .extension_theme
-                .as_deref()
-                .and_then(|id| themes.get(id))
-            {
-                Some(theme) => crate::theme::set_extension_tokens(&theme.colors),
+            let selected = state.settings.global.general.extension_theme.clone();
+            match selected.as_deref().and_then(|id| themes.get(id)) {
+                Some(theme) => {
+                    // An extension palette pins its own mode, so the saved
+                    // appearance follows the palette that is actually shown.
+                    if let Some(mode) = crate::theme::palette_mode(&theme.colors) {
+                        state.settings.global.general.theme_mode = mode.to_string();
+                    }
+                    crate::theme::set_extension_tokens(&theme.colors);
+                }
                 None => crate::theme::clear_extension_tokens(),
             }
             themes
@@ -3036,10 +3037,20 @@ impl Shell {
         self.preset_editor_error = None;
         self.preset_details = None;
         self.preset_advanced = None;
-        let committed = &self.state.settings.global.general;
+        let committed = self.state.settings.global.general.clone();
         self.state.lang = crate::i18n::Lang::from_locale(&committed.lang);
-        let mode = committed.theme_mode.clone();
-        crate::theme::apply_here(&mode, cx);
+        // The dialog previews its draft's palette; a cancel restores the
+        // committed one before the appearance is re-applied.
+        let colors = committed
+            .extension_theme
+            .as_deref()
+            .and_then(|id| self.extension_themes.as_ref()?.get(id))
+            .map(|palette| palette.colors.clone());
+        match colors {
+            Some(colors) => crate::theme::set_extension_tokens(&colors),
+            None => crate::theme::clear_extension_tokens(),
+        }
+        crate::theme::apply_here(&committed.theme_mode, cx);
         self.developer_tools_failed = false;
         // The confirmation belongs to the dialog it was drawn in, so closing
         // the dialog clears it rather than leaving it to a timer.
@@ -3143,16 +3154,14 @@ impl Shell {
             workspace.as_deref(),
         ));
         let themes = crate::extension::themes(&self.state.settings, workspace.as_deref());
-        match self
-            .state
-            .settings
-            .global
-            .general
-            .extension_theme
-            .as_deref()
-            .and_then(|id| themes.get(id))
-        {
-            Some(theme) => crate::theme::set_extension_tokens(&theme.colors),
+        let selected = self.state.settings.global.general.extension_theme.clone();
+        match selected.as_deref().and_then(|id| themes.get(id)) {
+            Some(theme) => {
+                if let Some(mode) = crate::theme::palette_mode(&theme.colors) {
+                    self.state.settings.global.general.theme_mode = mode.to_string();
+                }
+                crate::theme::set_extension_tokens(&theme.colors);
+            }
             None => crate::theme::clear_extension_tokens(),
         }
         self.extension_themes = Some(themes);

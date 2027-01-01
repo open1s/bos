@@ -822,8 +822,14 @@ fn language_action(shell: &mut Shell, key: &str, cx: &mut Context<Shell>) {
 }
 
 /// Switch the colour mode and remember it.
+///
+/// An extension theme carries its own mode and would otherwise re-apply itself
+/// on every sync, so an explicit appearance pick drops the palette override
+/// and shows the kit theme for the chosen mode.
 fn theme_action(shell: &mut Shell, key: &str, cx: &mut Context<Shell>) {
     shell.state.draft_mut().global.general.theme_mode = key.to_string();
+    shell.state.draft_mut().global.general.extension_theme = None;
+    crate::theme::clear_extension_tokens();
     crate::theme::apply_here(key, cx);
     cx.notify();
 }
@@ -9371,6 +9377,9 @@ impl Shell {
                         let choice = click_choice.clone();
                         let colors = colors.clone();
                         this.state.draft_mut().global.general.extension_theme = choice;
+                        if let Some(mode) = colors.as_ref().and_then(theme::palette_mode) {
+                            this.state.draft_mut().global.general.theme_mode = mode.to_string();
+                        }
                         match colors {
                             Some(colors) => theme::set_extension_tokens(&colors),
                             None => theme::clear_extension_tokens(),

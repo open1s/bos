@@ -1276,6 +1276,10 @@ impl Shell {
                             .item(PopupMenuItem::new(theme_label.clone()).on_click(
                                 move |_, window, cx| {
                                     look_shell.update(cx, |this, cx| {
+                                        // An extension palette pins its own mode;
+                                        // the toggle belongs to the kit theme.
+                                        this.state.settings.global.general.extension_theme = None;
+                                        crate::theme::clear_extension_tokens();
                                         crate::theme::toggle(window, cx);
                                         this.state.settings.global.general.theme_mode =
                                             crate::theme::mode(cx).to_string();

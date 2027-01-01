@@ -1059,6 +1059,17 @@ fn palette_of(t: &ThemeColor) -> Palette {
     }
 }
 
+/// The light or dark mode a token map asks for, from its `page` colour.
+pub(crate) fn palette_mode(colors: &BTreeMap<String, String>) -> Option<&'static str> {
+    let raw = colors.get("page")?.trim();
+    let hex = raw.strip_prefix('#').unwrap_or(raw);
+    if hex.len() < 6 {
+        return None;
+    }
+    let color = u32::from_str_radix(&hex[..6], 16).ok()?;
+    Some(if is_light(color) { "light" } else { "dark" })
+}
+
 /// The light or dark mode an installed extension palette asks for, from its
 /// page colour.
 fn extension_mode() -> Option<&'static str> {
@@ -1649,6 +1660,18 @@ mod tests {
         let mut fresh = Palette::SHIPPED;
         apply_extension_tokens(&mut fresh);
         assert_eq!(fresh.page, Palette::SHIPPED.page);
+    }
+
+    /// A palette names the appearance mode it belongs to through its page
+    /// colour, so picking it can move the Appearance control with it.
+    #[test]
+    fn a_palette_names_its_mode_from_the_page_colour() {
+        let mut colors = BTreeMap::new();
+        assert_eq!(super::palette_mode(&colors), None, "no page means no mode");
+        colors.insert("page".to_string(), "#ffffff".to_string());
+        assert_eq!(super::palette_mode(&colors), Some("light"));
+        colors.insert("page".to_string(), "#101014".to_string());
+        assert_eq!(super::palette_mode(&colors), Some("dark"));
     }
 
     /// The kit's default button is a neutral surface, never the accent: BSH

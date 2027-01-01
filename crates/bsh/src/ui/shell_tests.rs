@@ -13594,6 +13594,49 @@ fn the_appearance_cubes_set_the_colour_mode(cx: &mut TestAppContext) {
     );
 }
 
+/// Picking an appearance mode must take effect while an extension theme is
+/// selected: the palette pins its own mode, so the pick drops the override and
+/// shows the kit theme of the chosen mode.
+#[gpui::test]
+fn an_appearance_pick_replaces_an_extension_theme(cx: &mut TestAppContext) {
+    init_test_app(cx);
+    let (harness, cx) = cx.add_window_view(move |window, cx| {
+        let mut state = AppState::with_store(scratch_store("appearance-extension"));
+        tests_pin_reference_defaults(&mut state);
+        state.settings.global.general.theme_mode = "light".to_string();
+        state.settings.global.general.extension_theme =
+            Some("ext.vscode.theme-defaults.visual-studio-light".to_string());
+        let shell = cx.new(|cx| Shell::build_for_test(window, section_index("general"), state, cx));
+        Harness { shell }
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let shell = cx.update(|_, cx| harness.read(cx).shell.clone());
+    assert_eq!(
+        cx.update(|_, cx| cx.theme().mode.name().to_string()),
+        "light",
+        "the selected light extension palette is in effect"
+    );
+    let dark = cx
+        .debug_bounds("theme-cube-dark")
+        .expect("the Dark cube draws");
+    cx.simulate_click(dark.center(), Modifiers::default());
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let general = cx.update(|_, cx| shell.read(cx).state.draft().global.general.clone());
+    assert_eq!(
+        general.theme_mode, "dark",
+        "the appearance follows the pick"
+    );
+    assert_eq!(
+        general.extension_theme, None,
+        "the pinning palette is released"
+    );
+    assert_eq!(
+        cx.update(|_, cx| cx.theme().mode.name().to_string()),
+        "dark",
+        "the window really switched to the dark kit theme"
+    );
+}
+
 /// The settings dialog's own skeleton is measured, not guessed: the panel is 800
 /// wide on the reference's 24px mask inset, the rail is 210 over 58px cells, the
 /// header is 54 tall with a 28x28 close, and a text field's chrome is 34 tall.
