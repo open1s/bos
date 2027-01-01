@@ -530,7 +530,11 @@ fn tools_schema_counter_tracks_actual_request_tools() {
         .build()
         .expect("Failed to build engine");
 
-    let tool = react::llm::LlmTool::function("lookup", "Looks up a record", serde_json::json!({"type": "object"}));
+    let tool = react::llm::LlmTool::function(
+        "lookup",
+        "Looks up a record",
+        serde_json::json!({"type": "object"}),
+    );
     let mut session = LlmSession::default();
     let mut context = LlmContext::default();
     context.tools.push(tool);

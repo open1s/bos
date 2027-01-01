@@ -365,42 +365,6 @@ fn age_discovered_tools<C: ReactContext>(
     aged
 }
 
-/// Report what one request is made of, before it is dispatched.
-fn emit_request_composition<S: ReactSession, C: ReactContext>(
-    telemetry: &Telemetry,
-    budget: &SchemaBudget,
-    turn: u64,
-    persona: Option<&str>,
-    request: &LlmRequest,
-    session: &S,
-    context: &C,
-    tools_schema_chars: &AtomicUsize,
-) {
-    let composition = crate::telemetry::RequestComposition::measure_with_guidance(
-        persona,
-        context.tools().unwrap_or_default(),
-        context.skills(),
-        session.history(),
-        &request.input,
-        &request.host_guidance,
-    );
-    let chars = context
-        .tools()
-        .map(|tools| {
-            serde_json::to_string(tools)
-                .map(|json| json.chars().count())
-                .unwrap_or(0)
-        })
-        .unwrap_or(0);
-    tools_schema_chars.store(chars, Ordering::Relaxed);
-    telemetry.emit(&TelemetryEvent::RequestComposition {
-        turn,
-        composition,
-        schema_spent_bytes: budget.spent(),
-        schema_limit_bytes: budget.limit(),
-    });
-}
-
 /// Whether a reply should be sent back to work.
 fn action_nudge_due<C: ReactContext>(
     intent: ActionIntent,
@@ -627,6 +591,40 @@ struct SchemaReveal {
 }
 
 impl<A: ReActApp> ReActEngine<A> {
+    /// Report what one request is made of, before it is dispatched.
+    fn emit_request_composition<S: ReactSession, C: ReactContext>(
+        &self,
+        turn: u64,
+        persona: Option<&str>,
+        request: &LlmRequest,
+        session: &S,
+        context: &C,
+    ) {
+        let composition = crate::telemetry::RequestComposition::measure_with_guidance(
+            persona,
+            context.tools().unwrap_or_default(),
+            context.skills(),
+            session.history(),
+            &request.input,
+            &request.host_guidance,
+        );
+        let chars = context
+            .tools()
+            .map(|tools| {
+                serde_json::to_string(tools)
+                    .map(|json| json.chars().count())
+                    .unwrap_or(0)
+            })
+            .unwrap_or(0);
+        self.tools_schema_chars.store(chars, Ordering::Relaxed);
+        self.telemetry.emit(&TelemetryEvent::RequestComposition {
+            turn,
+            composition,
+            schema_spent_bytes: self.schema_budget.spent(),
+            schema_limit_bytes: self.schema_budget.limit(),
+        });
+    }
+
     /// The result cap one tool's envelope is rendered under.
     fn result_cap_for(&self, tool: &str) -> usize {
         self.tool_result_caps
@@ -907,16 +905,7 @@ impl<A: ReActApp> ReActEngine<A> {
             age_discovered_tools(&mut self.schema_budget, context, Instant::now());
             self.fold_duplicate_bodies(session, persona.as_deref());
             self.ensure_context_fits(session, persona.as_deref());
-            emit_request_composition(
-                &self.telemetry,
-                &self.schema_budget,
-                turn,
-                persona.as_deref(),
-                &request,
-                &*session,
-                &*context,
-                &self.tools_schema_chars,
-            );
+            self.emit_request_composition(turn, persona.as_deref(), &request, &*session, &*context);
 
             let mut llm_response = match timeout(
                 Duration::from_secs(self.llm_timeout_secs),
@@ -1838,15 +1827,12 @@ impl<A: ReActApp> ReActEngine<A> {
                 age_discovered_tools(&mut self.schema_budget, context, Instant::now());
                 self.fold_duplicate_bodies(session, persona.as_deref());
                 self.ensure_context_fits(session, persona.as_deref());
-                emit_request_composition(
-                    &self.telemetry,
-                    &self.schema_budget,
+                self.emit_request_composition(
                     turn,
                     persona.as_deref(),
                     &request,
                     &*session,
                     &*context,
-                    &self.tools_schema_chars,
                 );
 
                 let llm_stream = match self.call_llm_stream(persona.clone(),request.clone(), session, context).await {
