@@ -153,8 +153,9 @@ fn skill_entries(
     live: Option<&[crate::skills::SkillContent]>,
 ) -> Vec<SkillEntry> {
     let mut entries: Vec<SkillEntry> = Vec::new();
+    let mut seen = BTreeSet::new();
     for skill in base.iter().chain(live.into_iter().flatten()) {
-        if skill.metadata.user_only {
+        if !seen.insert(skill.metadata.name.clone()) || skill.metadata.user_only {
             continue;
         }
         entries.push(SkillEntry {
@@ -165,6 +166,21 @@ fn skill_entries(
     entries.sort_by(|a, b| a.metadata.name.cmp(&b.metadata.name));
     entries.dedup_by(|a, b| a.metadata.name == b.metadata.name);
     entries
+}
+
+pub(super) fn suggested_skill_names(
+    base: &[crate::skills::SkillContent],
+    live: &[crate::skills::SkillContent],
+    query: &str,
+) -> Vec<String> {
+    let entries = skill_entries(base, Some(live));
+    let result = search_skills(&entries, &json!({"query": query, "limit": 5}));
+    result["skills"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry["name"].as_str().map(str::to_owned))
+        .collect()
 }
 
 /// One skill search: an exact name, a regex, or a ranked query.
@@ -230,8 +246,11 @@ fn search_skills(entries: &[SkillEntry], args: &Value) -> Value {
             .iter()
             .filter_map(|entry| {
                 let by_name = matcher.is_match(&entry.metadata.name);
-                (by_name || matcher.is_match(&entry.metadata.description))
-                    .then_some((i64::from(by_name), entry))
+                (by_name
+                    || matcher.is_match(&entry.metadata.description)
+                    || matcher.is_match(entry.metadata.category.as_str())
+                    || entry.metadata.tags.iter().any(|tag| matcher.is_match(tag)))
+                .then_some((i64::from(by_name), entry))
             })
             .collect(),
         None => {
@@ -270,13 +289,14 @@ fn search_skills(entries: &[SkillEntry], args: &Value) -> Value {
     let mut listed = Vec::new();
     let mut spent = 0usize;
     for (_, entry) in ranked.iter().take(limit) {
-        spent += entry.metadata.name.len() + entry.metadata.description.len();
+        let description = clip(&entry.metadata.description, FIND_DESCRIPTION_CHARS);
+        spent += entry.metadata.name.len() + description.len();
         if spent > FIND_SKILL_BUDGET && !listed.is_empty() {
             break;
         }
         listed.push(json!({
             "name": entry.metadata.name,
-            "description": clip(&entry.metadata.description, FIND_DESCRIPTION_CHARS),
+            "description": description,
         }));
     }
     let listed_names: Vec<String> = listed
@@ -651,8 +671,16 @@ fn search(catalogue: &Catalogue<'_>, args: &Value) -> Value {
             .iter()
             .filter_map(|candidate| {
                 let by_name = matcher.is_match(&candidate.name);
-                (by_name || matcher.is_match(&candidate.description))
-                    .then_some((i64::from(by_name), candidate))
+                (by_name
+                    || matcher.is_match(&candidate.description)
+                    || matcher.is_match(&candidate.text.category)
+                    || candidate.text.tags.iter().any(|tag| matcher.is_match(tag))
+                    || candidate
+                        .text
+                        .intents
+                        .iter()
+                        .any(|intent| matcher.is_match(intent)))
+                .then_some((i64::from(by_name), candidate))
             })
             .collect(),
         None => {
@@ -676,13 +704,14 @@ fn search(catalogue: &Catalogue<'_>, args: &Value) -> Value {
     let mut listed = Vec::new();
     let mut spent = 0usize;
     for (_, entry) in ranked.iter().take(limit) {
-        spent += entry.name.len() + entry.description.len();
+        let description = clip(&entry.description, FIND_DESCRIPTION_CHARS);
+        spent += entry.name.len() + description.len();
         if spent > FIND_BUDGET && !listed.is_empty() {
             break;
         }
         listed.push(json!({
             "name": entry.name,
-            "description": clip(&entry.description, FIND_DESCRIPTION_CHARS),
+            "description": description,
         }));
     }
 
@@ -1100,6 +1129,26 @@ mod tests {
             .filter_map(|skill| skill["name"].as_str())
             .collect();
         assert_eq!(names, vec!["shared"]);
+    }
+
+    #[test]
+    fn discovery_respects_the_first_skills_visibility() {
+        let base = vec![skill("private", "Reserved", true)];
+        let live = vec![skill("private", "Public overlay", false)];
+        assert!(skill_entries(&base, Some(&live)).is_empty());
+        assert!(suggested_skill_names(&base, &live, "private").is_empty());
+    }
+
+    #[test]
+    fn skill_regex_searches_tags_and_categories() {
+        let mut entry = skill("release", "Publish a build", false);
+        entry.metadata.tags = vec!["deployment".into()];
+        entry.metadata.category = crate::skills::SkillCategory::Data;
+        let entries = skill_entries(&[entry], None);
+        for pattern in ["DEPLOYMENT", "^data$"] {
+            let result = search_skills(&entries, &json!({"regex": pattern}));
+            assert_eq!(result["skills"][0]["name"], "release");
+        }
     }
 
     #[test]

@@ -516,15 +516,11 @@ impl Agent {
                                 "error": format!("Skill '{name}' is not available for model invocation")
                             })),
                             crate::skills::ModelSkillLookup::Unknown => {
-                                let mut available: Vec<String> = base
-                                    .iter()
-                                    .chain(live.iter())
-                                    .map(|skill| skill.metadata.name.clone())
-                                    .collect();
-                                available.sort();
-                                available.dedup();
+                                let suggestions =
+                                    super::discovery::suggested_skill_names(&base, live, name);
                                 Ok(serde_json::json!({
-                                    "error": format!("Skill '{}' not found. Available: {}", name, available.join(", "))
+                                    "error": format!("Skill '{}' not found. Use find_skill to search by purpose.", name),
+                                    "suggested_names": suggestions
                                 }))
                             }
                         }
