@@ -659,6 +659,27 @@ async fn router_handles_timeout_cancel_health_budget_and_generation_pinning() {
         Some(DecisionError::Timeout)
     );
 
+    let budget_request = request.clone().with_budget(DecisionBudget {
+        max_latency_ms: Some(10),
+        ..DecisionBudget::default()
+    });
+    let budget_router = DecisionProviderRouter::new(
+        vec![Arc::new(MockProvider::new("slow").with_behaviors(vec![
+            MockBehavior::Sleep(Duration::from_millis(100), Box::new(good.clone())),
+        ]))],
+        ProviderRouterConfig {
+            default_deadline_ms: 5_000,
+            max_attempts: 0,
+        },
+    );
+    assert_eq!(
+        budget_router
+            .execute(&budget_request, &contract, &CancelToken::new())
+            .await
+            .err(),
+        Some(DecisionError::Timeout)
+    );
+
     let slow = MockProvider::new("cancellable").with_behaviors(vec![MockBehavior::Sleep(
         Duration::from_millis(500),
         Box::new(good.clone()),
@@ -1151,7 +1172,26 @@ fn workspace_context_secret_redaction_and_journal_access() {
             expires_at_ms: None,
         }
     };
-    let stored = journal.record(make_record("trace-1", "ws-a", DataClassification::Internal));
+    let mut record = make_record("trace-1", "ws-a", DataClassification::Internal);
+    let mut result = ProviderResult::choice(
+        "mock",
+        "model",
+        "1",
+        ChoiceOutput {
+            ranked: vec![CandidateScore {
+                candidate_id: "a".into(),
+                score: None,
+                rank: Some(1),
+                explanation: Some("value super-secret-value".into()),
+            }],
+            probabilities: None,
+        },
+    );
+    result.abstain_reason = Some("reason super-secret-value".into());
+    record.result = Some(result);
+    let stored = journal.record(record);
+    let stored_result = serde_json::to_string(&stored.result).expect("result JSON");
+    assert!(!stored_result.contains("super-secret-value"));
     let summary = stored.input_summary.clone().expect("summary");
     let summary_text = summary.to_string();
     assert!(!summary_text.contains("sk-live-secret"));
@@ -2104,4 +2144,18 @@ async fn deterministic_and_mock_provider_conformance() {
         .await
         .expect("mock");
     assert_eq!(mock.calls(), 1);
+}
+
+#[test]
+fn runtime_uses_configured_journal_settings() {
+    let state = DecisionRuntime::from_config(Some(&json!({
+        "enabled": true,
+        "provider": { "kind": "deterministic" },
+        "journal": { "capacity": 2, "include_inputs": true, "max_string_chars": 17 }
+    })))
+    .expect("runtime");
+    let config = state.runtime().expect("enabled").journal().config();
+    assert_eq!(config.capacity, 2);
+    assert!(config.include_inputs);
+    assert_eq!(config.max_string_chars, 17);
 }

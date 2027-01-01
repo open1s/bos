@@ -807,6 +807,19 @@ async fn model_routing_filters_hard_constraints_and_stays_shadow() {
     assert_eq!(outcome.selected_model.as_deref(), Some("model-2"));
     assert_eq!(outcome.ordered_models, vec!["model-2".to_string()]);
 
+    let provided = integration
+        .route_model(ModelRoutingInput {
+            correlation: Correlation::default(),
+            task: "look at the screenshot".into(),
+            current_model: "model-1".into(),
+            candidates: candidates.clone(),
+            workspace: None,
+            principal: None,
+        })
+        .await
+        .expect("routing outcome for provided candidates");
+    assert_eq!(provided.ordered_models, vec!["model-2".to_string()]);
+
     let llm = CapturingLlm::new();
     let requests = llm.requests.clone();
     let mut context = test_context();

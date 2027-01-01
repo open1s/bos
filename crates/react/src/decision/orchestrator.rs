@@ -17,7 +17,7 @@ use super::contract::{
 use super::evaluator::{
     AdoptionMode, DecisionEvaluator, EvaluationResult, FallbackState, disposition_for,
 };
-use super::journal::{DecisionEvent, DecisionEventSink, DecisionJournal, JournalConfig};
+use super::journal::{DecisionEvent, DecisionEventSink, DecisionJournal};
 use super::provider::{CancelToken, DecisionProviderRouter, ProviderRouterConfig};
 use super::types::{
     CURRENT_PROTOCOL_VERSION, CalibrationStatus, ContractRef, Correlation, DataClassification,
@@ -175,12 +175,14 @@ impl DecisionRuntime {
         section: Option<&Value>,
         registry: &DecisionProviderRegistry,
     ) -> Result<DecisionRuntimeState, DecisionError> {
-        Self::from_config_with(
-            section,
+        let config = DecisionConfig::from_section(section)?;
+        let journal = DecisionJournal::new(config.journal.clone());
+        Self::from_parsed_config(
+            config,
             registry,
             builtin_contract_registry()?,
             DecisionEvaluator::new(),
-            DecisionJournal::new(JournalConfig::default()),
+            journal,
             None,
             Arc::new(system_clock_ms),
         )
@@ -199,6 +201,19 @@ impl DecisionRuntime {
         clock: Clock,
     ) -> Result<DecisionRuntimeState, DecisionError> {
         let config = DecisionConfig::from_section(section)?;
+        Self::from_parsed_config(config, registry, contracts, evaluator, journal, sink, clock)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn from_parsed_config(
+        config: DecisionConfig,
+        registry: &DecisionProviderRegistry,
+        contracts: DecisionContractRegistry,
+        evaluator: DecisionEvaluator,
+        journal: DecisionJournal,
+        sink: Option<Arc<dyn DecisionEventSink>>,
+        clock: Clock,
+    ) -> Result<DecisionRuntimeState, DecisionError> {
         if !config.enabled {
             return Ok(DecisionRuntimeState::Disabled);
         }

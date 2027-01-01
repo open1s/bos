@@ -283,9 +283,11 @@ impl DecisionIntegration {
     }
 
     fn routed_model_candidates(&self, provided: &[ModelCandidate]) -> Vec<ModelCandidate> {
-        if !provided.is_empty() {
-            return provided.to_vec();
-        }
+        let candidates = if provided.is_empty() {
+            &self.model_candidates
+        } else {
+            provided
+        };
         let requirements = self
             .model_requirements
             .clone()
@@ -296,7 +298,7 @@ impl DecisionIntegration {
                 max_cost_micros: None,
                 required_capabilities: Vec::new(),
             });
-        filter_model_candidates(&requirements, &self.model_candidates)
+        filter_model_candidates(&requirements, candidates)
     }
 
     fn supports(&self, contract_id: &str) -> Option<super::types::ContractRef> {

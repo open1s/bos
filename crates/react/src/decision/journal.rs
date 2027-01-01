@@ -270,25 +270,34 @@ fn sanitize_record(record: &mut DecisionRecord, config: &JournalConfig) {
         record.input_summary = Some(summary);
     }
     if let Some(result) = &mut record.result {
+        let sanitize_text = |text: &str| -> String {
+            let redacted = redact_value(&Value::String(text.to_string()), &config.secrets);
+            redacted
+                .as_str()
+                .unwrap_or_default()
+                .chars()
+                .take(config.max_string_chars)
+                .collect()
+        };
         match &mut result.output {
             super::types::ProviderOutput::Choice(output) => {
                 for item in &mut output.ranked {
                     if let Some(explanation) = &mut item.explanation {
-                        *explanation = explanation.chars().take(config.max_string_chars).collect();
+                        *explanation = sanitize_text(explanation);
                     }
                 }
             }
             super::types::ProviderOutput::Score(output) => {
                 for item in &mut output.scored {
                     if let Some(explanation) = &mut item.explanation {
-                        *explanation = explanation.chars().take(config.max_string_chars).collect();
+                        *explanation = sanitize_text(explanation);
                     }
                 }
             }
             super::types::ProviderOutput::Binary(_) => {}
         }
         if let Some(reason) = &mut result.abstain_reason {
-            *reason = reason.chars().take(config.max_string_chars).collect();
+            *reason = sanitize_text(reason);
         }
     }
 }

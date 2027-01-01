@@ -318,6 +318,10 @@ impl DecisionProviderRouter {
         let deadline_ms = request
             .deadline_ms
             .unwrap_or(self.config.default_deadline_ms);
+        let deadline_ms = request
+            .budget
+            .max_latency_ms
+            .map_or(deadline_ms, |limit| deadline_ms.min(limit));
         let deadline = Instant::now() + Duration::from_millis(deadline_ms);
         let mut eligible: Vec<Arc<dyn DecisionProvider>> = snapshot
             .providers
