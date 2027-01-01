@@ -545,7 +545,10 @@ impl Shell {
                                 )
                                 .into_any_element()
                         } else {
-                            txt(name, theme::CHIP_SIZE, theme::muted())
+                            // Primary ink: the muted token sits in the luminance
+                            // band where macOS font smoothing thickens and
+                            // softens 13px glyphs, so the names read blurry.
+                            txt(name, theme::CHIP_SIZE, theme::text())
                                 .debug_selector(|| format!("ws-title-{}", ws_id))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .truncate()

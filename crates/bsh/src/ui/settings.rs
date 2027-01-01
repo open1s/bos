@@ -7815,8 +7815,7 @@ impl Shell {
     ) -> (&'static str, &'static str, Vec<AnyElement>) {
         let lang = self.state.lang;
         let draft = self.state.draft().global.decision.clone();
-        let mut rows: Vec<AnyElement> = Vec::new();
-        rows.push(
+        let mut rows: Vec<AnyElement> = vec![
             hairline_bottom(
                 div()
                     .debug_selector(|| "settings-decision-enabled-row".to_string())
@@ -7854,67 +7853,64 @@ impl Shell {
                     )),
             )
             .into_any_element(),
-        );
-        rows.push(self.select_row(
-            SelectRow {
-                id: "set-decision-mode",
-                title: "settings.decisionMode",
-                desc: Some("settings.decisionModeHint"),
-                current: draft.mode.clone(),
-                options: vec![
-                    ("shadow", tr(lang, "settings.decisionModeShadow")),
-                    ("flagged", tr(lang, "settings.decisionModeFlagged")),
-                ],
-                action: decision_mode_action,
-            },
-            cx,
-        ));
-        rows.push(self.select_row(
-            SelectRow {
-                id: "set-decision-provider-kind",
-                title: "settings.decisionProviderKind",
-                desc: Some("settings.decisionProviderKindHint"),
-                current: draft.provider_kind.clone(),
-                options: vec![
-                    ("http", tr(lang, "settings.decisionProviderHttp")),
-                    ("llm", tr(lang, "settings.decisionProviderLlm")),
-                    ("nemotron", tr(lang, "settings.decisionProviderNemotron")),
-                    ("systemone", tr(lang, "settings.decisionProviderSystemone")),
-                    ("jev", tr(lang, "settings.decisionProviderJev")),
-                    (
-                        "deterministic",
-                        tr(lang, "settings.decisionProviderDeterministic"),
-                    ),
-                    ("mock", tr(lang, "settings.decisionProviderMock")),
-                ],
-                action: decision_provider_kind_action,
-            },
-            cx,
-        ));
-        rows.push(self.input_row(
-            "settings.decisionProviderId",
-            Some("settings.decisionProviderIdHint"),
-            &self.settings_inputs.decision_provider_id,
-            Field::DecisionProviderId,
-            cx,
-        ));
-        rows.push(self.input_row(
-            "settings.decisionUrl",
-            Some("settings.decisionUrlHint"),
-            &self.settings_inputs.decision_url,
-            Field::DecisionUrl,
-            cx,
-        ));
-        rows.push(self.input_row(
-            "settings.decisionApiKeyEnv",
-            Some("settings.decisionApiKeyEnvHint"),
-            &self.settings_inputs.decision_api_key_env,
-            Field::DecisionApiKeyEnv,
-            cx,
-        ));
-        // Pick an existing vault entry instead of pasting over it. The menu is
-        // dynamic (vault entry names), so it is built here rather than through
-        // SelectRow's static option list.
+            self.select_row(
+                SelectRow {
+                    id: "set-decision-mode",
+                    title: "settings.decisionMode",
+                    desc: Some("settings.decisionModeHint"),
+                    current: draft.mode.clone(),
+                    options: vec![
+                        ("shadow", tr(lang, "settings.decisionModeShadow")),
+                        ("flagged", tr(lang, "settings.decisionModeFlagged")),
+                    ],
+                    action: decision_mode_action,
+                },
+                cx,
+            ),
+            self.select_row(
+                SelectRow {
+                    id: "set-decision-provider-kind",
+                    title: "settings.decisionProviderKind",
+                    desc: Some("settings.decisionProviderKindHint"),
+                    current: draft.provider_kind.clone(),
+                    options: vec![
+                        ("http", tr(lang, "settings.decisionProviderHttp")),
+                        ("llm", tr(lang, "settings.decisionProviderLlm")),
+                        ("nemotron", tr(lang, "settings.decisionProviderNemotron")),
+                        ("systemone", tr(lang, "settings.decisionProviderSystemone")),
+                        ("jev", tr(lang, "settings.decisionProviderJev")),
+                        (
+                            "deterministic",
+                            tr(lang, "settings.decisionProviderDeterministic"),
+                        ),
+                        ("mock", tr(lang, "settings.decisionProviderMock")),
+                    ],
+                    action: decision_provider_kind_action,
+                },
+                cx,
+            ),
+            self.input_row(
+                "settings.decisionProviderId",
+                Some("settings.decisionProviderIdHint"),
+                &self.settings_inputs.decision_provider_id,
+                Field::DecisionProviderId,
+                cx,
+            ),
+            self.input_row(
+                "settings.decisionUrl",
+                Some("settings.decisionUrlHint"),
+                &self.settings_inputs.decision_url,
+                Field::DecisionUrl,
+                cx,
+            ),
+            self.input_row(
+                "settings.decisionApiKeyEnv",
+                Some("settings.decisionApiKeyEnvHint"),
+                &self.settings_inputs.decision_api_key_env,
+                Field::DecisionApiKeyEnv,
+                cx,
+            ),
+        ];
         let vault_entries: Vec<String> = self
             .state
             .vault
