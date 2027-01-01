@@ -1011,6 +1011,45 @@ pub(crate) fn compaction_marker_position(
     }
 }
 
+/// Characters the next request's system-side context prices: the assembled
+/// persona plus the auto-injected context blocks the latest turn placed.
+fn system_context_chars(session: &Session, fallback: usize) -> usize {
+    let persona = session
+        .last_injected_persona
+        .as_deref()
+        .filter(|text| !text.is_empty())
+        .or_else(|| {
+            session
+                .messages
+                .iter()
+                .rev()
+                .flat_map(|message| message.injections.iter())
+                .find(|injection| injection.kind == "persona" && !injection.content.is_empty())
+                .map(|injection| injection.content.as_str())
+        })
+        .map_or(fallback, |text| text.chars().count());
+    let injected = session
+        .messages
+        .iter()
+        .rev()
+        .find(|message| {
+            message.role == Role::User
+                && message
+                    .injections
+                    .iter()
+                    .any(|injection| injection.kind != "persona")
+        })
+        .map_or(0, |message| {
+            message
+                .injections
+                .iter()
+                .filter(|injection| injection.kind != "persona")
+                .map(|injection| injection.content.chars().count())
+                .sum()
+        });
+    persona + injected
+}
+
 /// Where the next request's stored tail starts in the loaded window.
 pub(crate) fn request_start(session: &Session) -> usize {
     session
@@ -2568,7 +2607,7 @@ impl AppState {
 
     pub(crate) fn context_breakdown(&self) -> Option<crate::model::ContextBreakdown> {
         let session = self.active_session()?;
-        let prompt_chars = self
+        let fallback_prompt_chars = self
             .active_id
             .as_deref()
             .map(|id| self.effective_in(id).llm_system_prompt().chars().count())
@@ -2579,6 +2618,7 @@ impl AppState {
                     .chars()
                     .count()
             });
+        let prompt_chars = system_context_chars(session, fallback_prompt_chars);
         // The meter prices what the NEXT request carries, so a compaction
         // lowers it at the same moment the context actually shrinks.
         let len = session.messages.len();
@@ -7546,6 +7586,77 @@ mod tests {
             .expect("the meter prices the window")
             .messages;
         assert_eq!(priced, checkpoint + kept, "the checkpoint is priced in");
+    }
+
+    /// The meter's system-prompt bucket includes the assembled persona and
+    /// the auto-injected runtime/time context the next request carries.
+    #[test]
+    fn the_context_meter_counts_injected_context_as_system() {
+        use crate::model::{ChatMessage, ContextInjection};
+        let (mut state, id) = goal_state("meter-injected");
+        let persona = "p".repeat(400);
+        let old_runtime = "r".repeat(4_000);
+        let runtime = "c".repeat(600);
+        let time = "t".repeat(200);
+        {
+            let session = state.store.session_mut(&id).expect("the session");
+            let mut first = ChatMessage::user("first");
+            first.injections = vec![
+                ContextInjection {
+                    kind: "persona".to_string(),
+                    content: persona.clone(),
+                    source: "persona".to_string(),
+                },
+                ContextInjection {
+                    kind: "context".to_string(),
+                    content: old_runtime.clone(),
+                    source: "runtime-context".to_string(),
+                },
+            ];
+            let mut second = ChatMessage::user("second");
+            second.injections = vec![
+                ContextInjection {
+                    kind: "persona".to_string(),
+                    content: String::new(),
+                    source: "persona".to_string(),
+                },
+                ContextInjection {
+                    kind: "context".to_string(),
+                    content: runtime.clone(),
+                    source: "runtime-context".to_string(),
+                },
+                ContextInjection {
+                    kind: "time".to_string(),
+                    content: time.clone(),
+                    source: "time-context".to_string(),
+                },
+            ];
+            let assistant = ChatMessage::assistant();
+            session.messages = vec![
+                first,
+                {
+                    let mut message = ChatMessage::assistant();
+                    message.text = "done".to_string();
+                    message
+                },
+                second,
+                assistant,
+            ];
+            session.last_injected_persona = Some(persona.clone());
+        }
+        let breakdown = state.context_breakdown().expect("the meter");
+        let chars = persona.chars().count() + runtime.chars().count() + time.chars().count();
+        assert_eq!(breakdown.system, crate::model::price_system_prompt(chars));
+        let session = state.active_session().expect("the session");
+        let messages: u64 = session
+            .messages
+            .iter()
+            .map(ChatMessage::priced_tokens)
+            .sum();
+        assert_eq!(
+            breakdown.messages, messages,
+            "injected content is not also counted as chat"
+        );
     }
 
     /// A marker with no persisted slot draws at the end, never at the top, and
