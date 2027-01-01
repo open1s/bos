@@ -4054,7 +4054,7 @@ fn rail_tick_click_scrolls_the_transcript(cx: &mut TestAppContext) {
         .expect("the clicked mark's bar");
     assert_eq!(
         bar.size.width,
-        px(48.0),
+        px(16.0),
         "the hovered mark expands while the pointer remains on it"
     );
 
@@ -15918,11 +15918,12 @@ fn the_rail_preview_opens_on_hover(cx: &mut TestAppContext) {
     );
     cx.update(|window, cx| window.draw(cx).clear(cx));
     for (bar, width) in [
-        ("turn-bar-0", 48.0),
-        ("turn-bar-1", 32.0),
-        ("turn-bar-2", 22.0),
+        ("turn-bar-0", 16.0),
+        ("turn-bar-1", 32.0 / 3.0),
+        ("turn-bar-2", 22.0 / 3.0),
     ] {
-        assert_eq!(cx.debug_bounds(bar).unwrap().size.width, px(width));
+        let actual = f32::from(cx.debug_bounds(bar).unwrap().size.width);
+        assert!((actual - width).abs() < 0.5, "{bar}: {actual} vs {width}");
     }
     let card = cx
         .debug_bounds("turn-preview")

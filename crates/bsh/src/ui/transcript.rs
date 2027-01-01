@@ -1760,9 +1760,9 @@ impl Shell {
                 for (turn, index) in turns.iter().enumerate().take(rail_end).skip(rail_first) {
                     let on = self.rail_over_tick.or(active) == Some(turn);
                     let width = match self.rail_over_tick.map(|current| current.abs_diff(turn)) {
-                        Some(0) => 48.0,
-                        Some(1) => 32.0,
-                        Some(2) => 22.0,
+                        Some(0) => 18.0,
+                        Some(1) => 12.0,
+                        Some(2) => 10.0,
                         _ => 8.0,
                     };
                     let row = *index + 1;
