@@ -673,7 +673,7 @@ pub(crate) struct Session {
     /// Unix milliseconds when the most recent successful turn completed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) last_completed_at_ms: Option<u64>,
-    /// Unix milliseconds when the reader last opened this session after completion.
+    /// Unix milliseconds when the reader last opened this session in Chat.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) last_viewed_at_ms: Option<u64>,
     /// Owning workspace id.
