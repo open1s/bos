@@ -95,8 +95,66 @@ fn session_actions_w(busy: bool) -> f32 {
     icons * (ROW_ACTION_BOX + ROW_ACTION_GAP) + ROW_MENU_BOX
 }
 
-/// The row's leading status dot.
-///
+/// One bar in the compact running-state equalizer. Each bar has a phase
+/// offset so the motion travels across the indicator instead of pulsing in sync.
+fn session_activity_bar(id: &str, index: usize, animate: bool) -> AnyElement {
+    const HEIGHTS: [f32; 3] = [5.0, 9.0, 6.0];
+    let offset = index as f32 / 3.0;
+    let bar = div()
+        .w(px(2.0))
+        .h(px(HEIGHTS[index]))
+        .rounded_full()
+        .bg(rgb(theme::success()));
+    if !animate {
+        return bar.opacity(0.9).into_any_element();
+    }
+
+    bar.with_animation(
+        format!("session-running-bar-{id}-{index}"),
+        Animation::new(SESSION_PULSE_PERIOD)
+            .repeat_synced()
+            .with_max_fps(SESSION_PULSE_FPS),
+        move |bar, phase| {
+            let shifted = (phase + offset) % 1.0;
+            let wave = 0.5 - 0.5 * (shifted * std::f32::consts::TAU).cos();
+            bar.h(px(4.0 + 6.0 * wave))
+                .opacity(0.58 + 0.42 * wave)
+        },
+    )
+    .into_any_element()
+}
+
+/// A compact three-bar equalizer makes ongoing work unmistakable without
+/// animating the whole row. Staggered bars create a gentle travelling rhythm;
+/// reduced-motion users get a stable, balanced mark.
+fn lead_dot(busy: bool, selected: bool, id: &str, animate: bool) -> AnyElement {
+    if busy {
+        return div()
+            .w(px(8.0))
+            .h(px(12.0))
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_center()
+            .gap(px(1.0))
+            .child(session_activity_bar(id, 0, animate))
+            .child(session_activity_bar(id, 1, animate))
+            .child(session_activity_bar(id, 2, animate))
+            .into_any_element();
+    }
+
+    div()
+        .w(px(theme::TREE_ROW_LEAD))
+        .h(px(6.0))
+        .rounded_full()
+        .bg(rgb(if selected {
+            theme::accent()
+        } else {
+            theme::border_strong()
+        }))
+        .into_any_element()
+}
+
 /// Ongoing work gets one quiet signal: a slow, low-amplitude pulse. The row
 /// itself stays still so activity never competes with the session title.
 fn lead_dot(busy: bool, selected: bool, id: &str, animate: bool) -> AnyElement {
