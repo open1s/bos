@@ -9939,4 +9939,48 @@ mod tests {
         assert!(queued.iter().any(|item| item.text == "already queued"));
         assert!(queued.iter().any(|item| item.text == "undelivered steer"));
     }
+
+    #[test]
+    fn an_unread_completion_persists_until_the_session_is_opened() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target")
+            .join(format!("bsh-unread-completion-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut state =
+            super::AppState::with_store(crate::store::Store::open_at(dir.clone()));
+        let completed = state.active_id.clone().expect("the first session");
+        state.new_session().expect("a second active session");
+
+        state.record_session_completion(&completed);
+        assert!(state.has_unread_completion(&completed));
+
+        let stored = crate::store::Store::open_at(dir.clone());
+        assert!(
+            stored
+                .session(&completed)
+                .is_some_and(|session| session.last_completed_at_ms.is_some()),
+            "the completion receipt survives a store reopen"
+        );
+
+        state.select(&completed);
+        assert!(
+            !state.has_unread_completion(&completed),
+            "opening the conversation acknowledges its completion"
+        );
+
+        let stored = crate::store::Store::open_at(dir.clone());
+        let session = stored.session(&completed).expect("the persisted session");
+        assert!(
+            session.last_viewed_at_ms >= session.last_completed_at_ms,
+            "the read receipt is persisted after the session is opened"
+        );
+
+        let active = state.active_id.clone().expect("the selected session");
+        state.record_session_completion(&active);
+        assert!(
+            !state.has_unread_completion(&active),
+            "completion in the open Chat session is already visible"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
