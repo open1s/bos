@@ -1531,7 +1531,7 @@ impl AppState {
             self.subagent = None;
             self.evict_inactive_histories(id);
             self.tab = Tab::Chat;
-            self.mark_session_viewed(id);
+            self.mark_active_session_viewed();
             self.settings.global.general.active_session = id.to_string();
             if let Some(workspace) = crate::session_access::SessionRead::new(&self.store)
                 .session(id)
@@ -2190,12 +2190,23 @@ impl AppState {
         let completed_at = now_ms();
         let viewed_in_chat =
             self.active_id.as_deref() == Some(id) && self.tab == Tab::Chat;
-        if let Some(session) = self.store.session_mut(id) {
+        let recorded = if let Some(session) = self.store.session_mut(id) {
             session.last_completed_at_ms = Some(completed_at);
             if viewed_in_chat {
                 session.last_viewed_at_ms = Some(completed_at);
             }
+            true
+        } else {
+            false
+        };
+        if recorded {
             self.save_session(id);
+        }
+    }
+
+    pub(crate) fn mark_active_session_viewed(&mut self) {
+        if let Some(id) = self.active_id.clone() {
+            self.mark_session_viewed(&id);
         }
     }
 
@@ -2208,7 +2219,7 @@ impl AppState {
                     .map_or(true, |viewed| viewed < completed)
             });
             if unread {
-                session.last_viewed_at_ms = Some(viewed_at);
+                session.last_viewed_at_ms = Some(viewed_at.max(session.last_completed_at_ms.unwrap_or(0)));
             }
             unread
         } else {
@@ -9980,6 +9991,18 @@ mod tests {
         assert!(
             !state.has_unread_completion(&active),
             "completion in the open Chat session is already visible"
+        );
+
+        let unread = state.new_session().expect("a third session");
+        state.active_id = Some(unread.clone());
+        state.tab = super::Tab::Trajectory;
+        state.record_session_completion(&unread);
+        assert!(state.has_unread_completion(&unread));
+        state.tab = super::Tab::Chat;
+        state.mark_active_session_viewed();
+        assert!(
+            !state.has_unread_completion(&unread),
+            "switching back to Chat acknowledges the visible completion"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
