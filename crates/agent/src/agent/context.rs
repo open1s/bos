@@ -306,6 +306,7 @@ Output EXACTLY the Markdown structure below: keep every section, in order. Use t
 Rules:
 - Write concise English engineering prose. Preserve exact file paths, commands, error strings, identifiers, numeric values, function signatures, and syntax fragments.
 - Capture user feedback and explicit instructions faithfully, especially corrections.
+- Treat every user-authored constraint as non-negotiable. Reproduce each explicit `Constraint:` line verbatim in `Critical Context`, preserving its original language, wording, and punctuation; do not translate, paraphrase, merge, or omit it. Preserve other user-authored constraints with the same fidelity even when they are expressed without a `Constraint:` label.
 - Do NOT mention this summarization request or that the context was compacted.
 - Output only the checkpoint text: do not call any tool or take any other action.
 - If the conversation already contains a <compacted-summary> block, it is a PRIOR checkpoint. Do not copy it forward verbatim: preserve still-true facts, drop stale ones, and merge newer information into a single consolidated summary under the same structure.";
