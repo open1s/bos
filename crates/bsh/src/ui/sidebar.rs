@@ -15,7 +15,6 @@ const SESSION_PULSE_PERIOD: std::time::Duration = std::time::Duration::from_mill
 const SESSION_PULSE_FPS: f32 = 24.0;
 const SESSION_INDICATOR_BAR_WIDTH: f32 = 1.0;
 const SESSION_INDICATOR_BAR_GAP: f32 = 0.5;
-const SESSION_INDICATOR_BORDER: f32 = 1.0;
 const SESSION_BAR_PALETTE_DARK: [(u32, u32, u32); 3] = [
     (0x22D3EE, 0x3B82F6, 0x22D3EE),
     (0xC4B5FD, 0x8B5CF6, 0xA78BFA),
@@ -218,6 +217,7 @@ fn lead_dot(busy: bool, selected: bool, id: &str, animate: bool) -> AnyElement {
         }))
         .into_any_element()
 }
+
 /// How wide the workspace header's cluster is: its plus box and the bare menu
 /// button (the header's menu has no pad of its own).
 const WORKSPACE_ACTIONS_W: f32 = ROW_ACTION_BOX + MENU_BUTTON + ROW_ACTION_GAP;
@@ -1476,7 +1476,7 @@ impl Shell {
 #[cfg(test)]
 mod tests {
     use super::{
-        SESSION_INDICATOR_BAR_GAP, SESSION_INDICATOR_BAR_WIDTH, SESSION_INDICATOR_BORDER,
+        SESSION_INDICATOR_BAR_GAP, SESSION_INDICATOR_BAR_WIDTH,
         WORKSPACE_FOLDER_CLOSED, WORKSPACE_FOLDER_OPEN, workspace_folder,
     };
     use crate::theme;
@@ -1501,7 +1501,7 @@ mod tests {
     #[test]
     fn the_running_equalizer_fits_the_fixed_status_column() {
         let bars = 3.0 * SESSION_INDICATOR_BAR_WIDTH + 2.0 * SESSION_INDICATOR_BAR_GAP;
-        let inner_width = theme::TREE_ROW_LEAD - 2.0 * SESSION_INDICATOR_BORDER;
+        let inner_width = theme::TREE_ROW_LEAD - 2.0;
         assert!(bars <= inner_width);
     }
 }
