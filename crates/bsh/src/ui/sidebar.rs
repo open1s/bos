@@ -12,11 +12,19 @@ use crate::i18n::tr;
 use crate::state::age;
 use crate::theme;
 const SESSION_PULSE_PERIOD: std::time::Duration = std::time::Duration::from_millis(1800);
-const SESSION_PULSE_FPS: f32 = 30.0;
-const SESSION_BAR_PALETTE: [(u32, u32, u32); 3] = [
+const SESSION_PULSE_FPS: f32 = 24.0;
+const SESSION_INDICATOR_BAR_WIDTH: f32 = 1.0;
+const SESSION_INDICATOR_BAR_GAP: f32 = 0.5;
+const SESSION_INDICATOR_BORDER: f32 = 1.0;
+const SESSION_BAR_PALETTE_DARK: [(u32, u32, u32); 3] = [
     (0x22D3EE, 0x3B82F6, 0x22D3EE),
-    (0xA78BFA, 0x8B5CF6, 0xA78BFA),
-    (0xF472B6, 0xEC4899, 0xF472B6),
+    (0xC4B5FD, 0x8B5CF6, 0xA78BFA),
+    (0xFDA4AF, 0xEC4899, 0xF472B6),
+];
+const SESSION_BAR_PALETTE_LIGHT: [(u32, u32, u32); 3] = [
+    (0x0E7490, 0x2563EB, 0x0891B2),
+    (0x6D28D9, 0x7C3AED, 0x7C3AED),
+    (0xBE185D, 0xDB2777, 0xDB2777),
 ];
 
 /// The scroll a navigation key asks for, or `None` when the key is not one.
@@ -100,12 +108,18 @@ fn session_actions_w(busy: bool) -> f32 {
 
 fn session_activity_bar(id: &str, index: usize, animate: bool) -> AnyElement {
     const HEIGHTS: [f32; 3] = [6.0, 10.0, 7.0];
-    let (start, end, glow) = SESSION_BAR_PALETTE[index];
+    let palette = if theme::is_dark() {
+        SESSION_BAR_PALETTE_DARK
+    } else {
+        SESSION_BAR_PALETTE_LIGHT
+    };
+    let (start, end, glow) = palette[index];
     let glow_color = rgb(glow);
     let offset = index as f32 / 3.0;
     let bar = div()
-        .w(px(2.0))
+        .w(px(SESSION_INDICATOR_BAR_WIDTH))
         .h(px(HEIGHTS[index]))
+        .flex_none()
         .rounded_full()
         .bg(linear_gradient(
             180.0,
@@ -115,9 +129,8 @@ fn session_activity_bar(id: &str, index: usize, animate: bool) -> AnyElement {
 
     if !animate {
         return bar
-            .opacity(0.94)
             .shadow(vec![
-                BoxShadow::new(px(0.0), px(0.0), Hsla::from(glow_color).alpha(0.22))
+                BoxShadow::new(px(0.0), px(0.0), Hsla::from(glow_color).alpha(0.36))
                     .blur_radius(px(3.0))
                     .spread_radius(px(0.0)),
             ])
@@ -132,17 +145,15 @@ fn session_activity_bar(id: &str, index: usize, animate: bool) -> AnyElement {
         move |bar, phase| {
             let shifted = (phase + offset) % 1.0;
             let wave = 0.5 - 0.5 * (shifted * std::f32::consts::TAU).cos();
-            bar.h(px(4.0 + 8.0 * wave))
-                .opacity(0.72 + 0.28 * wave)
-                .shadow(vec![
-                    BoxShadow::new(
-                        px(0.0),
-                        px(0.0),
-                        Hsla::from(glow_color).alpha(0.16 + 0.42 * wave),
-                    )
-                    .blur_radius(px(3.0 + 5.0 * wave))
-                    .spread_radius(px(0.0)),
-                ])
+            bar.h(px(5.0 + 7.0 * wave)).shadow(vec![
+                BoxShadow::new(
+                    px(0.0),
+                    px(0.0),
+                    Hsla::from(glow_color).alpha(0.30 + 0.48 * wave),
+                )
+                .blur_radius(px(2.5 + 4.0 * wave))
+                .spread_radius(px(0.0)),
+            ])
         },
     )
     .into_any_element()
@@ -151,41 +162,45 @@ fn session_activity_bar(id: &str, index: usize, animate: bool) -> AnyElement {
 fn lead_dot(busy: bool, selected: bool, id: &str, animate: bool) -> AnyElement {
     if busy {
         let selector = format!("session-running-dot-{id}");
-        let shell_alpha = if theme::is_dark() { 0x28 } else { 0x18 };
-        let border_alpha = if theme::is_dark() { 0x9A } else { 0x70 };
+        let (shell_alpha, border_alpha, cyan_glow, violet_glow) = if theme::is_dark() {
+            (0x35, 0.88, 0.24, 0.22)
+        } else {
+            (0x24, 0.92, 0.16, 0.14)
+        };
         return div()
             .debug_selector(move || selector.clone())
             .w(px(theme::TREE_ROW_LEAD))
             .h(px(18.0))
+            .flex_none()
             .rounded_full()
             .border_1()
-            .border_color(rgb(0xA78BFA).alpha(border_alpha as f32 / 255.0))
+            .border_color(rgb(0x7C3AED).alpha(border_alpha))
             .bg(linear_gradient(
                 135.0,
-                linear_color_stop(rgba((0x22D3EE << 8) | shell_alpha), 0.0),
-                linear_color_stop(rgba((0xEC4899 << 8) | shell_alpha), 1.0),
+                linear_color_stop(rgba((0x06B6D4 << 8) | shell_alpha), 0.0),
+                linear_color_stop(rgba((0xDB2777 << 8) | shell_alpha), 1.0),
             ))
             .shadow(vec![
                 BoxShadow::new(
                     px(0.0),
                     px(0.0),
-                    Hsla::from(rgb(0x22D3EE)).alpha(if theme::is_dark() { 0.17 } else { 0.10 }),
+                    Hsla::from(rgb(0x22D3EE)).alpha(cyan_glow),
                 )
-                .blur_radius(px(6.0))
+                .blur_radius(px(5.0))
                 .spread_radius(px(0.0)),
                 BoxShadow::new(
                     px(0.0),
                     px(0.0),
-                    Hsla::from(rgb(0xA855F7)).alpha(if theme::is_dark() { 0.16 } else { 0.09 }),
+                    Hsla::from(rgb(0xA855F7)).alpha(violet_glow),
                 )
-                .blur_radius(px(8.0))
+                .blur_radius(px(7.0))
                 .spread_radius(px(0.0)),
             ])
             .flex()
             .flex_row()
             .items_center()
             .justify_center()
-            .gap(px(1.5))
+            .gap(px(SESSION_INDICATOR_BAR_GAP))
             .child(session_activity_bar(id, 0, animate))
             .child(session_activity_bar(id, 1, animate))
             .child(session_activity_bar(id, 2, animate))
@@ -203,7 +218,6 @@ fn lead_dot(busy: bool, selected: bool, id: &str, animate: bool) -> AnyElement {
         }))
         .into_any_element()
 }
-
 /// How wide the workspace header's cluster is: its plus box and the bare menu
 /// button (the header's menu has no pad of its own).
 const WORKSPACE_ACTIONS_W: f32 = ROW_ACTION_BOX + MENU_BUTTON + ROW_ACTION_GAP;
@@ -1479,5 +1493,12 @@ mod tests {
     fn the_workspace_on_screen_takes_the_accent() {
         assert_eq!(workspace_folder(false, false).1, theme::faint());
         assert_eq!(workspace_folder(false, true).1, theme::accent());
+    }
+
+    #[test]
+    fn the_running_equalizer_fits_the_fixed_status_column() {
+        let bars = 3.0 * SESSION_INDICATOR_BAR_WIDTH + 2.0 * SESSION_INDICATOR_BAR_GAP;
+        let inner_width = theme::TREE_ROW_LEAD - 2.0 * SESSION_INDICATOR_BORDER;
+        assert!(bars <= inner_width);
     }
 }
