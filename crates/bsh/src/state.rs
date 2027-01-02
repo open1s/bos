@@ -1531,6 +1531,7 @@ impl AppState {
             self.subagent = None;
             self.evict_inactive_histories(id);
             self.tab = Tab::Chat;
+            self.mark_session_viewed(id);
             self.settings.global.general.active_session = id.to_string();
             if let Some(workspace) = crate::session_access::SessionRead::new(&self.store)
                 .session(id)
@@ -2030,6 +2031,8 @@ impl AppState {
         forked.title = self.branch_title(&forked.title, &forked.workspace);
         forked.created_at = now();
         forked.updated_at = forked.created_at;
+        forked.last_completed_at_ms = None;
+        forked.last_viewed_at_ms = None;
         forked.pinned = false;
         forked.archived_at = None;
         // The cut is what makes it a branch: everything after the chosen
@@ -2098,6 +2101,8 @@ impl AppState {
         forked.id = uuid::Uuid::new_v4().to_string();
         forked.created_at = now();
         forked.updated_at = forked.created_at;
+        forked.last_completed_at_ms = None;
+        forked.last_viewed_at_ms = None;
         forked.pinned = false;
         forked.archived_at = None;
         let forked_id = forked.id.clone();
@@ -2169,6 +2174,49 @@ impl AppState {
             || self.is_compacting(id)
             || self.running_agents(id) > 0
             || self.jobs.running_count(id) > 0
+    }
+
+    pub(crate) fn has_unread_completion(&self, id: &str) -> bool {
+        self.store.session(id).is_some_and(|session| {
+            session.last_completed_at_ms.is_some_and(|completed| {
+                session
+                    .last_viewed_at_ms
+                    .map_or(true, |viewed| viewed < completed)
+            })
+        })
+    }
+
+    pub(crate) fn record_session_completion(&mut self, id: &str) {
+        let completed_at = now_ms();
+        let viewed_in_chat =
+            self.active_id.as_deref() == Some(id) && self.tab == Tab::Chat;
+        if let Some(session) = self.store.session_mut(id) {
+            session.last_completed_at_ms = Some(completed_at);
+            if viewed_in_chat {
+                session.last_viewed_at_ms = Some(completed_at);
+            }
+            self.save_session(id);
+        }
+    }
+
+    fn mark_session_viewed(&mut self, id: &str) {
+        let viewed_at = now_ms();
+        let changed = if let Some(session) = self.store.session_mut(id) {
+            let unread = session.last_completed_at_ms.is_some_and(|completed| {
+                session
+                    .last_viewed_at_ms
+                    .map_or(true, |viewed| viewed < completed)
+            });
+            if unread {
+                session.last_viewed_at_ms = Some(viewed_at);
+            }
+            unread
+        } else {
+            false
+        };
+        if changed {
+            self.save_session(id);
+        }
     }
 
     /// The live turn's elapsed whole seconds - the figure its running line paints.
