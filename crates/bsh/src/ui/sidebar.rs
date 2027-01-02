@@ -13,17 +13,17 @@ use crate::state::age;
 use crate::theme;
 const SESSION_PULSE_PERIOD: std::time::Duration = std::time::Duration::from_millis(1800);
 const SESSION_PULSE_FPS: f32 = 24.0;
-const SESSION_INDICATOR_BAR_WIDTH: f32 = 1.0;
-const SESSION_INDICATOR_BAR_GAP: f32 = 0.5;
+const SESSION_INDICATOR_BAR_WIDTH: f32 = 1.1;
+const SESSION_INDICATOR_BAR_GAP: f32 = 0.8;
 const SESSION_BAR_PALETTE_DARK: [(u32, u32, u32); 3] = [
-    (0x22D3EE, 0x3B82F6, 0x22D3EE),
-    (0xC4B5FD, 0x8B5CF6, 0xA78BFA),
-    (0xFDA4AF, 0xEC4899, 0xF472B6),
+    (0x67E8F9, 0x38BDF8, 0x22D3EE),
+    (0xC4B5FD, 0xA78BFA, 0xA78BFA),
+    (0xF0ABFC, 0xE879F9, 0xE879F9),
 ];
 const SESSION_BAR_PALETTE_LIGHT: [(u32, u32, u32); 3] = [
-    (0x0E7490, 0x2563EB, 0x0891B2),
-    (0x6D28D9, 0x7C3AED, 0x7C3AED),
-    (0xBE185D, 0xDB2777, 0xDB2777),
+    (0x0891B2, 0x2563EB, 0x0891B2),
+    (0x7C3AED, 0x6D28D9, 0x7C3AED),
+    (0xC026D3, 0xA21CAF, 0xA21CAF),
 ];
 
 /// The scroll a navigation key asks for, or `None` when the key is not one.
@@ -106,7 +106,7 @@ fn session_actions_w(busy: bool) -> f32 {
 }
 
 fn session_activity_bar(id: &str, index: usize, animate: bool) -> AnyElement {
-    const HEIGHTS: [f32; 3] = [6.0, 10.0, 7.0];
+    const HEIGHTS: [f32; 3] = [5.0, 9.0, 6.0];
     let palette = if theme::is_dark() {
         SESSION_BAR_PALETTE_DARK
     } else {
@@ -129,8 +129,8 @@ fn session_activity_bar(id: &str, index: usize, animate: bool) -> AnyElement {
     if !animate {
         return bar
             .shadow(vec![
-                BoxShadow::new(px(0.0), px(0.0), Hsla::from(glow_color).alpha(0.36))
-                    .blur_radius(px(3.0))
+                BoxShadow::new(px(0.0), px(0.0), Hsla::from(glow_color).alpha(0.28))
+                    .blur_radius(px(2.0))
                     .spread_radius(px(0.0)),
             ])
             .into_any_element();
@@ -144,13 +144,13 @@ fn session_activity_bar(id: &str, index: usize, animate: bool) -> AnyElement {
         move |bar, phase| {
             let shifted = (phase + offset) % 1.0;
             let wave = 0.5 - 0.5 * (shifted * std::f32::consts::TAU).cos();
-            bar.h(px(5.0 + 7.0 * wave)).shadow(vec![
+            bar.h(px(4.0 + 6.0 * wave)).shadow(vec![
                 BoxShadow::new(
                     px(0.0),
                     px(0.0),
-                    Hsla::from(glow_color).alpha(0.30 + 0.48 * wave),
+                    Hsla::from(glow_color).alpha(0.24 + 0.32 * wave),
                 )
-                .blur_radius(px(2.5 + 4.0 * wave))
+                .blur_radius(px(2.0 + 2.5 * wave))
                 .spread_radius(px(0.0)),
             ])
         },
@@ -161,40 +161,11 @@ fn session_activity_bar(id: &str, index: usize, animate: bool) -> AnyElement {
 fn lead_dot(busy: bool, selected: bool, id: &str, animate: bool) -> AnyElement {
     if busy {
         let selector = format!("session-running-dot-{id}");
-        let (shell_alpha, border_alpha, cyan_glow, violet_glow) = if theme::is_dark() {
-            (0x35, 0.88, 0.24, 0.22)
-        } else {
-            (0x24, 0.92, 0.16, 0.14)
-        };
         return div()
             .debug_selector(move || selector.clone())
             .w(px(theme::TREE_ROW_LEAD))
-            .h(px(18.0))
+            .h(px(12.0))
             .flex_none()
-            .rounded_full()
-            .border_1()
-            .border_color(rgb(0x7C3AED).alpha(border_alpha))
-            .bg(linear_gradient(
-                135.0,
-                linear_color_stop(rgba((0x06B6D4 << 8) | shell_alpha), 0.0),
-                linear_color_stop(rgba((0xDB2777 << 8) | shell_alpha), 1.0),
-            ))
-            .shadow(vec![
-                BoxShadow::new(
-                    px(0.0),
-                    px(0.0),
-                    Hsla::from(rgb(0x22D3EE)).alpha(cyan_glow),
-                )
-                .blur_radius(px(5.0))
-                .spread_radius(px(0.0)),
-                BoxShadow::new(
-                    px(0.0),
-                    px(0.0),
-                    Hsla::from(rgb(0xA855F7)).alpha(violet_glow),
-                )
-                .blur_radius(px(7.0))
-                .spread_radius(px(0.0)),
-            ])
             .flex()
             .flex_row()
             .items_center()
@@ -217,7 +188,6 @@ fn lead_dot(busy: bool, selected: bool, id: &str, animate: bool) -> AnyElement {
         }))
         .into_any_element()
 }
-
 /// How wide the workspace header's cluster is: its plus box and the bare menu
 /// button (the header's menu has no pad of its own).
 const WORKSPACE_ACTIONS_W: f32 = ROW_ACTION_BOX + MENU_BUTTON + ROW_ACTION_GAP;
@@ -1501,7 +1471,7 @@ mod tests {
     #[test]
     fn the_running_equalizer_fits_the_fixed_status_column() {
         let bars = 3.0 * SESSION_INDICATOR_BAR_WIDTH + 2.0 * SESSION_INDICATOR_BAR_GAP;
-        let inner_width = theme::TREE_ROW_LEAD - 2.0;
+        let inner_width = theme::TREE_ROW_LEAD;
         assert!(bars <= inner_width);
     }
 }
