@@ -13650,6 +13650,64 @@ fn the_font_size_stepper_moves_the_conversation_text(cx: &mut TestAppContext) {
     );
 }
 
+/// The sidebar's workspace and session labels follow the General Font size
+/// setting, the way the transcript and composer already do.
+#[gpui::test]
+fn the_sidebar_type_follows_the_content_font_size(cx: &mut TestAppContext) {
+    init_test_app(cx);
+    let (harness, cx) = cx.add_window_view(move |window, cx| {
+        let mut state = AppState::with_store(scratch_store("sidebar-font-size"));
+        tests_pin_reference_defaults(&mut state);
+        if let Some(workspace) = state.settings.global.workspaces.first_mut() {
+            workspace.id = String::from("sidebar-font-ws");
+            workspace.name = String::from("sidebar font workspace");
+        }
+        state.settings.global.general.active_workspace = String::from("sidebar-font-ws");
+        let id = state.active_id.clone().expect("a session");
+        if let Some(session) = state.store.session_mut(&id) {
+            session.id = String::from("sidebar-font-row");
+            session.workspace = String::from("sidebar-font-ws");
+            session.title = String::from("sidebar font row");
+        }
+        state.active_id = Some(String::from("sidebar-font-row"));
+        let shell = cx.new(|cx| Shell::build_for_test(window, None, state, cx));
+        Harness { shell }
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let shell = cx.update(|_, cx| harness.read(cx).shell.clone());
+    let ws_title = cx
+        .debug_bounds("ws-title-sidebar-font-ws")
+        .expect("the workspace title draws");
+    let session_title = cx
+        .debug_bounds("session-title-sidebar-font-row")
+        .expect("the session title draws");
+    cx.update(|_, cx| {
+        shell.update(cx, |this, cx| {
+            this.state.draft_mut().global.general.content_font_size = 20;
+            cx.notify();
+        });
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let ws_title_big = cx
+        .debug_bounds("ws-title-sidebar-font-ws")
+        .expect("the workspace title still draws");
+    let session_title_big = cx
+        .debug_bounds("session-title-sidebar-font-row")
+        .expect("the session title still draws");
+    assert!(
+        ws_title_big.size.height > ws_title.size.height,
+        "the workspace title grows with the setting: {:.1} -> {:.1}",
+        f32::from(ws_title.size.height),
+        f32::from(ws_title_big.size.height)
+    );
+    assert!(
+        session_title_big.size.height > session_title.size.height,
+        "the session title grows with the setting: {:.1} -> {:.1}",
+        f32::from(session_title.size.height),
+        f32::from(session_title_big.size.height)
+    );
+}
+
 /// The measured Appearance row: three cubes on the reference's 180px basis,
 /// each carrying its icon over its label, and a press switches the mode. This
 /// presses the Light cube for real and reads the setting back.

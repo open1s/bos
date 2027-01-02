@@ -210,6 +210,23 @@ pub(crate) fn small_size_at(px: u32) -> f32 {
     (size - 1.0).min((size - 2.0).max(13.0))
 }
 
+/// The sidebar label size at a given content size: the reference's 15px label
+/// plus the content delta, so the column follows the Font size setting.
+pub(crate) fn sidebar_size_at(px: u32) -> f32 {
+    SIDEBAR_SIZE + delta_at(px)
+}
+
+/// The sidebar's secondary size at a given content size: the reference's 13px
+/// workspace, heading and timestamp text plus the content delta.
+pub(crate) fn sidebar_chip_at(px: u32) -> f32 {
+    CHIP_SIZE + delta_at(px)
+}
+
+/// The new-session label's line height at a given content size.
+pub(crate) fn sidebar_line_at(px: u32) -> f32 {
+    22.0 + delta_at(px)
+}
+
 /// A markdown heading's size: the reference's h1 21px, h2 19px, h3 18px and
 /// h4 the body size, each plus the delta (`--dsw-font-markdown-h*`). The
 /// reference defines no h5/h6, so those keep the h4 size.
@@ -1777,6 +1794,20 @@ mod tests {
         assert_eq!(super::body_line_at(14), 24.0, "the body line height");
         assert_eq!(super::body_line_at(22), 32.0, "and it moves with the delta");
         assert_eq!(super::table_line_at(22), 29.0, "22px + the secondary delta");
+        assert_eq!(
+            super::sidebar_size_at(14),
+            super::SIDEBAR_SIZE,
+            "the sidebar label sits at its base at the reference step"
+        );
+        assert_eq!(super::sidebar_size_at(20), 21.0, "and follows the delta");
+        assert_eq!(
+            super::sidebar_chip_at(14),
+            super::CHIP_SIZE,
+            "the sidebar's secondary text sits at its base"
+        );
+        assert_eq!(super::sidebar_chip_at(20), 19.0, "and follows the delta");
+        assert_eq!(super::sidebar_line_at(14), 22.0, "the new-session line");
+        assert_eq!(super::sidebar_line_at(20), 28.0, "follows the delta too");
     }
 
     /// A palette synced on one thread cannot repaint another.

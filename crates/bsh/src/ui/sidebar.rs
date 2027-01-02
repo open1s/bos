@@ -398,6 +398,7 @@ impl Shell {
 
     /// New Session, directly under the brand.
     fn new_session_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let size = self.state.draft().global.general.content_font_size;
         hairline_all(div())
             .id("side-new-session")
             .debug_selector(|| String::from("side-new-session"))
@@ -424,10 +425,10 @@ impl Shell {
             .child(
                 txt(
                     self.state.lang.tr("side.newSession"),
-                    theme::SIDEBAR_SIZE,
+                    theme::sidebar_size_at(size),
                     theme::text(),
                 )
-                .line_height(px(22.0))
+                .line_height(px(theme::sidebar_line_at(size)))
                 .font_weight(FontWeight::MEDIUM),
             )
             .on_click(cx.listener(|this, _event, window, cx| {
@@ -467,6 +468,7 @@ impl Shell {
 
     fn workspace_tree(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let lang = self.state.lang;
+        let size = self.state.draft().global.general.content_font_size;
         let mut tree = div()
             .id("side-tree")
             .debug_selector(|| String::from("side-tree"))
@@ -593,7 +595,7 @@ impl Shell {
                             // Primary ink: the muted token sits in the luminance
                             // band where macOS font smoothing thickens and
                             // softens 13px glyphs, so the names read blurry.
-                            txt(name, theme::CHIP_SIZE, theme::text())
+                            txt(name, theme::sidebar_chip_at(size), theme::text())
                                 .debug_selector(|| format!("ws-title-{}", ws_id))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .truncate()
@@ -778,7 +780,7 @@ impl Shell {
                                 )
                                 .into_any_element()
                         } else {
-                            txt(title, theme::SIDEBAR_SIZE, theme::text())
+                            txt(title, theme::sidebar_size_at(size), theme::text())
                                 .debug_selector(|| format!("session-title-{}", id))
                                 .truncate()
                                 .flex_1()
@@ -985,7 +987,7 @@ impl Shell {
                                     )
                                 })
                                 .child(
-                                    txt(when, theme::CHIP_SIZE, theme::faint())
+                                    txt(when, theme::sidebar_chip_at(size), theme::faint())
                                         .id(SharedString::from(format!("row-time-{}", id)))
                                         .group_hover(row_group.clone(), |s| {
                                             s.w(px(0.0)).overflow_hidden().opacity(0.0)
@@ -1041,9 +1043,13 @@ impl Shell {
                             theme::muted(),
                         ))
                         .child(
-                            txt(lang.tr("side.archived"), theme::CHIP_SIZE, theme::muted())
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .flex_1(),
+                            txt(
+                                lang.tr("side.archived"),
+                                theme::sidebar_chip_at(size),
+                                theme::muted(),
+                            )
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .flex_1(),
                         )
                         .on_click(cx.listener(|this, _event, _window, cx| {
                             this.state.toggle_collapse("archived");
@@ -1081,7 +1087,7 @@ impl Shell {
                             .child(div().w(px(theme::TREE_ROW_LEAD)).h(px(6.0)).flex_none())
                             .child(icon(IconName::MessageSquare, 13.0, theme::faint()))
                             .child(
-                                txt(title, theme::SIDEBAR_SIZE, theme::muted())
+                                txt(title, theme::sidebar_size_at(size), theme::muted())
                                     .debug_selector(|| format!("archived-title-{}", id))
                                     .truncate()
                                     .flex_1(),
@@ -1101,7 +1107,7 @@ impl Shell {
                                         cx.notify();
                                     })),
                             )
-                            .child(txt(when, theme::CHIP_SIZE, theme::faint()))
+                            .child(txt(when, theme::sidebar_chip_at(size), theme::faint()))
                             .child(
                                 div()
                                     .id(SharedString::from(format!("more-{}", menu_id)))
@@ -1165,6 +1171,7 @@ impl Shell {
     fn workspace_tree_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let shell = cx.entity();
         let lang = self.state.lang;
+        let size = self.state.draft().global.general.content_font_size;
         div().child(
             div()
                 .px(px(12.0))
@@ -1172,7 +1179,14 @@ impl Shell {
                 .flex()
                 .flex_row()
                 .items_center()
-                .child(txt(lang.tr("side.workspaces"), theme::CHIP_SIZE, theme::muted()).flex_1())
+                .child(
+                    txt(
+                        lang.tr("side.workspaces"),
+                        theme::sidebar_chip_at(size),
+                        theme::muted(),
+                    )
+                    .flex_1(),
+                )
                 .child(
                     div()
                         .id("side-search")
