@@ -670,6 +670,12 @@ pub(crate) struct Session {
     pub(crate) created_at: u64,
     /// Unix seconds of the last change.
     pub(crate) updated_at: u64,
+    /// Unix milliseconds when the most recent successful turn completed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) last_completed_at_ms: Option<u64>,
+    /// Unix milliseconds when the reader last opened this session in Chat.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) last_viewed_at_ms: Option<u64>,
     /// Owning workspace id.
     #[serde(default)]
     pub(crate) workspace: String,
@@ -750,6 +756,8 @@ impl Session {
             title: title.into(),
             created_at: at,
             updated_at: at,
+            last_completed_at_ms: None,
+            last_viewed_at_ms: None,
             workspace: workspace.to_string(),
             provider: None,
             model: None,

@@ -1531,6 +1531,7 @@ impl AppState {
             self.subagent = None;
             self.evict_inactive_histories(id);
             self.tab = Tab::Chat;
+            self.mark_active_session_viewed();
             self.settings.global.general.active_session = id.to_string();
             if let Some(workspace) = crate::session_access::SessionRead::new(&self.store)
                 .session(id)
@@ -2030,6 +2031,8 @@ impl AppState {
         forked.title = self.branch_title(&forked.title, &forked.workspace);
         forked.created_at = now();
         forked.updated_at = forked.created_at;
+        forked.last_completed_at_ms = None;
+        forked.last_viewed_at_ms = None;
         forked.pinned = false;
         forked.archived_at = None;
         // The cut is what makes it a branch: everything after the chosen
@@ -2098,6 +2101,8 @@ impl AppState {
         forked.id = uuid::Uuid::new_v4().to_string();
         forked.created_at = now();
         forked.updated_at = forked.created_at;
+        forked.last_completed_at_ms = None;
+        forked.last_viewed_at_ms = None;
         forked.pinned = false;
         forked.archived_at = None;
         let forked_id = forked.id.clone();
@@ -2169,6 +2174,68 @@ impl AppState {
             || self.is_compacting(id)
             || self.running_agents(id) > 0
             || self.jobs.running_count(id) > 0
+    }
+
+    pub(crate) fn has_unread_completion(&self, id: &str) -> bool {
+        self.store.session(id).is_some_and(|session| {
+            session.last_completed_at_ms.is_some_and(|completed| {
+                session
+                    .last_viewed_at_ms
+                    .map_or(true, |viewed| viewed < completed)
+            })
+        })
+    }
+
+    pub(crate) fn record_session_completion(&mut self, id: &str) {
+        let now = now_ms();
+        let viewed_in_chat =
+            self.active_id.as_deref() == Some(id) && self.tab == Tab::Chat;
+        let recorded = if let Some(session) = self.store.session_mut(id) {
+            let completed_at = now.max(
+                session
+                    .last_viewed_at_ms
+                    .unwrap_or(0)
+                    .saturating_add(1),
+            );
+            session.last_completed_at_ms = Some(completed_at);
+            if viewed_in_chat {
+                session.last_viewed_at_ms = Some(completed_at);
+            }
+            true
+        } else {
+            false
+        };
+        if recorded {
+            self.save_session(id);
+        }
+    }
+
+    pub(crate) fn mark_active_session_viewed(&mut self) {
+        if let Some(id) = self.active_id.clone() {
+            self.mark_session_viewed(&id);
+        }
+    }
+
+    fn mark_session_viewed(&mut self, id: &str) {
+        let viewed_at = now_ms();
+        let changed = if let Some(session) = self.store.session_mut(id) {
+            let unread = session.last_completed_at_ms.is_some_and(|completed| {
+                session
+                    .last_viewed_at_ms
+                    .map_or(true, |viewed| viewed < completed)
+            });
+            if unread {
+                session.last_viewed_at_ms = Some(
+                    viewed_at.max(session.last_completed_at_ms.unwrap_or(0)),
+                );
+            }
+            unread
+        } else {
+            false
+        };
+        if changed {
+            self.save_session(id);
+        }
     }
 
     /// The live turn's elapsed whole seconds - the figure its running line paints.
@@ -9890,5 +9957,64 @@ mod tests {
         assert_eq!(queued.len(), 2, "both queued and undelivered rows survive");
         assert!(queued.iter().any(|item| item.text == "already queued"));
         assert!(queued.iter().any(|item| item.text == "undelivered steer"));
+    }
+
+    #[test]
+    fn an_unread_completion_persists_until_the_session_is_opened() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target")
+            .join(format!("bsh-unread-completion-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut state =
+            super::AppState::with_store(crate::store::Store::open_at(dir.clone()));
+        let completed = state.active_id.clone().expect("the first session");
+        state.new_session().expect("a second active session");
+
+        state.record_session_completion(&completed);
+        assert!(state.has_unread_completion(&completed));
+
+        let stored = crate::store::Store::open_at(dir.clone());
+        assert!(
+            stored
+                .session(&completed)
+                .is_some_and(|session| session.last_completed_at_ms.is_some()),
+            "the completion receipt survives a store reopen"
+        );
+
+        state.select(&completed);
+        assert!(
+            !state.has_unread_completion(&completed),
+            "opening the conversation acknowledges its completion"
+        );
+
+        let stored = crate::store::Store::open_at(dir.clone());
+        let session = stored.session(&completed).expect("the persisted session");
+        assert!(
+            session
+                .last_completed_at_ms
+                .zip(session.last_viewed_at_ms)
+                .is_some_and(|(completed, viewed)| viewed >= completed),
+            "the read receipt is persisted after the session is opened"
+        );
+
+        let active = state.active_id.clone().expect("the selected session");
+        state.record_session_completion(&active);
+        assert!(
+            !state.has_unread_completion(&active),
+            "completion in the open Chat session is already visible"
+        );
+
+        let unread = state.new_session().expect("a third session");
+        state.active_id = Some(unread.clone());
+        state.tab = super::Tab::Trajectory;
+        state.record_session_completion(&unread);
+        assert!(state.has_unread_completion(&unread));
+        state.tab = super::Tab::Chat;
+        state.mark_active_session_viewed();
+        assert!(
+            !state.has_unread_completion(&unread),
+            "switching back to Chat acknowledges the visible completion"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

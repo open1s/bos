@@ -2625,6 +2625,9 @@ impl Shell {
                 "audit" => crate::state::Tab::Audit,
                 _ => crate::state::Tab::Chat,
             };
+            if shell.state.tab == crate::state::Tab::Chat {
+                shell.state.mark_active_session_viewed();
+            }
         }
         shell
     }
@@ -5723,6 +5726,9 @@ impl Shell {
                             } else {
                                 shell.continue_goal(&session_id, cx);
                             }
+                        }
+                        if terminal == Some(false) {
+                            shell.state.record_session_completion(&session_id);
                         }
                     }
                     shell.frame_notify(
