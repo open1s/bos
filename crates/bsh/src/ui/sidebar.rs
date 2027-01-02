@@ -130,52 +130,6 @@ fn lead_dot(busy: bool, selected: bool, id: &str, animate: bool) -> AnyElement {
     .into_any_element()
 }
 
-/// The halo a busy session's row carries: a 2px accent ring, a tinted fill and
-/// an outside glow that all breathe once per [`SPIN_PERIOD`]. It is laid over
-/// the row's own background and under its content, so it never shifts the row.
-fn busy_halo(id: &str, animate: bool) -> AnyElement {
-    let selector = format!("session-busy-{id}");
-    let halo = div()
-        .debug_selector(move || selector.clone())
-        .absolute()
-        .inset_0()
-        .rounded(px(10.0))
-        .border_1();
-    if animate {
-        return halo
-            .with_animation(
-                format!("session-halo-{id}"),
-                Animation::new(SPIN_PERIOD)
-                    .repeat_synced()
-                    .with_max_fps(SPIN_FPS),
-                busy_halo_at,
-            )
-            .into_any_element();
-    }
-    busy_halo_at(halo, 0.5).into_any_element()
-}
-
-/// The halo's colours at one phase of its pulse; `wave` runs 0..1 once per
-/// cycle so the ring, fill and glow swell and settle together.
-fn busy_halo_at(halo: Div, phase: f32) -> Div {
-    // Keep the activity cue legible without making the entire row flash.
-    // A slow, shallow breath reads as "working" while preserving the
-    // selected-row treatment and keeping neighbouring rows visually quiet.
-    let wave = 0.5 - 0.5 * (phase * std::f32::consts::TAU).cos();
-    let accent = rgb(theme::accent());
-    halo.border_color(accent.alpha(0.28 + 0.16 * wave))
-        .bg(accent.alpha(0.025 + 0.025 * wave))
-        .shadow(vec![
-            BoxShadow::new(
-                px(0.0),
-                px(0.0),
-                Hsla::from(accent).alpha(0.035 + 0.045 * wave),
-            )
-            .blur_radius(px(4.0 + 2.0 * wave))
-            .spread_radius(px(0.0)),
-        ])
-}
-
 /// How wide the workspace header's cluster is: its plus box and the bare menu
 /// button (the header's menu has no pad of its own).
 const WORKSPACE_ACTIONS_W: f32 = ROW_ACTION_BOX + MENU_BUTTON + ROW_ACTION_GAP;
