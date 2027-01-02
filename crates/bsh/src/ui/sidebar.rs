@@ -11,10 +11,13 @@ use super::{DivExt, IconName, asset_icon, hairline_all, icon, txt};
 use crate::i18n::tr;
 use crate::state::age;
 use crate::theme;
-/// A restrained pulse for ongoing session activity.
-const SESSION_PULSE_PERIOD: std::time::Duration = std::time::Duration::from_millis(2200);
-/// Keep the sidebar indicator smooth without spending the todo spinner's full frame budget.
-const SESSION_PULSE_FPS: f32 = 24.0;
+const SESSION_PULSE_PERIOD: std::time::Duration = std::time::Duration::from_millis(1800);
+const SESSION_PULSE_FPS: f32 = 30.0;
+const SESSION_BAR_PALETTE: [(u32, u32, u32); 3] = [
+    (0x22D3EE, 0x3B82F6, 0x22D3EE),
+    (0xA78BFA, 0x8B5CF6, 0xA78BFA),
+    (0xF472B6, 0xEC4899, 0xF472B6),
+];
 
 /// The scroll a navigation key asks for, or `None` when the key is not one.
 pub(crate) fn tree_key_delta(key: &str, page: Pixels) -> Option<f32> {
@@ -95,18 +98,30 @@ fn session_actions_w(busy: bool) -> f32 {
     icons * (ROW_ACTION_BOX + ROW_ACTION_GAP) + ROW_MENU_BOX
 }
 
-/// One bar in the compact running-state equalizer. Each bar has a phase
-/// offset so the motion travels across the indicator instead of pulsing in sync.
 fn session_activity_bar(id: &str, index: usize, animate: bool) -> AnyElement {
-    const HEIGHTS: [f32; 3] = [5.0, 9.0, 6.0];
+    const HEIGHTS: [f32; 3] = [6.0, 10.0, 7.0];
+    let (start, end, glow) = SESSION_BAR_PALETTE[index];
+    let glow_color = rgb(glow);
     let offset = index as f32 / 3.0;
     let bar = div()
         .w(px(2.0))
         .h(px(HEIGHTS[index]))
         .rounded_full()
-        .bg(rgb(theme::success()));
+        .bg(linear_gradient(
+            180.0,
+            linear_color_stop(rgba((start << 8) | 0xFF), 0.0),
+            linear_color_stop(rgba((end << 8) | 0xFF), 1.0),
+        ));
+
     if !animate {
-        return bar.opacity(0.9).into_any_element();
+        return bar
+            .opacity(0.94)
+            .shadow(vec![
+                BoxShadow::new(px(0.0), px(0.0), Hsla::from(glow_color).alpha(0.22))
+                    .blur_radius(px(3.0))
+                    .spread_radius(px(0.0)),
+            ])
+            .into_any_element();
     }
 
     bar.with_animation(
@@ -117,28 +132,60 @@ fn session_activity_bar(id: &str, index: usize, animate: bool) -> AnyElement {
         move |bar, phase| {
             let shifted = (phase + offset) % 1.0;
             let wave = 0.5 - 0.5 * (shifted * std::f32::consts::TAU).cos();
-            bar.h(px(4.0 + 6.0 * wave))
-                .opacity(0.58 + 0.42 * wave)
+            bar.h(px(4.0 + 8.0 * wave))
+                .opacity(0.72 + 0.28 * wave)
+                .shadow(vec![
+                    BoxShadow::new(
+                        px(0.0),
+                        px(0.0),
+                        Hsla::from(glow_color).alpha(0.16 + 0.42 * wave),
+                    )
+                    .blur_radius(px(3.0 + 5.0 * wave))
+                    .spread_radius(px(0.0)),
+                ])
         },
     )
     .into_any_element()
 }
 
-/// A compact three-bar equalizer makes ongoing work unmistakable without
-/// animating the whole row. Staggered bars create a gentle travelling rhythm;
-/// reduced-motion users get a stable, balanced mark.
 fn lead_dot(busy: bool, selected: bool, id: &str, animate: bool) -> AnyElement {
     if busy {
         let selector = format!("session-running-dot-{id}");
+        let shell_alpha = if theme::is_dark() { 0x28 } else { 0x18 };
+        let border_alpha = if theme::is_dark() { 0x9A } else { 0x70 };
         return div()
             .debug_selector(move || selector.clone())
-            .w(px(8.0))
-            .h(px(12.0))
+            .w(px(theme::TREE_ROW_LEAD))
+            .h(px(18.0))
+            .rounded_full()
+            .border_1()
+            .border_color(rgb(0xA78BFA).alpha(border_alpha as f32 / 255.0))
+            .bg(linear_gradient(
+                135.0,
+                linear_color_stop(rgba((0x22D3EE << 8) | shell_alpha), 0.0),
+                linear_color_stop(rgba((0xEC4899 << 8) | shell_alpha), 1.0),
+            ))
+            .shadow(vec![
+                BoxShadow::new(
+                    px(0.0),
+                    px(0.0),
+                    Hsla::from(rgb(0x22D3EE)).alpha(if theme::is_dark() { 0.17 } else { 0.10 }),
+                )
+                .blur_radius(px(6.0))
+                .spread_radius(px(0.0)),
+                BoxShadow::new(
+                    px(0.0),
+                    px(0.0),
+                    Hsla::from(rgb(0xA855F7)).alpha(if theme::is_dark() { 0.16 } else { 0.09 }),
+                )
+                .blur_radius(px(8.0))
+                .spread_radius(px(0.0)),
+            ])
             .flex()
             .flex_row()
             .items_center()
             .justify_center()
-            .gap(px(1.0))
+            .gap(px(1.5))
             .child(session_activity_bar(id, 0, animate))
             .child(session_activity_bar(id, 1, animate))
             .child(session_activity_bar(id, 2, animate))
