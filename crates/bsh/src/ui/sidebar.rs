@@ -129,7 +129,9 @@ fn session_activity_bar(id: &str, index: usize, animate: bool) -> AnyElement {
 /// reduced-motion users get a stable, balanced mark.
 fn lead_dot(busy: bool, selected: bool, id: &str, animate: bool) -> AnyElement {
     if busy {
+        let selector = format!("session-running-dot-{id}");
         return div()
+            .debug_selector(move || selector.clone())
             .w(px(8.0))
             .h(px(12.0))
             .flex()
