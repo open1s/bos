@@ -11,20 +11,11 @@ use super::{DivExt, IconName, asset_icon, hairline_all, icon, txt};
 use crate::i18n::tr;
 use crate::state::age;
 use crate::theme;
-const SESSION_PULSE_PERIOD: std::time::Duration = std::time::Duration::from_millis(1800);
+const SESSION_PULSE_PERIOD: std::time::Duration = std::time::Duration::from_millis(1400);
 const SESSION_PULSE_FPS: f32 = 24.0;
-const SESSION_INDICATOR_BAR_WIDTH: f32 = 1.1;
-const SESSION_INDICATOR_BAR_GAP: f32 = 0.8;
-const SESSION_BAR_PALETTE_DARK: [(u32, u32, u32); 3] = [
-    (0x67E8F9, 0x38BDF8, 0x22D3EE),
-    (0xC4B5FD, 0xA78BFA, 0xA78BFA),
-    (0xF0ABFC, 0xE879F9, 0xE879F9),
-];
-const SESSION_BAR_PALETTE_LIGHT: [(u32, u32, u32); 3] = [
-    (0x0891B2, 0x2563EB, 0x0891B2),
-    (0x7C3AED, 0x6D28D9, 0x7C3AED),
-    (0xC026D3, 0xA21CAF, 0xA21CAF),
-];
+const SESSION_RUNNING_MARKER_WIDTH: f32 = 3.5;
+const SESSION_RUNNING_MARKER_DARK: (u32, u32, u32) = (0x67E8F9, 0xA78BFA, 0x22D3EE);
+const SESSION_RUNNING_MARKER_LIGHT: (u32, u32, u32) = (0x0E7490, 0x6D28D9, 0x0E7490);
 
 /// The scroll a navigation key asks for, or `None` when the key is not one.
 pub(crate) fn tree_key_delta(key: &str, page: Pixels) -> Option<f32> {
@@ -105,76 +96,69 @@ fn session_actions_w(busy: bool) -> f32 {
     icons * (ROW_ACTION_BOX + ROW_ACTION_GAP) + ROW_MENU_BOX
 }
 
-fn session_activity_bar(id: &str, index: usize, animate: bool) -> AnyElement {
-    const HEIGHTS: [f32; 3] = [5.0, 9.0, 6.0];
-    let palette = if theme::is_dark() {
-        SESSION_BAR_PALETTE_DARK
+fn session_running_marker(id: &str, animate: bool) -> AnyElement {
+    let (top, bottom, glow) = if theme::is_dark() {
+        SESSION_RUNNING_MARKER_DARK
     } else {
-        SESSION_BAR_PALETTE_LIGHT
+        SESSION_RUNNING_MARKER_LIGHT
     };
-    let (start, end, glow) = palette[index];
     let glow_color = rgb(glow);
-    let offset = index as f32 / 3.0;
-    let bar = div()
-        .w(px(SESSION_INDICATOR_BAR_WIDTH))
-        .h(px(HEIGHTS[index]))
+    let rail = div()
+        .w(px(SESSION_RUNNING_MARKER_WIDTH))
+        .h(px(19.0))
         .flex_none()
         .rounded_full()
         .bg(linear_gradient(
             180.0,
-            linear_color_stop(rgba((start << 8) | 0xFF), 0.0),
-            linear_color_stop(rgba((end << 8) | 0xFF), 1.0),
+            linear_color_stop(rgba((top << 8) | 0xFF), 0.0),
+            linear_color_stop(rgba((bottom << 8) | 0xFF), 1.0),
         ));
 
-    if !animate {
-        return bar
-            .shadow(vec![
-                BoxShadow::new(px(0.0), px(0.0), Hsla::from(glow_color).alpha(0.28))
-                    .blur_radius(px(2.0))
+    let rail: AnyElement = if animate {
+        rail.with_animation(
+            format!("session-running-{id}"),
+            Animation::new(SESSION_PULSE_PERIOD)
+                .repeat_synced()
+                .with_max_fps(SESSION_PULSE_FPS),
+            move |rail, phase| {
+                let wave = 0.5 - 0.5 * (phase * std::f32::consts::TAU).cos();
+                rail.h(px(16.0 + 5.0 * wave)).shadow(vec![
+                    BoxShadow::new(
+                        px(0.0),
+                        px(0.0),
+                        Hsla::from(glow_color).alpha(0.32 + 0.42 * wave),
+                    )
+                    .blur_radius(px(3.0 + 3.0 * wave))
                     .spread_radius(px(0.0)),
-            ])
-            .into_any_element();
-    }
-
-    bar.with_animation(
-        format!("session-running-bar-{id}-{index}"),
-        Animation::new(SESSION_PULSE_PERIOD)
-            .repeat_synced()
-            .with_max_fps(SESSION_PULSE_FPS),
-        move |bar, phase| {
-            let shifted = (phase + offset) % 1.0;
-            let wave = 0.5 - 0.5 * (shifted * std::f32::consts::TAU).cos();
-            bar.h(px(4.0 + 6.0 * wave)).shadow(vec![
-                BoxShadow::new(
-                    px(0.0),
-                    px(0.0),
-                    Hsla::from(glow_color).alpha(0.24 + 0.32 * wave),
-                )
-                .blur_radius(px(2.0 + 2.5 * wave))
+                ])
+            },
+        )
+        .into_any_element()
+    } else {
+        rail.shadow(vec![
+            BoxShadow::new(px(0.0), px(0.0), Hsla::from(glow_color).alpha(0.48))
+                .blur_radius(px(4.0))
                 .spread_radius(px(0.0)),
-            ])
-        },
-    )
-    .into_any_element()
+        ])
+        .into_any_element()
+    };
+    let selector = format!("session-running-dot-{id}");
+
+    div()
+        .debug_selector(move || selector.clone())
+        .w(px(theme::TREE_ROW_LEAD))
+        .h(px(22.0))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(rail)
+        .into_any_element()
 }
 
 fn lead_dot(busy: bool, selected: bool, id: &str, animate: bool) -> AnyElement {
     if busy {
-        let selector = format!("session-running-dot-{id}");
-        return div()
-            .debug_selector(move || selector.clone())
-            .w(px(theme::TREE_ROW_LEAD))
-            .h(px(12.0))
-            .flex_none()
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_center()
-            .gap(px(SESSION_INDICATOR_BAR_GAP))
-            .child(session_activity_bar(id, 0, animate))
-            .child(session_activity_bar(id, 1, animate))
-            .child(session_activity_bar(id, 2, animate))
-            .into_any_element();
+        return session_running_marker(id, animate);
     }
 
     div()
@@ -188,7 +172,6 @@ fn lead_dot(busy: bool, selected: bool, id: &str, animate: bool) -> AnyElement {
         }))
         .into_any_element()
 }
-
 /// How wide the workspace header's cluster is: its plus box and the bare menu
 /// button (the header's menu has no pad of its own).
 const WORKSPACE_ACTIONS_W: f32 = ROW_ACTION_BOX + MENU_BUTTON + ROW_ACTION_GAP;
@@ -777,12 +760,21 @@ impl Shell {
                             }))
                             .shadow_sm()
                         })
+                        .when(busy && !selected, |row| {
+                            row.bg(rgb(if theme::is_dark() {
+                                0x0E7490
+                            } else {
+                                0xCFFAFE
+                            }).alpha(if theme::is_dark() { 0.13 } else { 0.48 }))
+                        })
                         .when(!selected, |row| row.hover(|s| s.bg(rgb(theme::hover()))))
                         .child(lead_dot(busy, selected, &id, animate_activity))
                         .child(icon(
                             IconName::MessageSquare,
                             13.0,
-                            if selected {
+                            if busy {
+                                if theme::is_dark() { 0x67E8F9 } else { 0x0E7490 }
+                            } else if selected {
                                 theme::accent()
                             } else {
                                 theme::muted()
@@ -809,6 +801,7 @@ impl Shell {
                                 .debug_selector(|| format!("session-title-{}", id))
                                 .truncate()
                                 .flex_1()
+                                .when(busy, |title| title.font_weight(FontWeight::SEMIBOLD))
                                 .into_any_element()
                         })
                         .child(
@@ -1447,8 +1440,8 @@ impl Shell {
 #[cfg(test)]
 mod tests {
     use super::{
-        SESSION_INDICATOR_BAR_GAP, SESSION_INDICATOR_BAR_WIDTH,
-        WORKSPACE_FOLDER_CLOSED, WORKSPACE_FOLDER_OPEN, workspace_folder,
+        SESSION_RUNNING_MARKER_WIDTH, WORKSPACE_FOLDER_CLOSED, WORKSPACE_FOLDER_OPEN,
+        workspace_folder,
     };
     use crate::theme;
 
@@ -1470,9 +1463,7 @@ mod tests {
     }
 
     #[test]
-    fn the_running_equalizer_fits_the_fixed_status_column() {
-        let bars = 3.0 * SESSION_INDICATOR_BAR_WIDTH + 2.0 * SESSION_INDICATOR_BAR_GAP;
-        let inner_width = theme::TREE_ROW_LEAD;
-        assert!(bars <= inner_width);
+    fn the_running_marker_fits_the_fixed_status_column() {
+        assert!(SESSION_RUNNING_MARKER_WIDTH <= theme::TREE_ROW_LEAD);
     }
 }
