@@ -14,6 +14,7 @@ use crate::theme;
 const SESSION_PULSE_PERIOD: std::time::Duration = std::time::Duration::from_millis(1400);
 const SESSION_PULSE_FPS: f32 = 24.0;
 const SESSION_RUNNING_MARKER_WIDTH: f32 = 3.5;
+const SESSION_COMPLETED_MARKER_WIDTH: f32 = 3.5;
 const SESSION_RUNNING_MARKER_DARK: (u32, u32, u32) = (0x67E8F9, 0xA78BFA, 0x22D3EE);
 const SESSION_RUNNING_MARKER_LIGHT: (u32, u32, u32) = (0x0E7490, 0x6D28D9, 0x0E7490);
 
@@ -156,9 +157,44 @@ fn session_running_marker(id: &str, animate: bool) -> AnyElement {
         .into_any_element()
 }
 
-fn lead_dot(busy: bool, selected: bool, id: &str, animate: bool) -> AnyElement {
+fn lead_dot(
+    busy: bool,
+    completion_unread: bool,
+    selected: bool,
+    id: &str,
+    animate: bool,
+) -> AnyElement {
     if busy {
         return session_running_marker(id, animate);
+    }
+    if completion_unread {
+        let selector = format!("session-completed-unread-{id}");
+        return div()
+            .debug_selector(move || selector.clone())
+            .w(px(theme::TREE_ROW_LEAD))
+            .h(px(22.0))
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .w(px(SESSION_COMPLETED_MARKER_WIDTH))
+                    .h(px(15.0))
+                    .flex_none()
+                    .rounded_full()
+                    .bg(rgb(theme::success()))
+                    .shadow(vec![
+                        BoxShadow::new(
+                            px(0.0),
+                            px(0.0),
+                            Hsla::from(rgb(theme::success())).alpha(0.36),
+                        )
+                        .blur_radius(px(3.0))
+                        .spread_radius(px(0.0)),
+                    ]),
+            )
+            .into_any_element();
     }
 
     div()
@@ -721,12 +757,32 @@ impl Shell {
                 // live turn, a compaction, background jobs, subagents, and
                 // tasks this shell drives for the session.
                 let busy = self.session_ongoing(&id);
+                let completion_unread = !busy && self.state.has_unread_completion(&id);
                 let animate_activity = !cx.reduce_motion();
                 let title = session.title.clone();
                 let when = age(session.updated_at);
                 let pinned = session.pinned;
                 let archived = session.archived_at.is_some();
                 let row_lang = self.state.lang;
+                let row_status = if completion_unread {
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(3.0))
+                        .child(icon(IconName::Check, 11.0, theme::success()))
+                        .child(
+                            txt(
+                                row_lang.tr("row.unreadResult"),
+                                theme::sidebar_chip_at(size),
+                                theme::success(),
+                            )
+                            .font_weight(FontWeight::SEMIBOLD),
+                        )
+                        .into_any_element()
+                } else {
+                    txt(when, theme::sidebar_chip_at(size), theme::faint()).into_any_element()
+                };
                 let click_id = id.clone();
                 let pin_id = id.clone();
                 let archive_id = id.clone();
@@ -767,13 +823,22 @@ impl Shell {
                                 0xCFFAFE
                             }).alpha(if theme::is_dark() { 0.13 } else { 0.48 }))
                         })
+                        .when(completion_unread && !selected, |row| {
+                            row.bg(rgb(if theme::is_dark() {
+                                0x14532D
+                            } else {
+                                0xDCFCE7
+                            }).alpha(if theme::is_dark() { 0.22 } else { 0.68 }))
+                        })
                         .when(!selected, |row| row.hover(|s| s.bg(rgb(theme::hover()))))
-                        .child(lead_dot(busy, selected, &id, animate_activity))
+                        .child(lead_dot(busy, completion_unread, selected, &id, animate_activity))
                         .child(icon(
                             IconName::MessageSquare,
                             13.0,
                             if busy {
                                 if theme::is_dark() { 0x67E8F9 } else { 0x0E7490 }
+                            } else if completion_unread {
+                                theme::success()
                             } else if selected {
                                 theme::accent()
                             } else {
@@ -801,7 +866,9 @@ impl Shell {
                                 .debug_selector(|| format!("session-title-{}", id))
                                 .truncate()
                                 .flex_1()
-                                .when(busy, |title| title.font_weight(FontWeight::SEMIBOLD))
+                                .when(busy || completion_unread, |title| {
+                                    title.font_weight(FontWeight::SEMIBOLD)
+                                })
                                 .into_any_element()
                         })
                         .child(
@@ -1005,8 +1072,8 @@ impl Shell {
                                     )
                                 })
                                 .child(
-                                    txt(when, theme::sidebar_chip_at(size), theme::faint())
-                                        .id(SharedString::from(format!("row-time-{}", id)))
+                                    row_status
+                                        .id(SharedString::from(format!("row-status-{}", id)))
                                         .group_hover(row_group.clone(), |s| {
                                             s.w(px(0.0)).overflow_hidden().opacity(0.0)
                                         }),
