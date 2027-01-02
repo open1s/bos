@@ -615,6 +615,7 @@ impl Shell {
             .unwrap_or(turns.len() - 1);
         let newest = ordinal == turns.len() - 1;
         self.state.tab = Tab::Chat;
+        self.state.mark_active_session_viewed();
         if newest {
             // The tail is re-engaged, and the render pass brings the newest
             // turn into view from wherever the reader was.
