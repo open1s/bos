@@ -130,7 +130,7 @@ fn busy_halo(id: &str, animate: bool) -> AnyElement {
         .absolute()
         .inset_0()
         .rounded(px(10.0))
-        .border_2();
+        .border_1();
     if animate {
         return halo
             .with_animation(
@@ -148,18 +148,21 @@ fn busy_halo(id: &str, animate: bool) -> AnyElement {
 /// The halo's colours at one phase of its pulse; `wave` runs 0..1 once per
 /// cycle so the ring, fill and glow swell and settle together.
 fn busy_halo_at(halo: Div, phase: f32) -> Div {
+    // Keep the activity cue legible without making the entire row flash.
+    // A slow, shallow breath reads as "working" while preserving the
+    // selected-row treatment and keeping neighbouring rows visually quiet.
     let wave = 0.5 - 0.5 * (phase * std::f32::consts::TAU).cos();
     let accent = rgb(theme::accent());
-    halo.border_color(accent.alpha(0.55 + 0.45 * wave))
-        .bg(accent.alpha(0.07 + 0.11 * wave))
+    halo.border_color(accent.alpha(0.28 + 0.16 * wave))
+        .bg(accent.alpha(0.025 + 0.025 * wave))
         .shadow(vec![
             BoxShadow::new(
                 px(0.0),
                 px(0.0),
-                Hsla::from(accent).alpha(0.15 + 0.35 * wave),
+                Hsla::from(accent).alpha(0.035 + 0.045 * wave),
             )
-            .blur_radius(px(8.0 + 8.0 * wave))
-            .spread_radius(px(0.5 + 1.0 * wave)),
+            .blur_radius(px(4.0 + 2.0 * wave))
+            .spread_radius(px(0.0)),
         ])
 }
 
