@@ -114,7 +114,7 @@ fn session_running_marker(id: &str, animate: bool) -> AnyElement {
             linear_color_stop(rgba((bottom << 8) | 0xFF), 1.0),
         ));
 
-    let rail = if animate {
+    let rail: AnyElement = if animate {
         rail.with_animation(
             format!("session-running-{id}"),
             Animation::new(SESSION_PULSE_PERIOD)
@@ -133,16 +133,19 @@ fn session_running_marker(id: &str, animate: bool) -> AnyElement {
                 ])
             },
         )
+        .into_any_element()
     } else {
         rail.shadow(vec![
             BoxShadow::new(px(0.0), px(0.0), Hsla::from(glow_color).alpha(0.48))
                 .blur_radius(px(4.0))
                 .spread_radius(px(0.0)),
         ])
+        .into_any_element()
     };
+    let selector = format!("session-running-dot-{id}");
 
     div()
-        .debug_selector(move || format!("session-running-dot-{id}"))
+        .debug_selector(move || selector.clone())
         .w(px(theme::TREE_ROW_LEAD))
         .h(px(22.0))
         .flex_none()
