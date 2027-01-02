@@ -38595,6 +38595,25 @@ fn the_extensions_pane_keeps_mcp_and_skills(cx: &mut TestAppContext) {
             .is_some(),
         "the bundled Visual Studio light theme is offered beside the Kit theme"
     );
+    let vs_dark = cx
+        .debug_bounds("extension-theme-card-ext.vscode.theme-defaults.visual-studio-dark")
+        .expect("Visual Studio dark card");
+    cx.simulate_click(vs_dark.center(), Modifiers::default());
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert_eq!(
+        cx.update(|_, cx| {
+            shell
+                .read(cx)
+                .state
+                .draft()
+                .global
+                .general
+                .theme_mode
+                .clone()
+        }),
+        "dark",
+        "a dark extension palette moves the appearance control with it"
+    );
     cx.update(|_, cx| {
         shell.update(cx, |shell, _| {
             shell.state.draft_mut().global.general.extension_theme = Some("stale".to_string());
