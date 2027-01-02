@@ -1072,11 +1072,13 @@ impl Shell {
                                     )
                                 })
                                 .child(
-                                    row_status
-                                        .id(SharedString::from(format!("row-status-{}", id)))
-                                        .group_hover(row_group.clone(), |s| {
-                                            s.w(px(0.0)).overflow_hidden().opacity(0.0)
-                                        }),
+                                    div()
+                                        .when(!completion_unread, |status| {
+                                            status.group_hover(row_group.clone(), |s| {
+                                                s.w(px(0.0)).overflow_hidden().opacity(0.0)
+                                            })
+                                        })
+                                        .child(row_status),
                                 ),
                         )
                         .on_click(cx.listener(move |this, _event, window, cx| {
