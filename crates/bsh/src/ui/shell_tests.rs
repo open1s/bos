@@ -13650,10 +13650,10 @@ fn the_font_size_stepper_moves_the_conversation_text(cx: &mut TestAppContext) {
     );
 }
 
-/// The sidebar's workspace and session labels follow the General Font size
-/// setting, the way the transcript and composer already do.
+/// The sidebar's workspace and session labels follow the sidebar's own
+/// font-size setting, and the conversation Font size setting leaves them alone.
 #[gpui::test]
-fn the_sidebar_type_follows_the_content_font_size(cx: &mut TestAppContext) {
+fn the_sidebar_type_follows_its_own_font_size_setting(cx: &mut TestAppContext) {
     init_test_app(cx);
     let (harness, cx) = cx.add_window_view(move |window, cx| {
         let mut state = AppState::with_store(scratch_store("sidebar-font-size"));
@@ -13681,9 +13681,34 @@ fn the_sidebar_type_follows_the_content_font_size(cx: &mut TestAppContext) {
     let session_title = cx
         .debug_bounds("session-title-sidebar-font-row")
         .expect("the session title draws");
+
+    // The conversation size is not the sidebar's setting: moving it leaves the
+    // sidebar's labels where they were.
     cx.update(|_, cx| {
         shell.update(cx, |this, cx| {
             this.state.draft_mut().global.general.content_font_size = 20;
+            cx.notify();
+        });
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let ws_title_chat = cx
+        .debug_bounds("ws-title-sidebar-font-ws")
+        .expect("the workspace title still draws");
+    let session_title_chat = cx
+        .debug_bounds("session-title-sidebar-font-row")
+        .expect("the session title still draws");
+    assert_eq!(
+        ws_title_chat.size.height, ws_title.size.height,
+        "the sidebar's workspace title ignores the conversation Font size"
+    );
+    assert_eq!(
+        session_title_chat.size.height, session_title.size.height,
+        "the sidebar's session title ignores the conversation Font size"
+    );
+
+    cx.update(|_, cx| {
+        shell.update(cx, |this, cx| {
+            this.state.draft_mut().global.general.sidebar_font_size = 20;
             cx.notify();
         });
     });
@@ -13696,15 +13721,128 @@ fn the_sidebar_type_follows_the_content_font_size(cx: &mut TestAppContext) {
         .expect("the session title still draws");
     assert!(
         ws_title_big.size.height > ws_title.size.height,
-        "the workspace title grows with the setting: {:.1} -> {:.1}",
+        "the workspace title grows with the sidebar setting: {:.1} -> {:.1}",
         f32::from(ws_title.size.height),
         f32::from(ws_title_big.size.height)
     );
     assert!(
         session_title_big.size.height > session_title.size.height,
-        "the session title grows with the setting: {:.1} -> {:.1}",
+        "the session title grows with the sidebar setting: {:.1} -> {:.1}",
         f32::from(session_title.size.height),
         f32::from(session_title_big.size.height)
+    );
+}
+
+/// The General pane's Sidebar font size row has its own stepper: stepping it
+/// writes `sidebar_font_size` and leaves the conversation size untouched.
+#[gpui::test]
+fn the_sidebar_font_stepper_edits_its_own_setting(cx: &mut TestAppContext) {
+    init_test_app(cx);
+    let (harness, cx) = cx.add_window_view(move |window, cx| {
+        let mut state = AppState::with_store(scratch_store("sidebar-font-stepper"));
+        tests_pin_reference_defaults(&mut state);
+        let shell = cx.new(|cx| Shell::build_for_test(window, section_index("general"), state, cx));
+        Harness { shell }
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let shell = cx.update(|_, cx| harness.read(cx).shell.clone());
+    assert_eq!(
+        cx.update(|_, cx| shell
+            .read(cx)
+            .state
+            .draft()
+            .global
+            .general
+            .sidebar_font_size),
+        crate::theme::SIDEBAR_FONT_DEFAULT,
+        "the sidebar font size opens on the shipped 15px"
+    );
+    let plus = cx
+        .debug_bounds("sidebar-font-increase")
+        .expect("the sidebar stepper draws");
+    cx.simulate_click(plus.center(), Modifiers::default());
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let general = cx.update(|_, cx| shell.read(cx).state.draft().global.general.clone());
+    assert_eq!(
+        general.sidebar_font_size,
+        crate::theme::SIDEBAR_FONT_DEFAULT + 1,
+        "the plus control steps the sidebar size"
+    );
+    assert_eq!(
+        general.content_font_size, 14,
+        "and leaves the conversation Font size unchanged"
+    );
+}
+
+/// The interface and code font rows are dropdown pickers; each pick writes only
+/// its own draft field, and Save commits it.
+#[gpui::test]
+fn the_font_family_pickers_write_their_own_draft_fields(cx: &mut TestAppContext) {
+    init_test_app(cx);
+    let (harness, cx) = cx.add_window_view(move |window, cx| {
+        let mut state = AppState::with_store(scratch_store("font-pickers"));
+        tests_pin_reference_defaults(&mut state);
+        let shell = cx.new(|cx| Shell::build_for_test(window, section_index("general"), state, cx));
+        Harness { shell }
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let shell = cx.update(|_, cx| harness.read(cx).shell.clone());
+    assert!(
+        cx.debug_bounds("field-settings.uiFont").is_some(),
+        "the interface font row draws its picker field"
+    );
+    assert!(
+        cx.debug_bounds("field-settings.codeFont").is_some(),
+        "the code font row draws its picker field"
+    );
+    let family = String::from("Helvetica");
+    cx.update(|_, cx| {
+        shell.update(cx, |this, cx| {
+            super::settings::ui_font_action(this, &family, cx);
+        });
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let draft = cx.update(|_, cx| shell.read(cx).state.draft().global.general.clone());
+    assert_eq!(
+        draft.ui_font_family, family,
+        "picking a family writes the interface font draft"
+    );
+    assert_eq!(
+        draft.code_font_family, "",
+        "and leaves the code font on its own picker"
+    );
+    let save = cx
+        .debug_bounds("settings-save")
+        .expect("the footer Save draws");
+    cx.simulate_click(save.center(), Modifiers::default());
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert_eq!(
+        cx.update(|_, cx| shell
+            .read(cx)
+            .state
+            .settings
+            .global
+            .general
+            .ui_font_family
+            .clone()),
+        family,
+        "Save commits the picked interface family"
+    );
+    cx.update(|_, cx| {
+        shell.update(cx, |this, cx| {
+            super::settings::code_font_action(this, &family, cx);
+            super::settings::ui_font_action(this, "", cx);
+        });
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let draft = cx.update(|_, cx| shell.read(cx).state.draft().global.general.clone());
+    assert_eq!(
+        draft.code_font_family, family,
+        "the code font picker writes the code family"
+    );
+    assert_eq!(
+        draft.ui_font_family, "",
+        "the default option clears the interface family"
     );
 }
 

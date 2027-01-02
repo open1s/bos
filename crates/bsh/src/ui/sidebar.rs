@@ -398,7 +398,7 @@ impl Shell {
 
     /// New Session, directly under the brand.
     fn new_session_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let size = self.state.draft().global.general.content_font_size;
+        let size = self.state.draft().global.general.sidebar_font_size;
         hairline_all(div())
             .id("side-new-session")
             .debug_selector(|| String::from("side-new-session"))
@@ -468,7 +468,7 @@ impl Shell {
 
     fn workspace_tree(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let lang = self.state.lang;
-        let size = self.state.draft().global.general.content_font_size;
+        let size = self.state.draft().global.general.sidebar_font_size;
         let mut tree = div()
             .id("side-tree")
             .debug_selector(|| String::from("side-tree"))
@@ -1171,7 +1171,7 @@ impl Shell {
     fn workspace_tree_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let shell = cx.entity();
         let lang = self.state.lang;
-        let size = self.state.draft().global.general.content_font_size;
+        let size = self.state.draft().global.general.sidebar_font_size;
         div().child(
             div()
                 .px(px(12.0))

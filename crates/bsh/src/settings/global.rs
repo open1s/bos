@@ -886,6 +886,8 @@ pub(crate) struct General {
     pub(crate) lang: String,
     /// The conversation content size in px.
     pub(crate) content_font_size: u32,
+    /// The sidebar list's font size in px, independent of the conversation size.
+    pub(crate) sidebar_font_size: u32,
     /// The interface font family; empty keeps the platform default.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub(crate) ui_font_family: String,
@@ -953,6 +955,7 @@ impl Default for General {
             extension_theme: None,
             lang: "en".to_string(),
             content_font_size: 16,
+            sidebar_font_size: crate::theme::SIDEBAR_FONT_DEFAULT,
             ui_font_family: String::new(),
             code_font_family: String::new(),
             content_width: None,
@@ -2563,6 +2566,20 @@ root = "/tmp/bsh"
         assert_eq!(
             settings.general.theme_mode, "system",
             "the machine preferences still carry their defaults"
+        );
+    }
+
+    /// The sidebar font size is its own setting: a document that only names the
+    /// conversation size still gets the shipped sidebar size.
+    #[test]
+    fn the_sidebar_font_size_does_not_follow_the_content_size() {
+        let settings = GlobalSettings::from_toml("[general]\ncontent_font_size = 20\n")
+            .expect("a general section parses");
+        assert_eq!(settings.general.content_font_size, 20);
+        assert_eq!(
+            settings.general.sidebar_font_size,
+            crate::theme::SIDEBAR_FONT_DEFAULT,
+            "the sidebar keeps its own default"
         );
     }
 

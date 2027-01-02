@@ -210,21 +210,29 @@ pub(crate) fn small_size_at(px: u32) -> f32 {
     (size - 1.0).min((size - 2.0).max(13.0))
 }
 
-/// The sidebar label size at a given content size: the reference's 15px label
-/// plus the content delta, so the column follows the Font size setting.
+/// The sidebar's own font-size setting: the shipped 15px label and its stepper
+/// range. It is independent of the conversation Font size setting.
+pub(crate) const SIDEBAR_FONT_DEFAULT: u32 = 15;
+/// The low end of the sidebar font-size stepper, in px.
+pub(crate) const SIDEBAR_FONT_MIN: u32 = 10;
+/// The high end of the sidebar font-size stepper, in px.
+pub(crate) const SIDEBAR_FONT_MAX: u32 = 22;
+
+/// The sidebar label size at a given sidebar font size.
 pub(crate) fn sidebar_size_at(px: u32) -> f32 {
-    SIDEBAR_SIZE + delta_at(px)
+    px.clamp(SIDEBAR_FONT_MIN, SIDEBAR_FONT_MAX) as f32
 }
 
-/// The sidebar's secondary size at a given content size: the reference's 13px
-/// workspace, heading and timestamp text plus the content delta.
+/// The sidebar's secondary size at a given sidebar font size: two under the
+/// label, which keeps the shipped 13px workspace, heading and timestamp text.
 pub(crate) fn sidebar_chip_at(px: u32) -> f32 {
-    CHIP_SIZE + delta_at(px)
+    (sidebar_size_at(px) - 2.0).max(9.0)
 }
 
-/// The new-session label's line height at a given content size.
+/// The new-session label's line height at a given sidebar font size: seven over
+/// the label, which keeps the shipped 22px line.
 pub(crate) fn sidebar_line_at(px: u32) -> f32 {
-    22.0 + delta_at(px)
+    sidebar_size_at(px) + 7.0
 }
 
 /// A markdown heading's size: the reference's h1 21px, h2 19px, h3 18px and
@@ -974,7 +982,30 @@ pub(crate) fn code_font() -> SharedString {
     CODE_FAMILY.with(|cell| cell.borrow().clone())
 }
 
+/// The installed font families the font-family pickers offer, sorted
+/// case-insensitively and de-duplicated; hidden system faces are left out.
+pub(crate) fn installed_font_families(cx: &App) -> Vec<String> {
+    static CACHE: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    CACHE
+        .get_or_init(|| sorted_font_families(cx.text_system().all_font_names()))
+        .clone()
+}
+
+/// Sort and de-duplicate a font-family list for the pickers: hidden system
+/// faces (leading `.`) and blanks are left out.
+fn sorted_font_families(names: Vec<String>) -> Vec<String> {
+    let mut names: Vec<String> = names
+        .into_iter()
+        .map(|name| name.trim().to_string())
+        .filter(|name| !name.is_empty() && !name.starts_with('.'))
+        .collect();
+    names.sort_by_key(|name| name.to_lowercase());
+    names.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+    names
+}
+
 /// Whether `family` is empty (the default) or installed on this machine.
+#[allow(dead_code)]
 pub(crate) fn font_available(cx: &App, family: &str) -> bool {
     let family = family.trim();
     if family.is_empty() {
@@ -1795,19 +1826,46 @@ mod tests {
         assert_eq!(super::body_line_at(22), 32.0, "and it moves with the delta");
         assert_eq!(super::table_line_at(22), 29.0, "22px + the secondary delta");
         assert_eq!(
-            super::sidebar_size_at(14),
+            super::sidebar_size_at(super::SIDEBAR_FONT_DEFAULT),
             super::SIDEBAR_SIZE,
-            "the sidebar label sits at its base at the reference step"
+            "the sidebar label sits at the shipped 15px"
         );
-        assert_eq!(super::sidebar_size_at(20), 21.0, "and follows the delta");
+        assert_eq!(super::sidebar_size_at(20), 20.0, "and is its own px size");
         assert_eq!(
-            super::sidebar_chip_at(14),
-            super::CHIP_SIZE,
-            "the sidebar's secondary text sits at its base"
+            super::sidebar_size_at(99),
+            super::SIDEBAR_FONT_MAX as f32,
+            "clamped at the stepper's top"
         );
-        assert_eq!(super::sidebar_chip_at(20), 19.0, "and follows the delta");
-        assert_eq!(super::sidebar_line_at(14), 22.0, "the new-session line");
-        assert_eq!(super::sidebar_line_at(20), 28.0, "follows the delta too");
+        assert_eq!(
+            super::sidebar_chip_at(super::SIDEBAR_FONT_DEFAULT),
+            super::CHIP_SIZE,
+            "the sidebar's secondary text sits two under the label"
+        );
+        assert_eq!(super::sidebar_chip_at(20), 18.0, "and moves with it");
+        assert_eq!(
+            super::sidebar_line_at(super::SIDEBAR_FONT_DEFAULT),
+            22.0,
+            "the new-session line"
+        );
+        assert_eq!(super::sidebar_line_at(20), 27.0, "moves with the label");
+    }
+
+    /// The font pickers offer the installed families sorted and de-duplicated,
+    /// with hidden system faces and blanks left out.
+    #[test]
+    fn the_font_pickers_offer_sorted_de_duplicated_installed_families() {
+        let names = super::sorted_font_families(vec![
+            "Zeta".to_string(),
+            "alpha".to_string(),
+            ".Hidden".to_string(),
+            "Alpha".to_string(),
+            String::new(),
+            " beta ".to_string(),
+        ]);
+        assert_eq!(
+            names,
+            vec!["alpha".to_string(), "beta".to_string(), "Zeta".to_string()]
+        );
     }
 
     /// A palette synced on one thread cannot repaint another.

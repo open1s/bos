@@ -472,6 +472,8 @@
 "settings.fontSize": "Font size"
 "settings.fontSizeHint": "Adjusts conversation, code, step output and terminal text"
 "settings.fontSizeUnit": "px"
+"settings.sidebarFontSize": "Sidebar font size"
+"settings.sidebarFontSizeHint": "Adjusts the workspace and session list text in the sidebar"
 "settings.uiFont": "Interface font"
 "settings.uiFontHint": "Font family for interface text; leave empty for the system font"
 "settings.uiFontPlaceholder": "System default"

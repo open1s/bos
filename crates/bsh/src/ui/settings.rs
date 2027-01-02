@@ -191,8 +191,10 @@ pub(crate) struct SettingsInputs {
     decision_router_deadline: Entity<InputState>,
     decision_router_attempts: Entity<InputState>,
     /// The interface font family; empty keeps the platform default.
+    #[allow(dead_code)]
     ui_font_family: Entity<InputState>,
     /// The code font family; empty keeps the platform monospace default.
+    #[allow(dead_code)]
     code_font_family: Entity<InputState>,
 }
 
@@ -560,15 +562,8 @@ impl SettingsInputs {
                 Err(_) => refused.push("settings.decisionRouterAttemptsInvalid"),
             }
         }
-        let ui_font = self.ui_font_family.read(cx).value().trim().to_string();
-        let code_font = self.code_font_family.read(cx).value().trim().to_string();
-        if !crate::theme::font_available(cx, &ui_font)
-            || !crate::theme::font_available(cx, &code_font)
-        {
-            refused.push("settings.fontNotInstalled");
-        }
-        settings.global.general.ui_font_family = ui_font;
-        settings.global.general.code_font_family = code_font;
+        // The font-family pickers write the draft directly; there is no text
+        // field left to read back here.
         refused
     }
 }
@@ -845,6 +840,32 @@ fn font_size_action(shell: &mut Shell, delta: i32, cx: &mut Context<Shell>) {
         return;
     }
     shell.state.draft_mut().global.general.content_font_size = next;
+    cx.notify();
+}
+
+/// Step the sidebar font size and remember it.
+fn sidebar_font_size_action(shell: &mut Shell, delta: i32, cx: &mut Context<Shell>) {
+    let current = shell.state.draft().global.general.sidebar_font_size as i32;
+    let next = (current + delta).clamp(
+        crate::theme::SIDEBAR_FONT_MIN as i32,
+        crate::theme::SIDEBAR_FONT_MAX as i32,
+    ) as u32;
+    if next == shell.state.draft().global.general.sidebar_font_size {
+        return;
+    }
+    shell.state.draft_mut().global.general.sidebar_font_size = next;
+    cx.notify();
+}
+
+/// Pick the interface font family; the empty string is the system default.
+pub(crate) fn ui_font_action(shell: &mut Shell, family: &str, cx: &mut Context<Shell>) {
+    shell.state.draft_mut().global.general.ui_font_family = family.to_string();
+    cx.notify();
+}
+
+/// Pick the code font family; the empty string is the platform monospace.
+pub(crate) fn code_font_action(shell: &mut Shell, family: &str, cx: &mut Context<Shell>) {
+    shell.state.draft_mut().global.general.code_font_family = family.to_string();
     cx.notify();
 }
 
@@ -1159,6 +1180,7 @@ pub(crate) fn reveal_config_shared(shell: &mut Shell, cx: &mut Context<Shell>) {
 
 /// The editable fields whose shipped default the dialog can restore.
 #[derive(Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
 enum Field {
     /// The LLM request timeout, which bounds one model call at the engine and
     /// on the wire.
@@ -1387,6 +1409,50 @@ struct SelectRow {
     current: String,
     /// The offered values and their labels, in the reference's own order.
     options: Vec<RowOption>,
+    /// The write a pick performs.
+    action: fn(&mut Shell, &str, &mut Context<Shell>),
+}
+
+/// Everything one General-pane font-size stepper row needs: its copy keys and
+/// ids, the value it edits, the range it walks and the write a step performs.
+#[derive(Clone, Copy)]
+struct FontSizeRow {
+    /// The row's title key.
+    label: &'static str,
+    /// The row's description key.
+    hint: &'static str,
+    /// The stepper's own id, which owns the hover group.
+    stepper_id: &'static str,
+    /// The up chevron's id.
+    increase_id: &'static str,
+    /// The down chevron's id.
+    decrease_id: &'static str,
+    /// The value the setting currently holds.
+    value: u32,
+    /// The low end of the stepper's range.
+    min: u32,
+    /// The high end of the stepper's range.
+    max: u32,
+    /// The write a step performs.
+    action: fn(&mut Shell, i32, &mut Context<Shell>),
+}
+
+/// Everything one General-pane font-family picker needs: its copy keys and
+/// id, the chosen family, the installed families it offers and the write a
+/// pick performs.
+struct FontFamilyRow<'a> {
+    /// The control id, stable for the click tests.
+    id: &'static str,
+    /// The row's title key.
+    label: &'static str,
+    /// The row's description key.
+    hint: &'static str,
+    /// The default option's label key.
+    placeholder: &'static str,
+    /// The family the setting currently holds; empty means the default.
+    current: String,
+    /// The installed families on offer, already sorted.
+    fonts: &'a [String],
     /// The write a pick performs.
     action: fn(&mut Shell, &str, &mut Context<Shell>),
 }
@@ -2052,8 +2118,47 @@ impl Shell {
     /// own 72x36 value stepper - the number alone, its chevrons revealed on
     /// hover - with the `px` unit beside it.
     fn font_size_row(&self, cx: &mut Context<Self>) -> AnyElement {
+        self.font_size_setting_row(
+            FontSizeRow {
+                label: "settings.fontSize",
+                hint: "settings.fontSizeHint",
+                stepper_id: "font-stepper",
+                increase_id: "font-increase",
+                decrease_id: "font-decrease",
+                value: self.state.draft().global.general.content_font_size,
+                min: crate::theme::CONTENT_MIN,
+                max: crate::theme::CONTENT_MAX,
+                action: font_size_action,
+            },
+            cx,
+        )
+    }
+
+    /// The Sidebar font size row: the same measured stepper, editing the
+    /// sidebar's own setting rather than the conversation font size.
+    fn sidebar_font_size_row(&self, cx: &mut Context<Self>) -> AnyElement {
+        self.font_size_setting_row(
+            FontSizeRow {
+                label: "settings.sidebarFontSize",
+                hint: "settings.sidebarFontSizeHint",
+                stepper_id: "sidebar-font-stepper",
+                increase_id: "sidebar-font-increase",
+                decrease_id: "sidebar-font-decrease",
+                value: self.state.draft().global.general.sidebar_font_size,
+                min: crate::theme::SIDEBAR_FONT_MIN,
+                max: crate::theme::SIDEBAR_FONT_MAX,
+                action: sidebar_font_size_action,
+            },
+            cx,
+        )
+    }
+
+    /// One font-size stepper row, shared by the conversation and sidebar sizes.
+    fn font_size_setting_row(&self, row: FontSizeRow, cx: &mut Context<Self>) -> AnyElement {
         let lang = self.state.lang;
-        let size = self.state.draft().global.general.content_font_size;
+        let size = row.value;
+        let stepper_id = row.stepper_id;
+        let group: SharedString = SharedString::from(stepper_id);
         let arrows = div()
             .absolute()
             .right(px(8.0))
@@ -2062,13 +2167,13 @@ impl Shell {
             .flex_col()
             .gap(px(2.0))
             .opacity(0.0)
-            .group_hover("font-stepper", |s| s.opacity(1.0))
-            .child(self.font_step("font-increase", 1, cx))
-            .child(self.font_step("font-decrease", -1, cx));
+            .group_hover(group.clone(), |s| s.opacity(1.0))
+            .child(self.font_step(&row, row.increase_id, 1, cx))
+            .child(self.font_step(&row, row.decrease_id, -1, cx));
         let stepper = div()
-            .id(SharedString::from("font-stepper"))
-            .debug_selector(|| "font-stepper".to_string())
-            .group("font-stepper")
+            .id(group.clone())
+            .debug_selector(move || row.stepper_id.to_string())
+            .group(group)
             .relative()
             .min_w(px(72.0))
             .h(px(36.0))
@@ -2095,8 +2200,8 @@ impl Shell {
                         .min_w_0()
                         .gap(px(4.0))
                         .pr(px(48.0))
-                        .child(txt(tr(lang, "settings.fontSize"), 14.0, theme::text()))
-                        .child(txt(tr(lang, "settings.fontSizeHint"), 12.0, theme::faint())),
+                        .child(txt(tr(lang, row.label), 14.0, theme::text()))
+                        .child(txt(tr(lang, row.hint), 12.0, theme::faint())),
                 )
                 .child(
                     div()
@@ -2111,19 +2216,23 @@ impl Shell {
         .into_any_element()
     }
 
-    /// One chevron of the Font size stepper: the reference's own 17x12 chip at
+    /// One chevron of a font-size stepper: the reference's own 17x12 chip at
     /// the measured radius, inert at either end of the range.
-    fn font_step(&self, id: &'static str, delta: i32, cx: &mut Context<Self>) -> AnyElement {
-        let size = self.state.draft().global.general.content_font_size as i32;
-        let at_end = (size + delta).clamp(
-            crate::theme::CONTENT_MIN as i32,
-            crate::theme::CONTENT_MAX as i32,
-        ) == size;
+    fn font_step(
+        &self,
+        row: &FontSizeRow,
+        id: &'static str,
+        delta: i32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let size = row.value as i32;
+        let at_end = (size + delta).clamp(row.min as i32, row.max as i32) == size;
         let glyph = if delta > 0 {
             IconName::ChevronUp
         } else {
             IconName::ChevronDown
         };
+        let action = row.action;
         let button = div()
             .id(SharedString::from(id))
             .debug_selector(move || id.to_string())
@@ -2149,9 +2258,7 @@ impl Shell {
         button
             .cursor_pointer()
             .hover(|s| s.bg(rgb(theme::hover())))
-            .on_click(
-                cx.listener(move |this, _event, _window, cx| font_size_action(this, delta, cx)),
-            )
+            .on_click(cx.listener(move |this, _event, _window, cx| action(this, delta, cx)))
             .into_any_element()
     }
 
@@ -2223,6 +2330,103 @@ impl Shell {
         cx: &mut Context<Shell>,
     ) -> AnyElement {
         self.field_row(label, hint, input, false, field, cx)
+    }
+
+    /// The installed font families on offer, sorted by the theme's cached list.
+    fn installed_font_families(&self, cx: &App) -> Vec<String> {
+        theme::installed_font_families(cx)
+    }
+
+    /// A font-family picker: the same label, hint and full-width field shape as
+    /// a text input, opened as a menu of the installed families.
+    fn font_family_row(&self, row: FontFamilyRow<'_>, cx: &mut Context<Self>) -> AnyElement {
+        let lang = self.state.lang;
+        let shell = cx.entity();
+        let default_label = tr(lang, row.placeholder).to_string();
+        let current = row.current.trim().to_string();
+        let shown = if current.is_empty() {
+            default_label.clone()
+        } else {
+            current.clone()
+        };
+        let entries: Vec<String> = row.fonts.to_vec();
+        let selected = current.clone();
+        let action = row.action;
+        let label = row.label;
+        let hint = row.hint;
+        let control = Button::new(SharedString::from(row.id))
+            .ghost()
+            .w_full()
+            .h(px(34.0))
+            .px(px(12.0))
+            .rounded(px(12.0))
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .cursor_pointer()
+            .child(
+                txt(shown, 14.0, theme::text())
+                    .truncate()
+                    .flex_1()
+                    .min_w_0()
+                    .into_any_element(),
+            )
+            .child(icon(IconName::ChevronDown, 12.0, theme::caption()))
+            .dropdown_menu_with_anchor(Anchor::TopLeft, move |menu, _, _| {
+                let mut menu = menu
+                    .min_w(px(220.0))
+                    .max_w(px(360.0))
+                    .max_h(px(320.0))
+                    .scrollable(true);
+                let pick_default = shell.clone();
+                menu = menu.item(
+                    PopupMenuItem::new(default_label.clone())
+                        .checked(selected.is_empty())
+                        .on_click(move |_, _window, cx| {
+                            pick_default.update(cx, |this, cx| action(this, "", cx));
+                        }),
+                );
+                for font in &entries {
+                    let pick = shell.clone();
+                    let value = font.clone();
+                    let chosen = selected == *font;
+                    menu = menu.item(PopupMenuItem::new(font.clone()).checked(chosen).on_click(
+                        move |_, _window, cx| {
+                            pick.update(cx, |this, cx| action(this, &value, cx));
+                        },
+                    ));
+                }
+                menu
+            });
+        hairline_bottom(
+            div()
+                .py(px(12.0))
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .border_color(rgb(theme::border_soft()))
+                .child(
+                    div().flex().flex_row().items_center().gap(px(8.0)).child(
+                        txt(tr(lang, label), 13.0, theme::text())
+                            .font_weight(FontWeight::MEDIUM)
+                            .flex_1()
+                            .min_w_0(),
+                    ),
+                )
+                .child(txt(tr(lang, hint), 12.0, theme::faint()))
+                .child(hairline_all(
+                    div()
+                        .debug_selector(move || format!("field-{label}"))
+                        .min_h(px(34.0))
+                        .rounded(px(12.0))
+                        .flex()
+                        .items_center()
+                        .bg(rgb(theme::new_session_fill()))
+                        .border_color(rgb(theme::border()))
+                        .child(control),
+                )),
+        )
+        .into_any_element()
     }
 
     /// The shared shape of the two: a label over a bordered, borderless-inner
@@ -3207,6 +3411,7 @@ impl Shell {
     ) -> (&'static str, &'static str, Vec<AnyElement>) {
         let lang = self.state.lang;
         let draft = self.state.draft().clone();
+        let fonts = self.installed_font_families(cx);
         let permission = draft.workspace.agent.permission.clone();
         let (permission_value, permission_selector) = self.permission_row_display();
         let language = if self.state.lang == Lang::Zh {
@@ -3287,18 +3492,29 @@ impl Shell {
             ),
             self.appearance_row(cx),
             self.font_size_row(cx),
-            self.input_row(
-                "settings.uiFont",
-                Some("settings.uiFontHint"),
-                &self.settings_inputs.ui_font_family,
-                Field::UiFont,
+            self.sidebar_font_size_row(cx),
+            self.font_family_row(
+                FontFamilyRow {
+                    id: "set-ui-font",
+                    label: "settings.uiFont",
+                    hint: "settings.uiFontHint",
+                    placeholder: "settings.uiFontPlaceholder",
+                    current: draft.global.general.ui_font_family.clone(),
+                    fonts: &fonts,
+                    action: ui_font_action,
+                },
                 cx,
             ),
-            self.input_row(
-                "settings.codeFont",
-                Some("settings.codeFontHint"),
-                &self.settings_inputs.code_font_family,
-                Field::CodeFont,
+            self.font_family_row(
+                FontFamilyRow {
+                    id: "set-code-font",
+                    label: "settings.codeFont",
+                    hint: "settings.codeFontHint",
+                    placeholder: "settings.codeFontPlaceholder",
+                    current: draft.global.general.code_font_family.clone(),
+                    fonts: &fonts,
+                    action: code_font_action,
+                },
                 cx,
             ),
             self.select_row(

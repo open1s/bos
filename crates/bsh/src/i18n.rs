@@ -426,6 +426,8 @@ mod tests {
             "settings.fontSize",
             "settings.fontSizeHint",
             "settings.fontSizeUnit",
+            "settings.sidebarFontSize",
+            "settings.sidebarFontSizeHint",
             "settings.uiFont",
             "settings.uiFontHint",
             "settings.uiFontPlaceholder",
