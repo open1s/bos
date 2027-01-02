@@ -9990,7 +9990,10 @@ mod tests {
         let stored = crate::store::Store::open_at(dir.clone());
         let session = stored.session(&completed).expect("the persisted session");
         assert!(
-            session.last_viewed_at_ms >= session.last_completed_at_ms,
+            session
+                .last_completed_at_ms
+                .zip(session.last_viewed_at_ms)
+                .is_some_and(|(completed, viewed)| viewed >= completed),
             "the read receipt is persisted after the session is opened"
         );
 
