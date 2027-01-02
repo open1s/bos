@@ -997,10 +997,7 @@ mod tests {
     fn the_reference_chrome_defaults_survive() {
         let settings = Settings::default();
         assert_eq!(settings.global.general.content_font_size, 16);
-        assert_eq!(
-            settings.global.general.sidebar_font_size,
-            crate::theme::SIDEBAR_FONT_DEFAULT
-        );
+        assert_eq!(settings.global.general.sidebar_font_size, None);
         assert_eq!(settings.global.general.theme_mode, "system");
         assert_eq!(settings.global.general.lang, "en");
         assert_eq!(settings.global.general.transcript_view, "standard");

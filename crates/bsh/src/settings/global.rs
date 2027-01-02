@@ -886,8 +886,9 @@ pub(crate) struct General {
     pub(crate) lang: String,
     /// The conversation content size in px.
     pub(crate) content_font_size: u32,
-    /// The sidebar list's font size in px, independent of the conversation size.
-    pub(crate) sidebar_font_size: u32,
+    /// The sidebar list's font size in px; `None` keeps the shipped size.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) sidebar_font_size: Option<u32>,
     /// The interface font family; empty keeps the platform default.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub(crate) ui_font_family: String,
@@ -955,7 +956,7 @@ impl Default for General {
             extension_theme: None,
             lang: "en".to_string(),
             content_font_size: 16,
-            sidebar_font_size: crate::theme::SIDEBAR_FONT_DEFAULT,
+            sidebar_font_size: None,
             ui_font_family: String::new(),
             code_font_family: String::new(),
             content_width: None,
@@ -2569,18 +2570,48 @@ root = "/tmp/bsh"
         );
     }
 
-    /// The sidebar font size is its own setting: a document that only names the
-    /// conversation size still gets the shipped sidebar size.
+    /// The sidebar font size is its own optional setting: an older document
+    /// without it loads, an unset value never writes the key, and a value a
+    /// newer build wrote still loads.
     #[test]
     fn the_sidebar_font_size_does_not_follow_the_content_size() {
         let settings = GlobalSettings::from_toml("[general]\ncontent_font_size = 20\n")
             .expect("a general section parses");
         assert_eq!(settings.general.content_font_size, 20);
         assert_eq!(
-            settings.general.sidebar_font_size,
-            crate::theme::SIDEBAR_FONT_DEFAULT,
-            "the sidebar keeps its own default"
+            settings.general.sidebar_font_size, None,
+            "the sidebar keeps its shipped default"
         );
+        let written = settings.to_toml().expect("serializes");
+        assert!(
+            !written.contains("sidebar_font_size"),
+            "an unset sidebar font size is not written, so older builds still read the file"
+        );
+        let newer = GlobalSettings::from_toml("[general]\nsidebar_font_size = 17\n")
+            .expect("a newer field parses");
+        assert_eq!(newer.general.sidebar_font_size, Some(17));
+    }
+
+    /// An older document that predates the sidebar font size still loads and
+    /// keeps every field it carries; the new optional key stays absent on write.
+    #[test]
+    fn an_older_document_without_the_sidebar_font_size_still_loads() {
+        let mut old = GlobalSettings::default();
+        old.general.theme_mode = "dark".to_string();
+        old.general.lang = "zh".to_string();
+        old.general.content_font_size = 18;
+        old.general.ui_font_family = "Helvetica".to_string();
+        let text = old.to_toml().expect("serializes");
+        assert!(
+            !text.contains("sidebar_font_size"),
+            "the optional sidebar size is not written while unset"
+        );
+        let loaded = GlobalSettings::from_toml(&text).expect("an older document still loads");
+        assert_eq!(loaded.general.theme_mode, "dark");
+        assert_eq!(loaded.general.lang, "zh");
+        assert_eq!(loaded.general.content_font_size, 18);
+        assert_eq!(loaded.general.ui_font_family, "Helvetica");
+        assert_eq!(loaded.general.sidebar_font_size, None);
     }
 
     #[test]

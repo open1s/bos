@@ -845,15 +845,17 @@ fn font_size_action(shell: &mut Shell, delta: i32, cx: &mut Context<Shell>) {
 
 /// Step the sidebar font size and remember it.
 fn sidebar_font_size_action(shell: &mut Shell, delta: i32, cx: &mut Context<Shell>) {
-    let current = shell.state.draft().global.general.sidebar_font_size as i32;
+    let configured = shell.state.draft().global.general.sidebar_font_size;
+    let current = crate::theme::sidebar_font_size(configured) as i32;
     let next = (current + delta).clamp(
         crate::theme::SIDEBAR_FONT_MIN as i32,
         crate::theme::SIDEBAR_FONT_MAX as i32,
     ) as u32;
-    if next == shell.state.draft().global.general.sidebar_font_size {
+    if next == current as u32 {
         return;
     }
-    shell.state.draft_mut().global.general.sidebar_font_size = next;
+    shell.state.draft_mut().global.general.sidebar_font_size =
+        (next != crate::theme::SIDEBAR_FONT_DEFAULT).then_some(next);
     cx.notify();
 }
 
@@ -2144,7 +2146,9 @@ impl Shell {
                 stepper_id: "sidebar-font-stepper",
                 increase_id: "sidebar-font-increase",
                 decrease_id: "sidebar-font-decrease",
-                value: self.state.draft().global.general.sidebar_font_size,
+                value: crate::theme::sidebar_font_size(
+                    self.state.draft().global.general.sidebar_font_size,
+                ),
                 min: crate::theme::SIDEBAR_FONT_MIN,
                 max: crate::theme::SIDEBAR_FONT_MAX,
                 action: sidebar_font_size_action,

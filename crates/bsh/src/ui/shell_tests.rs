@@ -13708,7 +13708,7 @@ fn the_sidebar_type_follows_its_own_font_size_setting(cx: &mut TestAppContext) {
 
     cx.update(|_, cx| {
         shell.update(cx, |this, cx| {
-            this.state.draft_mut().global.general.sidebar_font_size = 20;
+            this.state.draft_mut().global.general.sidebar_font_size = Some(20);
             cx.notify();
         });
     });
@@ -13754,7 +13754,7 @@ fn the_sidebar_font_stepper_edits_its_own_setting(cx: &mut TestAppContext) {
             .global
             .general
             .sidebar_font_size),
-        crate::theme::SIDEBAR_FONT_DEFAULT,
+        None,
         "the sidebar font size opens on the shipped 15px"
     );
     let plus = cx
@@ -13765,7 +13765,7 @@ fn the_sidebar_font_stepper_edits_its_own_setting(cx: &mut TestAppContext) {
     let general = cx.update(|_, cx| shell.read(cx).state.draft().global.general.clone());
     assert_eq!(
         general.sidebar_font_size,
-        crate::theme::SIDEBAR_FONT_DEFAULT + 1,
+        Some(crate::theme::SIDEBAR_FONT_DEFAULT + 1),
         "the plus control steps the sidebar size"
     );
     assert_eq!(

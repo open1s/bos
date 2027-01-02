@@ -218,6 +218,14 @@ pub(crate) const SIDEBAR_FONT_MIN: u32 = 10;
 /// The high end of the sidebar font-size stepper, in px.
 pub(crate) const SIDEBAR_FONT_MAX: u32 = 22;
 
+/// The configured sidebar font size resolved to px: `None` keeps the shipped
+/// 15px step, and an out-of-range value clamps to the stepper's range.
+pub(crate) fn sidebar_font_size(configured: Option<u32>) -> u32 {
+    configured
+        .unwrap_or(SIDEBAR_FONT_DEFAULT)
+        .clamp(SIDEBAR_FONT_MIN, SIDEBAR_FONT_MAX)
+}
+
 /// The sidebar label size at a given sidebar font size.
 pub(crate) fn sidebar_size_at(px: u32) -> f32 {
     px.clamp(SIDEBAR_FONT_MIN, SIDEBAR_FONT_MAX) as f32
@@ -987,8 +995,34 @@ pub(crate) fn code_font() -> SharedString {
 pub(crate) fn installed_font_families(cx: &App) -> Vec<String> {
     static CACHE: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
     CACHE
-        .get_or_init(|| sorted_font_families(cx.text_system().all_font_names()))
+        .get_or_init(|| sorted_font_families(platform_font_families(cx)))
         .clone()
+}
+
+/// Enumerate the installed font families natively on macOS. GPUI's
+/// `all_font_names` asserts on descriptors whose family attribute is not a
+/// `CFString`; AppKit's own manager answers the same list without that panic.
+#[cfg(target_os = "macos")]
+fn platform_font_families(_cx: &App) -> Vec<String> {
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::NSFontManager;
+    let Some(mtm) = MainThreadMarker::new() else {
+        return Vec::new();
+    };
+    let manager = NSFontManager::sharedFontManager(mtm);
+    manager
+        .availableFontFamilies()
+        .iter()
+        .map(|name| name.to_string())
+        .collect()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn platform_font_families(cx: &App) -> Vec<String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        cx.text_system().all_font_names()
+    }))
+    .unwrap_or_default()
 }
 
 /// Sort and de-duplicate a font-family list for the pickers: hidden system

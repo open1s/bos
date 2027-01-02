@@ -318,6 +318,7 @@ objc2 = "0.6"
 objc2-app-kit = { version = "0.3.2", features = [
     "NSApplication",
     "NSImage",
+    "NSFontManager",
     "NSResponder",
     # Reading an installed application's own icon for the workspace's open
     # menu: AppKit asks the Launch Services icon cache and re-encodes it.
