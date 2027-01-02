@@ -1509,8 +1509,8 @@ impl Shell {
 #[cfg(test)]
 mod tests {
     use super::{
-        SESSION_RUNNING_MARKER_WIDTH, WORKSPACE_FOLDER_CLOSED, WORKSPACE_FOLDER_OPEN,
-        workspace_folder,
+        SESSION_COMPLETED_MARKER_WIDTH, SESSION_RUNNING_MARKER_WIDTH, WORKSPACE_FOLDER_CLOSED,
+        WORKSPACE_FOLDER_OPEN, workspace_folder,
     };
     use crate::theme;
 
@@ -1534,5 +1534,6 @@ mod tests {
     #[test]
     fn the_running_marker_fits_the_fixed_status_column() {
         assert!(SESSION_RUNNING_MARKER_WIDTH <= theme::TREE_ROW_LEAD);
+        assert!(SESSION_COMPLETED_MARKER_WIDTH <= theme::TREE_ROW_LEAD);
     }
 }
