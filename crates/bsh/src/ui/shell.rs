@@ -5727,7 +5727,7 @@ impl Shell {
                                 shell.continue_goal(&session_id, cx);
                             }
                         }
-                        if terminal == Some(false) && !shell.session_ongoing(&session_id) {
+                        if terminal == Some(false) {
                             shell.state.record_session_completion(&session_id);
                         }
                     }
