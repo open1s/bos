@@ -1475,7 +1475,10 @@ impl Shell {
 
 #[cfg(test)]
 mod tests {
-    use super::{WORKSPACE_FOLDER_CLOSED, WORKSPACE_FOLDER_OPEN, workspace_folder};
+    use super::{
+        SESSION_INDICATOR_BAR_GAP, SESSION_INDICATOR_BAR_WIDTH, SESSION_INDICATOR_BORDER,
+        WORKSPACE_FOLDER_CLOSED, WORKSPACE_FOLDER_OPEN, workspace_folder,
+    };
     use crate::theme;
 
     /// The measured reference pair: expanded rows carry the open folder,
