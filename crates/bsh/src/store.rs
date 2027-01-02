@@ -710,6 +710,8 @@ fn adopt_document(session: &mut Session, document: Session) {
     session.title = document.title;
     session.created_at = document.created_at;
     session.updated_at = document.updated_at;
+    session.last_completed_at_ms = document.last_completed_at_ms;
+    session.last_viewed_at_ms = document.last_viewed_at_ms;
     session.workspace = document.workspace;
     session.provider = document.provider;
     session.model = document.model;
@@ -1049,10 +1051,16 @@ impl Store {
                     || meta.pinned != row.pinned
                     || meta.archived_at != row.archived_at
                     || meta.workspace != row.workspace
+                    || meta.last_completed_at_ms != row.last_completed_at_ms
+                    || meta.last_viewed_at_ms != row.last_viewed_at_ms
                 {
                     row.title = meta.title;
                     row.updated_at = meta.updated_at;
                     row.created_at = meta.created_at;
+                    row.last_completed_at_ms =
+                        row.last_completed_at_ms.max(meta.last_completed_at_ms);
+                    row.last_viewed_at_ms =
+                        row.last_viewed_at_ms.max(meta.last_viewed_at_ms);
                     row.workspace = meta.workspace;
                     row.provider = meta.provider;
                     row.model = meta.model;
@@ -1553,6 +1561,8 @@ impl Store {
         if !session.loaded
             && let Some(full) = self.read_document(session)
         {
+            normalized.last_completed_at_ms = full.last_completed_at_ms;
+            normalized.last_viewed_at_ms = full.last_viewed_at_ms;
             normalized.plan = full.plan;
             normalized.goal = full.goal;
             normalized.plan_mode = full.plan_mode;
@@ -1632,6 +1642,12 @@ impl Store {
             if document.goal == base.goal && disk.goal != base.goal {
                 document.goal = disk.goal;
             }
+            // These receipts are monotonic: concurrent readers/writers merge
+            // by keeping the latest completion and view timestamp.
+            document.last_completed_at_ms =
+                document.last_completed_at_ms.max(disk.last_completed_at_ms);
+            document.last_viewed_at_ms =
+                document.last_viewed_at_ms.max(disk.last_viewed_at_ms);
         }
         // A temporary left by a crash of the pre-commit writer is debris; the
         // commit below uses its own uniquely named one.
