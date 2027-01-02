@@ -41,13 +41,11 @@
 
 ---
 
-> **Release 4.1.59 — Leaner runtime context and accurate context metering.**
-> Auto-injected runtime context now carries only the current working directory
-> and host OS/architecture. The context meter's system-prompt bucket counts the
-> assembled persona plus injected runtime, time and instruction context. Tool
-> guidance and shipped preset personas are tighter and more explicit, with
-> clearer rules for mail routing, delegation waves and verification.
-> See the [changelog](CHANGELOG.md).
+> **Release 4.1.60 — Sidebar typography and session activity signals.**
+> The sidebar font size is now configurable with installed-font pickers, and
+> the sidebar type scales with the content font size. Running sessions get a
+> redesigned neon activity indicator, and unread completions surface in the
+> sidebar. See the [changelog](CHANGELOG.md).
 
 ## What is BOS?
 

@@ -1,5 +1,15 @@
 # Changelog
 
+## v4.1.60 (2027-01-02)
+
+- **Sidebar typography.** Add a sidebar font-size setting with installed-font
+  pickers, and scale the sidebar type with the content font size.
+- **Session activity signals.** Redesign the running-session indicator with a
+  neon glow and halo animation, and surface unread session completions in the
+  sidebar with completion metadata preserved across restarts.
+- **Workspace warnings.** Warn once per missing session workspace.
+- **Decision runtime.** Fix bash handling in decision.
+
 ## v4.1.59 (2027-01-01)
 
 - **Compact runtime context.** Auto-injected runtime context now carries only the
