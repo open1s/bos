@@ -1716,6 +1716,9 @@ impl Shell {
                 )
                 .on_click(cx.listener(move |this, _event, _window, cx| {
                     this.state.tab = this_tab;
+                    if this_tab == Tab::Chat {
+                        this.state.mark_active_session_viewed();
+                    }
                     if this_tab == Tab::Trajectory && this.trace_pages == 0 {
                         this.request_trace_page(cx);
                     }
