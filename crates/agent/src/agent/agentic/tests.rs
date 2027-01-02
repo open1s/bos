@@ -5570,6 +5570,29 @@ fn critical_facts_are_structured_and_traceable() {
     assert_eq!(chinese.source_index, 1);
 }
 
+/// Explicit user constraints carried verbatim by the checkpoint must count
+/// toward semantic coverage even when the model-written summary omits them.
+#[tokio::test]
+async fn compaction_accepts_constraint_preserved_by_carried_requests() {
+    let agent = agent_with_summary(&complete_summary("- Continue the work"));
+    four_messages(&agent);
+    {
+        let mut session = agent.session();
+        session.add_user("Constraint: 请直接输出完整代码，".to_string());
+        session.add_assistant("好的。".to_string());
+    }
+
+    let signal = std::sync::atomic::AtomicBool::new(false);
+    let outcome = agent
+        .compact_now(0, &signal)
+        .await
+        .expect("a faithfully carried constraint should pass validation")
+        .expect("checkpoint");
+
+    assert!(outcome.summary.contains("Constraint: 请直接输出完整代码，"));
+    assert!(outcome.summary.contains("<carried-requests>"));
+}
+
 /// The compaction prompt must tell the summarizer to retain explicit constraints
 /// verbatim, including mixed-language constraints that cannot be safely paraphrased.
 #[test]
