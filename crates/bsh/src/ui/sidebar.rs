@@ -11,7 +11,10 @@ use super::{DivExt, IconName, asset_icon, hairline_all, icon, txt};
 use crate::i18n::tr;
 use crate::state::age;
 use crate::theme;
-use crate::ui::todo_panel::{SPIN_FPS, SPIN_PERIOD};
+/// A restrained pulse for ongoing session activity.
+const SESSION_PULSE_PERIOD: std::time::Duration = std::time::Duration::from_millis(2200);
+/// Keep the sidebar indicator smooth without spending the todo spinner's full frame budget.
+const SESSION_PULSE_FPS: f32 = 24.0;
 
 /// The scroll a navigation key asks for, or `None` when the key is not one.
 pub(crate) fn tree_key_delta(key: &str, page: Pixels) -> Option<f32> {
@@ -93,24 +96,31 @@ fn session_actions_w(busy: bool) -> f32 {
 }
 
 /// The row's leading status dot.
-fn lead_dot(busy: bool, selected: bool, id: &str) -> AnyElement {
+///
+/// Ongoing work gets one quiet signal: a slow, low-amplitude pulse. The row
+/// itself stays still so activity never competes with the session title.
+fn lead_dot(busy: bool, selected: bool, id: &str, animate: bool) -> AnyElement {
     let dot = div().w(px(theme::TREE_ROW_LEAD)).h(px(6.0)).rounded_full();
     if busy {
         let selector = format!("session-running-dot-{id}");
-        return dot
-            .bg(rgb(theme::sink(theme::success(), 0.3)))
-            .debug_selector(move || selector.clone())
-            .with_animation(
-                format!("session-running-{id}"),
-                Animation::new(SPIN_PERIOD)
-                    .repeat_synced()
-                    .with_max_fps(SPIN_FPS),
-                |dot, phase| {
-                    let breath = 0.45 + 0.55 * (0.5 - 0.5 * (phase * std::f32::consts::TAU).cos());
-                    dot.opacity(breath)
-                },
-            )
-            .into_any_element();
+        let dot = dot
+            .bg(rgb(theme::success()))
+            .debug_selector(move || selector.clone());
+        if animate {
+            return dot
+                .with_animation(
+                    format!("session-running-{id}"),
+                    Animation::new(SESSION_PULSE_PERIOD)
+                        .repeat_synced()
+                        .with_max_fps(SESSION_PULSE_FPS),
+                    |dot, phase| {
+                        let wave = 0.5 - 0.5 * (phase * std::f32::consts::TAU).cos();
+                        dot.opacity(0.82 + 0.18 * wave)
+                    },
+                )
+                .into_any_element();
+        }
+        return dot.opacity(0.9).into_any_element();
     }
     dot.bg(rgb(if selected {
         theme::accent()
@@ -715,7 +725,7 @@ impl Shell {
                 // live turn, a compaction, background jobs, subagents, and
                 // tasks this shell drives for the session.
                 let busy = self.session_ongoing(&id);
-                let animate_halo = !cx.reduce_motion();
+                let animate_activity = !cx.reduce_motion();
                 let title = session.title.clone();
                 let when = age(session.updated_at);
                 let pinned = session.pinned;
@@ -755,8 +765,7 @@ impl Shell {
                             .shadow_sm()
                         })
                         .when(!selected, |row| row.hover(|s| s.bg(rgb(theme::hover()))))
-                        .when(busy, |row| row.child(busy_halo(&id, animate_halo)))
-                        .child(lead_dot(busy, selected, &id))
+                        .child(lead_dot(busy, selected, &id, animate_activity))
                         .child(icon(
                             IconName::MessageSquare,
                             13.0,
