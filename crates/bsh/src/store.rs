@@ -741,6 +741,8 @@ struct SessionMeta {
     title: String,
     created_at: u64,
     updated_at: u64,
+    last_completed_at_ms: Option<u64>,
+    last_viewed_at_ms: Option<u64>,
     workspace: String,
     provider: Option<String>,
     model: Option<String>,
@@ -793,6 +795,8 @@ fn session_from_meta(meta: SessionMeta) -> Session {
         title: meta.title,
         created_at: meta.created_at,
         updated_at: meta.updated_at,
+        last_completed_at_ms: meta.last_completed_at_ms,
+        last_viewed_at_ms: meta.last_viewed_at_ms,
         workspace: meta.workspace,
         provider: meta.provider,
         model: meta.model,
@@ -2571,6 +2575,27 @@ mod tests {
         );
     }
 
+    #[test]
+    fn unread_completion_survives_metadata_only_startup_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = super::Store::open_at(dir.path().to_path_buf());
+        let mut session = Session::new("workspace", "completion");
+        session.last_completed_at_ms = Some(1_800_000_000_100);
+        session.last_viewed_at_ms = Some(1_800_000_000_000);
+        store.save(&session).expect("the session document is saved");
+
+        let reopened = super::Store::open_at(dir.path().to_path_buf());
+        let row = reopened
+            .session(&session.id)
+            .expect("the session metadata is discovered");
+        assert!(
+            !row.loaded,
+            "startup discovery keeps the transcript cold"
+        );
+        assert_eq!(row.last_completed_at_ms, session.last_completed_at_ms);
+        assert_eq!(row.last_viewed_at_ms, session.last_viewed_at_ms);
+    }
+
     /// A session carrying only what the view options read.
     fn row(title: &str, created: u64, updated: u64) -> Session {
         Session {
@@ -2578,6 +2603,8 @@ mod tests {
             title: title.to_string(),
             created_at: created,
             updated_at: updated,
+            last_completed_at_ms: None,
+            last_viewed_at_ms: None,
             workspace: "w".to_string(),
             provider: None,
             model: None,
