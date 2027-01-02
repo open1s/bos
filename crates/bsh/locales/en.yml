@@ -15,6 +15,7 @@
 "settings.pendingGate": "Write gating is configured here but not enforced yet."
 "side.local": "Local workspace"
 "row.running": "Running"
+"row.unreadResult": "NEW"
 "row.newChat": "New chat"
 "tab.chat": "Chat"
 "tab.trajectory": "Trajectory"
