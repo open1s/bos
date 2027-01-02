@@ -365,6 +365,24 @@ pub(crate) fn reveal(path: &std::path::Path) -> std::io::Result<()> {
         .map(|_| ())
 }
 
+/// Warn once per missing workspace id: the frame resolves settings several
+/// times, and a stale session would otherwise repeat the same line forever.
+fn warn_missing_workspace_once(workspace_id: &str, active: &str) {
+    use std::collections::HashSet;
+    use std::sync::{Mutex, OnceLock};
+    static WARNED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    let first = WARNED
+        .get_or_init(|| Mutex::new(HashSet::new()))
+        .lock()
+        .map(|mut seen| seen.insert(workspace_id.to_string()))
+        .unwrap_or(true);
+    if first {
+        log::warn!(
+            "session workspace '{workspace_id}' is not in the registry; using the active workspace '{active}'"
+        );
+    }
+}
+
 /// One config error as something a caller in the io world can carry.
 fn as_io(error: global::SettingsError) -> std::io::Error {
     std::io::Error::other(error.to_string())
@@ -740,10 +758,7 @@ impl Settings {
                 .iter()
                 .find(|w| w.id == self.global.general.active_workspace);
             if active.is_some() && !workspace_id.trim().is_empty() {
-                log::warn!(
-                    "session workspace '{workspace_id}' is not in the registry; using the active workspace '{}'",
-                    self.global.general.active_workspace
-                );
+                warn_missing_workspace_once(workspace_id, &self.global.general.active_workspace);
             }
             active
         });
