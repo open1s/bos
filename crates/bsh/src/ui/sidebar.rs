@@ -1533,7 +1533,7 @@ mod tests {
 
     #[test]
     fn the_running_marker_fits_the_fixed_status_column() {
-        assert!(SESSION_RUNNING_MARKER_WIDTH <= theme::TREE_ROW_LEAD);
-        assert!(SESSION_COMPLETED_MARKER_WIDTH <= theme::TREE_ROW_LEAD);
+        const { assert!(SESSION_RUNNING_MARKER_WIDTH <= theme::TREE_ROW_LEAD) };
+        const { assert!(SESSION_COMPLETED_MARKER_WIDTH <= theme::TREE_ROW_LEAD) };
     }
 }

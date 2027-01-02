@@ -2181,22 +2181,16 @@ impl AppState {
             session.last_completed_at_ms.is_some_and(|completed| {
                 session
                     .last_viewed_at_ms
-                    .map_or(true, |viewed| viewed < completed)
+                    .is_none_or(|viewed| viewed < completed)
             })
         })
     }
 
     pub(crate) fn record_session_completion(&mut self, id: &str) {
         let now = now_ms();
-        let viewed_in_chat =
-            self.active_id.as_deref() == Some(id) && self.tab == Tab::Chat;
+        let viewed_in_chat = self.active_id.as_deref() == Some(id) && self.tab == Tab::Chat;
         let recorded = if let Some(session) = self.store.session_mut(id) {
-            let completed_at = now.max(
-                session
-                    .last_viewed_at_ms
-                    .unwrap_or(0)
-                    .saturating_add(1),
-            );
+            let completed_at = now.max(session.last_viewed_at_ms.unwrap_or(0).saturating_add(1));
             session.last_completed_at_ms = Some(completed_at);
             if viewed_in_chat {
                 session.last_viewed_at_ms = Some(completed_at);
@@ -2222,12 +2216,11 @@ impl AppState {
             let unread = session.last_completed_at_ms.is_some_and(|completed| {
                 session
                     .last_viewed_at_ms
-                    .map_or(true, |viewed| viewed < completed)
+                    .is_none_or(|viewed| viewed < completed)
             });
             if unread {
-                session.last_viewed_at_ms = Some(
-                    viewed_at.max(session.last_completed_at_ms.unwrap_or(0)),
-                );
+                session.last_viewed_at_ms =
+                    Some(viewed_at.max(session.last_completed_at_ms.unwrap_or(0)));
             }
             unread
         } else {
@@ -9965,8 +9958,7 @@ mod tests {
             .join("../../target")
             .join(format!("bsh-unread-completion-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let mut state =
-            super::AppState::with_store(crate::store::Store::open_at(dir.clone()));
+        let mut state = super::AppState::with_store(crate::store::Store::open_at(dir.clone()));
         let completed = state.active_id.clone().expect("the first session");
         state.new_session().expect("a second active session");
 

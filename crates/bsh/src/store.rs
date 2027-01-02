@@ -1059,8 +1059,7 @@ impl Store {
                     row.created_at = meta.created_at;
                     row.last_completed_at_ms =
                         row.last_completed_at_ms.max(meta.last_completed_at_ms);
-                    row.last_viewed_at_ms =
-                        row.last_viewed_at_ms.max(meta.last_viewed_at_ms);
+                    row.last_viewed_at_ms = row.last_viewed_at_ms.max(meta.last_viewed_at_ms);
                     row.workspace = meta.workspace;
                     row.provider = meta.provider;
                     row.model = meta.model;
@@ -1646,8 +1645,7 @@ impl Store {
             // by keeping the latest completion and view timestamp.
             document.last_completed_at_ms =
                 document.last_completed_at_ms.max(disk.last_completed_at_ms);
-            document.last_viewed_at_ms =
-                document.last_viewed_at_ms.max(disk.last_viewed_at_ms);
+            document.last_viewed_at_ms = document.last_viewed_at_ms.max(disk.last_viewed_at_ms);
         }
         // A temporary left by a crash of the pre-commit writer is debris; the
         // commit below uses its own uniquely named one.
@@ -2604,10 +2602,7 @@ mod tests {
         let row = reopened
             .session(&session.id)
             .expect("the session metadata is discovered");
-        assert!(
-            !row.loaded,
-            "startup discovery keeps the transcript cold"
-        );
+        assert!(!row.loaded, "startup discovery keeps the transcript cold");
         assert_eq!(row.last_completed_at_ms, session.last_completed_at_ms);
         assert_eq!(row.last_viewed_at_ms, session.last_viewed_at_ms);
     }
