@@ -710,6 +710,8 @@ fn adopt_document(session: &mut Session, document: Session) {
     session.title = document.title;
     session.created_at = document.created_at;
     session.updated_at = document.updated_at;
+    session.last_completed_at_ms = document.last_completed_at_ms;
+    session.last_viewed_at_ms = document.last_viewed_at_ms;
     session.workspace = document.workspace;
     session.provider = document.provider;
     session.model = document.model;
@@ -741,6 +743,8 @@ struct SessionMeta {
     title: String,
     created_at: u64,
     updated_at: u64,
+    last_completed_at_ms: Option<u64>,
+    last_viewed_at_ms: Option<u64>,
     workspace: String,
     provider: Option<String>,
     model: Option<String>,
@@ -793,6 +797,8 @@ fn session_from_meta(meta: SessionMeta) -> Session {
         title: meta.title,
         created_at: meta.created_at,
         updated_at: meta.updated_at,
+        last_completed_at_ms: meta.last_completed_at_ms,
+        last_viewed_at_ms: meta.last_viewed_at_ms,
         workspace: meta.workspace,
         provider: meta.provider,
         model: meta.model,
@@ -1045,10 +1051,16 @@ impl Store {
                     || meta.pinned != row.pinned
                     || meta.archived_at != row.archived_at
                     || meta.workspace != row.workspace
+                    || meta.last_completed_at_ms != row.last_completed_at_ms
+                    || meta.last_viewed_at_ms != row.last_viewed_at_ms
                 {
                     row.title = meta.title;
                     row.updated_at = meta.updated_at;
                     row.created_at = meta.created_at;
+                    row.last_completed_at_ms =
+                        row.last_completed_at_ms.max(meta.last_completed_at_ms);
+                    row.last_viewed_at_ms =
+                        row.last_viewed_at_ms.max(meta.last_viewed_at_ms);
                     row.workspace = meta.workspace;
                     row.provider = meta.provider;
                     row.model = meta.model;
@@ -1549,6 +1561,8 @@ impl Store {
         if !session.loaded
             && let Some(full) = self.read_document(session)
         {
+            normalized.last_completed_at_ms = full.last_completed_at_ms;
+            normalized.last_viewed_at_ms = full.last_viewed_at_ms;
             normalized.plan = full.plan;
             normalized.goal = full.goal;
             normalized.plan_mode = full.plan_mode;
@@ -1628,6 +1642,12 @@ impl Store {
             if document.goal == base.goal && disk.goal != base.goal {
                 document.goal = disk.goal;
             }
+            // These receipts are monotonic: concurrent readers/writers merge
+            // by keeping the latest completion and view timestamp.
+            document.last_completed_at_ms =
+                document.last_completed_at_ms.max(disk.last_completed_at_ms);
+            document.last_viewed_at_ms =
+                document.last_viewed_at_ms.max(disk.last_viewed_at_ms);
         }
         // A temporary left by a crash of the pre-commit writer is debris; the
         // commit below uses its own uniquely named one.
@@ -2571,6 +2591,27 @@ mod tests {
         );
     }
 
+    #[test]
+    fn unread_completion_survives_metadata_only_startup_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = super::Store::open_at(dir.path().to_path_buf());
+        let mut session = Session::new("workspace", "completion");
+        session.last_completed_at_ms = Some(1_800_000_000_100);
+        session.last_viewed_at_ms = Some(1_800_000_000_000);
+        store.save(&session).expect("the session document is saved");
+
+        let reopened = super::Store::open_at(dir.path().to_path_buf());
+        let row = reopened
+            .session(&session.id)
+            .expect("the session metadata is discovered");
+        assert!(
+            !row.loaded,
+            "startup discovery keeps the transcript cold"
+        );
+        assert_eq!(row.last_completed_at_ms, session.last_completed_at_ms);
+        assert_eq!(row.last_viewed_at_ms, session.last_viewed_at_ms);
+    }
+
     /// A session carrying only what the view options read.
     fn row(title: &str, created: u64, updated: u64) -> Session {
         Session {
@@ -2578,6 +2619,8 @@ mod tests {
             title: title.to_string(),
             created_at: created,
             updated_at: updated,
+            last_completed_at_ms: None,
+            last_viewed_at_ms: None,
             workspace: "w".to_string(),
             provider: None,
             model: None,
