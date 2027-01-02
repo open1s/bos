@@ -5724,6 +5724,9 @@ impl Shell {
                                 shell.continue_goal(&session_id, cx);
                             }
                         }
+                        if terminal == Some(false) && !shell.session_ongoing(&session_id) {
+                            shell.state.record_session_completion(&session_id);
+                        }
                     }
                     shell.frame_notify(
                         if terminal.is_some() {
