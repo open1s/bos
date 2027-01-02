@@ -155,39 +155,6 @@ fn lead_dot(busy: bool, selected: bool, id: &str, animate: bool) -> AnyElement {
         .into_any_element()
 }
 
-/// Ongoing work gets one quiet signal: a slow, low-amplitude pulse. The row
-/// itself stays still so activity never competes with the session title.
-fn lead_dot(busy: bool, selected: bool, id: &str, animate: bool) -> AnyElement {
-    let dot = div().w(px(theme::TREE_ROW_LEAD)).h(px(6.0)).rounded_full();
-    if busy {
-        let selector = format!("session-running-dot-{id}");
-        let dot = dot
-            .bg(rgb(theme::success()))
-            .debug_selector(move || selector.clone());
-        if animate {
-            return dot
-                .with_animation(
-                    format!("session-running-{id}"),
-                    Animation::new(SESSION_PULSE_PERIOD)
-                        .repeat_synced()
-                        .with_max_fps(SESSION_PULSE_FPS),
-                    |dot, phase| {
-                        let wave = 0.5 - 0.5 * (phase * std::f32::consts::TAU).cos();
-                        dot.opacity(0.82 + 0.18 * wave)
-                    },
-                )
-                .into_any_element();
-        }
-        return dot.opacity(0.9).into_any_element();
-    }
-    dot.bg(rgb(if selected {
-        theme::accent()
-    } else {
-        theme::border_strong()
-    }))
-    .into_any_element()
-}
-
 /// How wide the workspace header's cluster is: its plus box and the bare menu
 /// button (the header's menu has no pad of its own).
 const WORKSPACE_ACTIONS_W: f32 = ROW_ACTION_BOX + MENU_BUTTON + ROW_ACTION_GAP;
