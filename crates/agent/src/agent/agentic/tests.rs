@@ -5570,6 +5570,24 @@ fn critical_facts_are_structured_and_traceable() {
     assert_eq!(chinese.source_index, 1);
 }
 
+/// The compaction prompt must tell the summarizer to retain explicit constraints
+/// verbatim, including mixed-language constraints that cannot be safely paraphrased.
+#[test]
+fn compaction_prompt_preserves_explicit_constraints_verbatim() {
+    use crate::agent::context::{extract_critical_facts, COMPACTION_INSTRUCTION};
+
+    let mut session = AgentSession::new();
+    session.add_user("Constraint: 拖动可小幅旋转视角,".to_string());
+    let facts = extract_critical_facts(session.messages());
+
+    assert_eq!(facts.len(), 1);
+    assert_eq!(facts[0].text, "Constraint: 拖动可小幅旋转视角,");
+    assert!(
+        COMPACTION_INSTRUCTION.contains("Reproduce each explicit `Constraint:` line verbatim"),
+        "the summarizer must be explicitly instructed to preserve the exact source wording"
+    );
+}
+
 /// A summary marker claim with a token absent from the source is unsupported
 /// (issue #429).
 #[tokio::test]
