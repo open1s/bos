@@ -1047,7 +1047,10 @@ impl Agent {
             ));
         }
 
-        if let Err(reason) = crate::agent::context::validate_checkpoint(&summary, &span) {
+        // Validate the exact checkpoint that will be installed. `installed` includes
+        // the deterministic verbatim carried-request block; validating only the
+        // model-written `summary` rejects facts that are already preserved there.
+        if let Err(reason) = crate::agent::context::validate_checkpoint(&installed, &span) {
             log::warn!("compaction checkpoint rejected by the semantic gate: {reason}");
             let failure = if reason.starts_with("cannot prove semantic equivalence") {
                 crate::agent::context::CompactionFailure::InconclusiveCheckpoint { reason }
