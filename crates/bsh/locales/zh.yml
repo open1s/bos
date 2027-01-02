@@ -15,6 +15,7 @@
 "settings.pendingGate": "写操作的审批策略已配置，但尚未强制执行。"
 "side.local": "本地工作区"
 "row.running": "进行中"
+"row.unreadResult": "新结果"
 "row.newChat": "新会话"
 "tab.chat": "对话"
 "tab.trajectory": "轨迹"
