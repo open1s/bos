@@ -102,9 +102,10 @@ fn session_actions_w(busy: bool) -> f32 {
 fn lead_dot(busy: bool, selected: bool, id: &str, animate: bool) -> AnyElement {
     let dot = div().w(px(theme::TREE_ROW_LEAD)).h(px(6.0)).rounded_full();
     if busy {
+        let selector = format!("session-running-dot-{id}");
         let dot = dot
             .bg(rgb(theme::success()))
-            .debug_selector(move || format!("session-running-dot-{id}"));
+            .debug_selector(move || selector.clone());
         if animate {
             return dot
                 .with_animation(
